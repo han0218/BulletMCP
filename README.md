@@ -4,6 +4,13 @@
 
 A self-hosted journal for the web and Android. Plan your week, capture a thought on your phone, and let an agent review open tasks in the same journal.
 
+[Android APK builds on GitHub Actions](https://github.com/han0218/BulletMCP/actions/workflows/build-android-apk.yml)
+
+<p align="center">
+  <a href="docs/screenshots/desktop.png"><img src="docs/screenshots/desktop.png" width="79%" alt="Desktop Day view with the daily log, mini calendar and daily focus"></a>
+  <a href="docs/screenshots/mobile.jpg"><img src="docs/screenshots/mobile.jpg" width="18.5%" alt="Mobile Day view with two habit shortcuts and daily focus"></a>
+</p>
+
 ## Agents built in
 
 Connect to `/mcp` over Streamable HTTP with a separate `MCP_TOKEN`. All 12 tools are discoverable. The default `MCP_READ_ONLY=true` blocks writes.

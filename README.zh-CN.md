@@ -4,6 +4,13 @@
 
 一款支持 Web 和 Android 的自托管手帐。你可以在桌面规划一周，用手机随手记录，再让智能体从同一本手帐里整理未完成的任务。
 
+[在 GitHub Actions 查看 Android APK 构建记录](https://github.com/han0218/BulletMCP/actions/workflows/build-android-apk.yml)
+
+<p align="center">
+  <a href="docs/screenshots/desktop.png"><img src="docs/screenshots/desktop.png" width="79%" alt="桌面端日视图，包含每日日志、迷你日历和每日重点"></a>
+  <a href="docs/screenshots/mobile.jpg"><img src="docs/screenshots/mobile.jpg" width="18.5%" alt="手机端日视图，包含两列习惯打卡和每日重点"></a>
+</p>
+
 ## 内置 MCP 服务
 
 使用独立的 `MCP_TOKEN`，通过 Streamable HTTP 连接 `/mcp`。客户端可发现全部 12 个工具。默认配置 `MCP_READ_ONLY=true` 禁止写入。
