@@ -1,0 +1,47 @@
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+# BulletMCP
+
+一款支持 Web 和 Android 的自托管手帐。你可以在桌面规划一周，用手机随手记录，再让智能体从同一本手帐里整理未完成的任务。
+
+## 内置 MCP 服务
+
+使用独立的 `MCP_TOKEN`，通过 Streamable HTTP 连接 `/mcp`。客户端可发现全部 12 个工具。默认配置 `MCP_READ_ONLY=true` 禁止写入。
+
+- **5 个读取工具**可列出条目、查看条目详情与历史、读取每日重点、列出习惯、获取习惯热力图。
+- **7 个写入工具**可新建条目、更新条目、更改状态、移动条目、迁移条目、设置每日重点、记录习惯次数。
+
+需要写入时，将 `MCP_READ_ONLY` 设为 `false` 并重建服务。写入时可传入 `idempotency_key`，用相同参数和键重试即可复用首次成功的结果。工具调用的审计记录保存在 `mcp_audit_logs`。详见 [Codex、Antigravity 与通用 JSON 客户端接入指南](docs/MCP_SETUP.md)。
+
+## 手帐体验 · v1.2.2
+
+- **Day / Week / Month / Year** 四级视图都支持跟手横滑和快速轻扫翻页。暖黑底色搭配纸墨质感，桌面采用三栏布局，带迷你日历。
+- 记录任务、笔记和事件，可在父条目下折叠子条目。左右滑动条目可展开两组快捷操作，包括完成、取消、归档和迁移。长按拖动时，在其他时间胶囊上悬停即可切换视图，再松手放置条目。
+- 手机 Day 页的习惯快捷打卡区采用两列布局。在 Habits 页可新建、编辑和取色。暂停后，**PAUSED** 分区会保留历史热力图，可随时恢复。永久删除需二次确认。
+
+## 使用 Docker Compose 部署
+
+```sh
+git clone https://github.com/han0218/BulletMCP.git
+cd BulletMCP
+cp .env.example .env
+```
+
+在 `.env` 中设置固定的 `USER_ID` 和时区 `USER_TIMEZONE`。分别运行两次 `openssl rand -hex 32`，为 `API_TOKEN` 和 `MCP_TOKEN` 生成不同的随机值。启动前选择连接方式。
+
+- **本机或反向代理** — 保留默认的 `127.0.0.1:3000`。公网访问请按域名修改 [Caddy](deploy/Caddyfile.example) 或 [Nginx](deploy/nginx.conf.example) 示例，启用 HTTPS。
+- **直连** — 设置 `BIND_HOST=0.0.0.0` 和 `PORT=18080`。HTTP 会明文传输令牌，请将端口访问限制在可信网络或 VPN 内。
+
+运行 `docker compose up -d --build`。打开 `http://localhost:3000`、你的 HTTPS 域名或 `http://<SERVER_IP>:18080`，使用 `API_TOKEN` 连接。
+
+Node 24 提供前端和 API 服务，通过内置的 `node:sqlite` 使用 SQLite WAL 模式。SSE 实时同步多端变更。条目与每日重点在带版本号的更新发生冲突时返回 HTTP 409，请重新读取并合并后再试。
+
+运行 `docker compose exec -T server node scripts/backup.mjs`，通过 `VACUUM INTO` 在线热备。脚本校验快照完整性后将其保存在 `journal-backups` 卷，默认保留 14 天。
+
+## Android
+
+推送到 `main` 且涉及 `app/` 变更时，[GitHub Actions](https://github.com/han0218/BulletMCP/actions/workflows/build-android-apk.yml) 会自动打包 `bulletmcp-android-debug.apk`，也可手动触发。请从运行记录的产物区下载调试版。使用 Android 客户端时，设置 `CORS_ORIGINS=http://localhost,https://localhost,capacitor://localhost` 并重建服务，连接时填写手机可访问的服务器地址。
+
+[MIT](LICENSE) · [上游来源](UPSTREAM.md) · [致谢](app/CREDITS.md)
+
+*本项目的灵感来自子弹笔记法。BulletMCP 是独立开源项目，与 Bullet Journal® 或任何商业应用均无隶属关系，也未获得其背书。*

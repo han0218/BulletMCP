@@ -1,0 +1,47 @@
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+# BulletMCP
+
+A self-hosted journal for the web and Android. Plan your week, capture a thought on your phone, and let an agent review open tasks in the same journal.
+
+## Agents built in
+
+Connect to `/mcp` over Streamable HTTP with a separate `MCP_TOKEN`. All 12 tools are discoverable. The default `MCP_READ_ONLY=true` blocks writes.
+
+- **5 reads** list entries, inspect an entry and its history, read daily focus, list habits and fetch a habit heatmap.
+- **7 writes** create and update entries, change status, move or migrate entries, set daily focus and log habit counts.
+
+Set `MCP_READ_ONLY=false` and recreate the service to allow writes. Retry the same operation with the same optional `idempotency_key` to replay its successful result. Tool calls leave an audit trail in `mcp_audit_logs`. See the [Codex, Antigravity and JSON client guide](docs/MCP_SETUP.md).
+
+## Using the journal · v1.2.2
+
+- Swipe through **Day / Week / Month / Year**. Each page follows your finger and responds to a quick flick. The warm, near-black theme pairs a paper texture with ink-like text. Desktop adds a mini calendar in a three-column layout.
+- Capture tasks, notes and events. Collapse children under a parent. Swipe a row either way for two sets of shortcuts, including complete, cancel, archive and migrate. Long-press an entry and hover over a time tab to switch views before dropping it.
+- Check in from the two-column habit shortcuts on mobile’s Day view. In Habits, create, edit and pick colors. Pause a habit to keep its heatmap under **PAUSED**, then resume it anytime. Permanent deletion requires confirmation.
+
+## Run with Docker Compose
+
+```sh
+git clone https://github.com/han0218/BulletMCP.git
+cd BulletMCP
+cp .env.example .env
+```
+
+In `.env`, choose a stable `USER_ID`, set `USER_TIMEZONE` and generate separate random values for `API_TOKEN` and `MCP_TOKEN` (run `openssl rand -hex 32` twice). Choose a connection mode before starting.
+
+- **Local or reverse proxy** — Keep `127.0.0.1:3000`. For public access, adapt [Caddy](deploy/Caddyfile.example) or [Nginx](deploy/nginx.conf.example) for your HTTPS domain.
+- **Direct access** — Set `BIND_HOST=0.0.0.0` and `PORT=18080`. Restrict the port to a trusted network or VPN. HTTP sends tokens in clear text.
+
+Run `docker compose up -d --build`. Open `http://localhost:3000`, your HTTPS domain or `http://<SERVER_IP>:18080` and connect with `API_TOKEN`.
+
+Node 24 serves the UI and API with SQLite in WAL mode via `node:sqlite`. Server-sent events keep clients in sync. Version-checked entry and focus edits return HTTP 409 on conflict. Reload and merge before retrying.
+
+Run `docker compose exec -T server node scripts/backup.mjs` for an online `VACUUM INTO` snapshot. The script checks integrity and stores snapshots in the `journal-backups` volume (14 days by default).
+
+## Android
+
+[GitHub Actions](https://github.com/han0218/BulletMCP/actions/workflows/build-android-apk.yml) builds `bulletmcp-android-debug.apk` on pushes to `main` that change `app/`, or on manual dispatch. Download the debug build from the run’s artifacts. For Android, set `CORS_ORIGINS=http://localhost,https://localhost,capacitor://localhost` and recreate the service. Enter a server URL reachable from your phone.
+
+[MIT](LICENSE) · [Upstream](UPSTREAM.md) · [Credits](app/CREDITS.md)
+
+*Inspired by the bullet journaling method. BulletMCP is an independent open-source project and is not affiliated with or endorsed by Bullet Journal® or any commercial app.*

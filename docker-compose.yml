@@ -1,0 +1,23 @@
+services:
+  server:
+    build: .
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${PORT:-3000}:3000"
+    environment:
+      USER_TIMEZONE: ${USER_TIMEZONE:-Asia/Shanghai}
+      USER_ID: ${USER_ID:?Set USER_ID}
+      API_TOKEN: ${API_TOKEN:-}
+      API_AUTH_DISABLED: ${API_AUTH_DISABLED:-false}
+      MCP_TOKEN: ${MCP_TOKEN:?Set MCP_TOKEN}
+      MCP_READ_ONLY: ${MCP_READ_ONLY:-true}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+    volumes:
+      - journal-data:/data
+      - journal-backups:/backups
+    restart: unless-stopped
+
+volumes:
+  journal-data:
+  journal-backups:

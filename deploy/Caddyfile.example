@@ -1,0 +1,26 @@
+# Use the public DNS name. Caddy obtains a certificate and redirects HTTP to HTTPS.
+# When Caddy is the only entry point, set TRUST_PROXY=true in the server environment.
+bulletmcp.example.com {
+	request_body {
+		max_size 1048576
+	}
+
+	@events path /api/events
+	handle @events {
+		reverse_proxy 127.0.0.1:3000 {
+			header_up X-Real-IP {remote_host}
+			# A positive interval keeps upstream cancellation on client disconnect.
+			# Caddy flushes SSE and unknown-length responses immediately.
+			flush_interval 100ms
+			transport http {
+				read_timeout 1h
+			}
+		}
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:3000 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+}

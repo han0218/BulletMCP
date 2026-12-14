@@ -1,0 +1,13 @@
+.git
+**/.git
+.npm-cache
+**/node_modules
+**/dist
+**/.test-build
+app/android
+server/data
+**/backups
+.browser-check
+.verify-env
+.env
+.env.*
