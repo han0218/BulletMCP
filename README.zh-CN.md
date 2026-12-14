@@ -6,9 +6,16 @@
 
 [在 GitHub Actions 查看 Android APK 构建记录](https://github.com/han0218/BulletMCP/actions/workflows/build-android-apk.yml)
 
+## 桌面端
+
 <p align="center">
-  <a href="docs/screenshots/desktop.png"><img src="docs/screenshots/desktop.png" width="79%" alt="桌面端日视图，包含每日日志、迷你日历和每日重点"></a>
-  <a href="docs/screenshots/mobile.jpg"><img src="docs/screenshots/mobile.jpg" width="18.5%" alt="手机端日视图，包含两列习惯打卡和每日重点"></a>
+  <a href="docs/screenshots/desktop.png"><img src="docs/screenshots/desktop.png" width="100%" alt="桌面端日视图，包含每日日志、迷你日历和每日重点"></a>
+</p>
+
+## 手机端
+
+<p align="center">
+  <a href="docs/screenshots/mobile.jpg"><img src="docs/screenshots/mobile.jpg" width="300" alt="手机端日视图，包含两列习惯打卡和每日重点"></a>
 </p>
 
 ## 内置 MCP 服务
