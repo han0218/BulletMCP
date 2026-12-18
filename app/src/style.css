@@ -683,6 +683,38 @@ h2 {
   background: #383327;
   border-radius: 9px;
 }
+.drop-indicator {
+  position: relative;
+  height: 0;
+  pointer-events: none;
+  z-index: 3;
+}
+.drop-indicator::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -1px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--gold);
+  box-shadow: 0 0 6px #ceb58b55;
+}
+.entry-container[data-nest-target='true'] > .swipe-viewport {
+  border-radius: 10px;
+  box-shadow: inset 0 0 0 1.5px var(--gold);
+  background: #ceb58b14;
+}
+.entry-container[data-nest-target='true'] > .swipe-viewport .gesture-row {
+  background: transparent;
+}
+.sub-entry-row {
+  touch-action: pan-y;
+}
+.sub-entry-row[data-drag-source] {
+  opacity: 0.3;
+  pointer-events: none;
+}
 .content {
   touch-action: pan-y;
 }

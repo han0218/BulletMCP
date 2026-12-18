@@ -249,8 +249,8 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
   api('DELETE', '/api/entries/:id', c => { const item = entries.update(user, c.req.param('id'), { deleted_at: Date.now() }); notify('entries'); return c.json(item) })
   api('POST', '/api/entries/:id/move', async c => {
     const body = await jsonObject(c)
-    const item = entries.move(user, c.req.param('id'), body.scope, body.scope_key, body.sort_order)
-    notify('entries')
+    const { item, changed } = entries.moveEntry(user, c.req.param('id'), body)
+    if (changed) notify('entries')
     return c.json(item)
   })
   api('POST', '/api/entries/:id/migrate', async c => {

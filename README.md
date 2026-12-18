@@ -27,10 +27,11 @@ Connect to `/mcp` over Streamable HTTP with a separate `MCP_TOKEN`. All 12 tools
 
 Set `MCP_READ_ONLY=false` and recreate the service to allow writes. Retry the same operation with the same optional `idempotency_key` to replay its successful result. Tool calls leave an audit trail in `mcp_audit_logs`. See the [Codex, Antigravity and JSON client guide](docs/MCP_SETUP.md).
 
-## Using the journal · v1.2.2
+## Using the journal · v1.2.3
 
 - Swipe through **Day / Week / Month / Year**. Each page follows your finger and responds to a quick flick. The warm, near-black theme pairs a paper texture with ink-like text. Desktop adds a mini calendar in a three-column layout.
-- Capture tasks, notes and events. Collapse children under a parent. Swipe a row either way for two sets of shortcuts, including complete, cancel, archive and migrate. Long-press an entry and hover over a time tab to switch views before dropping it.
+- Capture tasks, notes and events. Collapse children under a parent. Swipe a row either way for two sets of shortcuts, including complete, cancel, archive and migrate.
+- Long-press an entry to reorder it within a list, drop it onto another entry’s middle zone to nest it as a two-level sub-entry, or drag sub-entries to reorder them and pull them back out to the top level. Hover over a time tab while dragging to switch views before dropping, or press Back on Android to cancel.
 - Check in from the two-column habit shortcuts on mobile’s Day view. In Habits, create, edit and pick colors. Pause a habit to keep its heatmap under **PAUSED**, then resume it anytime. Permanent deletion requires confirmation.
 
 ## Run with Docker Compose

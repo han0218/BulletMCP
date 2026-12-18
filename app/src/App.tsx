@@ -10,7 +10,7 @@ import type { Api } from './lib/storage'
 import { addDays, dateKey, keyFor, parseDate, weekDays } from './lib/date'
 import type { Connection, DailyFocus, Entry, EntryType, Habit, Heatmap, Scope } from './lib/types'
 import { EntryList } from './EntryList'
-import { useEntryDrag } from './useEntryDrag'
+import { useEntryDrag, type MoveTarget } from './useEntryDrag'
 import { useDraft } from './useDraft'
 import './style.css'
 
@@ -27,6 +27,7 @@ export default function App() {
   const [drawer, setDrawer] = useState(false)
   const [settings, setSettings] = useState(!journal.connection)
   const handleBack = useEffectEvent(() => {
+    if (drag.cancel()) return
     // The last modal is painted on top. Reuse its close action for draft checks.
     const close = Array.from(document.querySelectorAll<HTMLButtonElement>('.modal-close')).at(-1)
     if (close) {
@@ -110,9 +111,40 @@ export default function App() {
   const editStatus = (entry: Entry, status: string) => run(() => api!.request(`/api/entries/${entry.id}`,'PATCH',{status}))
   const items = (filter: (entry: Entry) => boolean) => entries.filter(filter)
   const [openSwipe, setOpenSwipe] = useState<string | null>(null)
-  const move = (entry:Entry, targetScope:Scope, key:string) => run(() => api!.request(`/api/entries/${entry.id}/move`,'POST',{scope:targetScope,scope_key:key}))
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set())
+  const toggleExpand = (id: string) => setExpandedIds(prev => {
+    const next = new Set(prev)
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+    return next
+  })
+  const move = (entry:Entry, target:MoveTarget) => {
+    const pending = journal.optimisticMove(entry, target)
+    if (target.parentId) {
+      setExpandedIds(prev => prev.has(target.parentId!) ? prev : new Set(prev).add(target.parentId!))
+    }
+    const body: Record<string, unknown> = {
+      scope: target.scope,
+      scope_key: target.key,
+      ...(target.targetIndex !== undefined ? { target_index: target.targetIndex } : {}),
+      ...((entry.parent_id ?? null) !== null || target.parentId !== null ? { parent_id: target.parentId } : {}),
+      base_version: entry.version,
+    }
+    void (async () => {
+      try {
+        await api!.request(`/api/entries/${entry.id}/move`,'POST',body)
+        pending.commit()
+        await journal.refresh()
+        setFailure('')
+      } catch (error) {
+        pending.rollback()
+        setFailure(error instanceof Error ? error.message : 'Something went wrong')
+        void journal.refresh()
+      }
+    })()
+  }
   const drag = useEntryDrag(move, journal.setScope)
-  const renderRows = (list: Entry[]) => <EntryList entries={list} openSwipe={openSwipe} setOpenSwipe={setOpenSwipe} onOpen={setDetail} onStatus={editStatus} onDelete={remove} onArchive={entry => run(() => api!.request(`/api/entries/${entry.id}`,'PATCH',{archived:1}))} onMigrate={setMigrate} onDragStart={drag.start} draggedEntryId={drag.preview?.entry.id} />
+  const renderRows = (list: Entry[], listScope: Scope, listKey: string) => <EntryList entries={list} dropIndicator={drag.indicator?.scope === listScope && drag.indicator.key === listKey ? drag.indicator : null} expandedIds={expandedIds} onToggleExpand={toggleExpand} openSwipe={openSwipe} setOpenSwipe={setOpenSwipe} onOpen={setDetail} onStatus={editStatus} onDelete={remove} onArchive={entry => run(() => api!.request(`/api/entries/${entry.id}`,'PATCH',{archived:1}))} onMigrate={setMigrate} onDragStart={drag.start} draggedEntryId={drag.preview?.entry.id} />
   const periodEntries = items(entry => entry.scope === scope && entry.scope_key === keyFor(scope,date))
   const moveDate = (direction: number) => {
     const next = new Date(date)
@@ -152,8 +184,8 @@ export default function App() {
       <div className="date-nav"><button onClick={() => moveDate(-1)} aria-label="Previous"><ChevronLeft/></button><div><p className="eyebrow">{scope==='day'?date.toLocaleDateString('en-US',{weekday:'long'})+' · '+date.getFullYear():title(scope)+' log'}</p><h1>{scope === 'day' ? date.toLocaleDateString('en-US',{month:'long',day:'numeric'}) : scope === 'week' ? `${shortDate(weekDays(date)[0])} – ${shortDate(weekDays(date)[6])}` : scope === 'month' ? date.toLocaleDateString('en-US',{month:'long',year:'numeric'}) : date.getFullYear()}</h1></div><button onClick={() => moveDate(1)} aria-label="Next"><ChevronRight/></button>{dateKey(date) !== today() && <button className="today-button" onClick={() => journal.setDate(parseDate(today()))}>Today</button>}</div>
       {scope==='day' && <MiniCalendar date={date} today={today()} select={journal.setDate}/> }
       {scope === 'day' && habits.length > 0 && <section className="habits-strip"><div className="section-label">Habits</div><div className="habit-pills">{habits.map(habit => <button key={habit.id} onClick={() => checkHabit(habit)}><Ring habit={habit}/><span>{habit.name}<small>{habit.count ?? 0} / {habit.daily_goal}</small></span></button>)}</div></section>}
-      {scope !== 'day' && <section className="pool drop-zone" data-drop-scope={scope} data-drop-key={keyFor(scope,date)}><div className="section-label">ALL {scope.toUpperCase()}</div>{renderRows(periodEntries)}</section>}
-      {scope === 'day' ? <section className="day-entries drop-zone" data-drop-scope="day" data-drop-key={dateKey(date)}><div className="log"><div className="section-label">Daily log</div>{renderRows(periodEntries)}<button className="inline-add" onClick={()=>setNewEntry(true)}><Plus/>New entry</button></div><FocusCard key={JSON.stringify([dataSource,dateKey(date)])} draftKey={`bullet.draft.focus:${JSON.stringify([dataSource,dateKey(date)])}`} focus={focus} onSave={async (content,base_version) => {
+      {scope !== 'day' && <section className="pool drop-zone" data-drop-scope={scope} data-drop-key={keyFor(scope,date)}><div className="section-label">ALL {scope.toUpperCase()}</div>{renderRows(periodEntries, scope, keyFor(scope,date))}</section>}
+      {scope === 'day' ? <section className="day-entries drop-zone" data-drop-scope="day" data-drop-key={dateKey(date)}><div className="log"><div className="section-label">Daily log</div>{renderRows(periodEntries, 'day', dateKey(date))}<button className="inline-add" onClick={()=>setNewEntry(true)}><Plus/>New entry</button></div><FocusCard key={JSON.stringify([dataSource,dateKey(date)])} draftKey={`bullet.draft.focus:${JSON.stringify([dataSource,dateKey(date)])}`} focus={focus} onSave={async (content,base_version) => {
         const saved = await api!.request<DailyFocus>(`/api/focus/${dateKey(date)}`,'PUT',{content,base_version})
         journal.updateFocus(saved)
         return saved
@@ -173,7 +205,7 @@ export default function App() {
           <button className="group-label" onClick={drillDown} aria-current={isToday ? 'date' : undefined} aria-label={monthDay ? group.label : undefined}>
             {monthDay ? <><span>{monthDay.getDate()}</span><span>{weekdays[monthDay.getDay()]}</span></> : <>{group.label}{isToday && <span> TODAY</span>}</>}
           </button>
-          <div className="date-group-entries">{renderRows(items(item => item.scope === childScope && item.scope_key === group.key))}</div>
+          <div className="date-group-entries">{renderRows(items(item => item.scope === childScope && item.scope_key === group.key), childScope, group.key)}</div>
         </section>
       })}
     </main> : <main className="content"><div className="page-heading"><div><p className="eyebrow">BUILD YOUR RHYTHM</p><h1>Habits</h1></div><button className="outlined" onClick={() => setHabitEditor('new')}>+ New habit</button></div>

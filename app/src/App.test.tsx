@@ -2,6 +2,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import App from './App'
+import { applyOptimisticEntryMove } from './store'
 import type { DailyFocus, Entry } from './lib/types'
 
 const day = '2026-12-11'
@@ -476,4 +477,441 @@ it('drops stale mouse swipes on hover, failed capture, cancellation and capture 
     mouse('pointerup',80,0)
   })
   expect(shownDate()).toBe('December 12')
+})
+
+it('reorders tasks inside Today with indicator line, optimistic updates, no-op drop and rollback on error', async () => {
+  vi.useFakeTimers()
+  let list: Entry[] = [
+    { ...entry('first', 'First'), sort_order: 0, version: 1 },
+    { ...entry('second', 'Second'), sort_order: 1, version: 1 },
+    { ...entry('third', 'Third'), sort_order: 2, version: 1 },
+    { ...entry('done', 'Done'), status: 'completed', sort_order: 3, version: 1 },
+  ]
+  let pendingMove: ((response: Response) => void) | undefined
+  let failNextMove = false
+  const moveBodies: { id: string; body: Record<string, unknown> }[] = []
+  serve({
+    route: (url, request) => {
+      if (url.pathname === '/api/entries') return json(list)
+      if (url.pathname.endsWith('/move') && request.method === 'POST') {
+        const id = url.pathname.split('/')[3]
+        const body = JSON.parse(String(request.body)) as Record<string, unknown>
+        moveBodies.push({ id, body })
+        if (failNextMove) {
+          failNextMove = false
+          return json({ error: 'Entry changed before it was moved' }, 409)
+        }
+        const active = list.filter(item => item.status !== 'completed')
+        const doneItems = list.filter(item => item.status === 'completed')
+        const moving = active.find(item => item.id === id)!
+        const rest = active.filter(item => item.id !== id)
+        const idx = Number(body.target_index)
+        const nextActive = [...rest.slice(0, idx), { ...moving, version: moving.version + 1 }, ...rest.slice(idx)]
+          .map((item, index) => ({ ...item, sort_order: index }))
+        list = [...nextActive, ...doneItems]
+        return new Promise(resolve => { pendingMove = resolve })
+      }
+    },
+  })
+
+  await act(async () => root.render(<App />))
+  const dayZone = query('.day-entries.drop-zone')
+  const stubRowRects = () => {
+    const rows = container.querySelectorAll<HTMLElement>('.entry-list > .entry-container > .swipe-viewport > .entry-row')
+    rows.forEach((row, index) => {
+      const top = 100 + index * 50
+      Object.defineProperty(row, 'getBoundingClientRect', {
+        configurable: true,
+        value: () => ({ left: 0, right: 300, top, bottom: top + 50, width: 300, height: 50, x: 0, y: top, toJSON: () => ({}) }),
+      })
+    })
+  }
+  const activeTitles = () => Array.from(container.querySelectorAll('.entry-list > .entry-container .entry-text span')).map(el => el.textContent)
+  const hitTest = Object.getOwnPropertyDescriptor(document, 'elementFromPoint')
+  Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => dayZone })
+  const send = (target: EventTarget, type: string, y: number) => target.dispatchEvent(
+    new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1, isPrimary: true, button: 0, clientX: 80, clientY: y, pointerType: 'touch' }),
+  )
+
+  try {
+    expect(activeTitles()).toEqual(['First', 'Second', 'Third'])
+
+    // 1. Drag bottom (Third) to top (above First midline 125)
+    stubRowRects()
+    const thirdRow = container.querySelector<HTMLElement>('[data-entry-id="third"] .gesture-row')!
+    act(() => { send(thirdRow, 'pointerdown', 220); vi.advanceTimersByTime(240) })
+    act(() => { send(document, 'pointermove', 110) })
+    expect(query('.drop-indicator').dataset.dropIndex).toBe('0')
+    expect(dayZone.classList.contains('drop-hover')).toBe(false)
+    await act(async () => { send(document, 'pointerup', 110) })
+    // Optimistically reordered BEFORE server resolves
+    expect(activeTitles()).toEqual(['Third', 'First', 'Second'])
+    expect(container.querySelector('.drop-indicator')).toBeNull()
+    expect(moveBodies.at(-1)).toEqual({ id: 'third', body: { scope: 'day', scope_key: day, target_index: 0, base_version: 1 } })
+    await act(async () => { pendingMove!(json(list[0])) })
+    expect(activeTitles()).toEqual(['Third', 'First', 'Second'])
+
+    // 2. Drag middle (First at index 1) to bottom (below Second midline 225)
+    stubRowRects()
+    const firstRow = container.querySelector<HTMLElement>('[data-entry-id="first"] .gesture-row')!
+    act(() => { send(firstRow, 'pointerdown', 170); vi.advanceTimersByTime(240) })
+    act(() => { send(document, 'pointermove', 240) })
+    expect(query('.drop-indicator').dataset.dropIndex).toBe('3')
+    await act(async () => { send(document, 'pointerup', 240) })
+    expect(activeTitles()).toEqual(['Third', 'Second', 'First'])
+    expect(moveBodies.at(-1)).toEqual({ id: 'first', body: { scope: 'day', scope_key: day, target_index: 2, base_version: 1 } })
+    await act(async () => { pendingMove!(json(list[2])) })
+    expect(activeTitles()).toEqual(['Third', 'Second', 'First'])
+
+    // 3. Drag back to original position -> no indicator, no request, no error
+    stubRowRects()
+    const beforeCount = moveBodies.length
+    const secondRow = container.querySelector<HTMLElement>('[data-entry-id="second"] .gesture-row')!
+    act(() => { send(secondRow, 'pointerdown', 170); vi.advanceTimersByTime(240) })
+    act(() => { send(document, 'pointermove', 165) })
+    expect(container.querySelector('.drop-indicator')).toBeNull()
+    await act(async () => { send(document, 'pointerup', 165) })
+    expect(moveBodies).toHaveLength(beforeCount)
+    expect(container.querySelector('[role=alert]')).toBeNull()
+    expect(activeTitles()).toEqual(['Third', 'Second', 'First'])
+
+    // 4. Server 409 rolls back optimistic order and shows alert
+    stubRowRects()
+    failNextMove = true
+    const bottomRow = container.querySelector<HTMLElement>('[data-entry-id="first"] .gesture-row')!
+    act(() => { send(bottomRow, 'pointerdown', 220); vi.advanceTimersByTime(240) })
+    act(() => { send(document, 'pointermove', 110) })
+    await act(async () => { send(document, 'pointerup', 110) })
+    expect(activeTitles()).toEqual(['Third', 'Second', 'First'])
+    expect(query('[role=alert]').textContent).toContain('Entry changed before it was moved')
+  } finally {
+    if (hitTest) Object.defineProperty(document, 'elementFromPoint', hitTest)
+    else Reflect.deleteProperty(document, 'elementFromPoint')
+  }
+})
+
+it('preserves cross-day drag and drop in Week view', async () => {
+  vi.useFakeTimers()
+  const day1Entry = { ...entry('a', 'Alpha'), scope_key: day, sort_order: 0, version: 2 }
+  const day2Entry = { ...entry('b', 'Beta'), scope_key: nextDay, sort_order: 0, version: 1 }
+  let list: Entry[] = [day1Entry, day2Entry]
+  const moves: { id: string; body: Record<string, unknown> }[] = []
+  serve({
+    route: (url, request) => {
+      if (url.pathname === '/api/entries') return json(list)
+      if (url.pathname.endsWith('/move') && request.method === 'POST') {
+        const id = url.pathname.split('/')[3]
+        const body = JSON.parse(String(request.body)) as Record<string, unknown>
+        moves.push({ id, body })
+        list = list.map(item => item.id === id ? { ...item, scope: body.scope as Entry['scope'], scope_key: String(body.scope_key), version: item.version + 1 } : item)
+        return json(list.find(item => item.id === id))
+      }
+    },
+  })
+  await act(async () => root.render(<App />))
+  await click('Week')
+  const targetZone = container.querySelector<HTMLElement>(`.date-group.drop-zone[data-drop-key="${nextDay}"]`)!
+  const targetRow = targetZone.querySelector<HTMLElement>('.entry-list > .entry-container > .swipe-viewport > .entry-row')!
+  Object.defineProperty(targetRow, 'getBoundingClientRect', {
+    configurable: true,
+    value: () => ({ left: 0, right: 300, top: 300, bottom: 350, width: 300, height: 50, x: 0, y: 300, toJSON: () => ({}) }),
+  })
+  const hitTest = Object.getOwnPropertyDescriptor(document, 'elementFromPoint')
+  Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => targetZone })
+  const send = (target: EventTarget, type: string, y: number) => target.dispatchEvent(
+    new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1, isPrimary: true, button: 0, clientX: 80, clientY: y, pointerType: 'touch' }),
+  )
+  try {
+    const sourceRow = container.querySelector<HTMLElement>('[data-entry-id="a"] .gesture-row')!
+    act(() => { send(sourceRow, 'pointerdown', 120); vi.advanceTimersByTime(240) })
+    act(() => { send(document, 'pointermove', 340) })
+    expect(targetZone.classList.contains('drop-hover')).toBe(true)
+    expect(targetZone.querySelector<HTMLElement>('.drop-indicator')?.dataset.dropIndex).toBe('1')
+    await act(async () => { send(document, 'pointerup', 340) })
+    expect(moves).toEqual([{ id: 'a', body: { scope: 'day', scope_key: nextDay, target_index: 1, base_version: 2 } }])
+    expect(targetZone.querySelectorAll('.entry-list > .entry-container')).toHaveLength(2)
+  } finally {
+    if (hitTest) Object.defineProperty(document, 'elementFromPoint', hitTest)
+    else Reflect.deleteProperty(document, 'elementFromPoint')
+  }
+})
+
+it('supports 2-level drag nesting, child reordering, promoting to top-level and blocks 3rd-level nesting', async () => {
+  vi.useFakeTimers()
+  let list: Entry[] = [
+    { ...entry('parentA', 'Parent A'), sort_order: 0, version: 1, children: [] },
+    { ...entry('parentB', 'Parent B'), sort_order: 1, version: 1, children: [] },
+    { ...entry('loose', 'Loose'), sort_order: 2, version: 1, children: [] },
+  ]
+  const moves: { id: string; body: Record<string, unknown> }[] = []
+  const applyServerMove = (id: string, body: Record<string, unknown>) => {
+    const hasParent = Object.prototype.hasOwnProperty.call(body, 'parent_id')
+    const targetParentId = hasParent ? (body.parent_id as string | null) : null
+    const targetIndex = typeof body.target_index === 'number' ? body.target_index : undefined
+    let moving: Entry | undefined
+    list = list.filter(item => {
+      if (item.id === id) { moving = item; return false }
+      return true
+    }).map(item => {
+      const found = item.children?.find(c => c.id === id)
+      if (!found) return item
+      moving = found
+      return { ...item, children: (item.children ?? []).filter(c => c.id !== id).map((c, idx) => ({ ...c, sort_order: idx })) }
+    })
+    const updated: Entry = { ...moving!, parent_id: targetParentId, version: moving!.version + 1, children: targetParentId ? undefined : [] }
+    if (targetParentId) {
+      list = list.map(item => {
+        if (item.id !== targetParentId) return item
+        const kids = item.children ?? []
+        const idx = targetIndex !== undefined ? Math.min(targetIndex, kids.length) : kids.length
+        return { ...item, children: [...kids.slice(0, idx), updated, ...kids.slice(idx)].map((c, i) => ({ ...c, sort_order: i })) }
+      })
+    } else {
+      const idx = targetIndex !== undefined ? Math.min(targetIndex, list.length) : list.length
+      list = [...list.slice(0, idx), updated, ...list.slice(idx)].map((item, i) => ({ ...item, sort_order: i }))
+    }
+    return updated
+  }
+  serve({
+    route: (url, request) => {
+      if (url.pathname === '/api/entries') return json(list)
+      if (url.pathname === '/api/badges') return json({ day: list.length, week: 0, month: 0, year: 0 })
+      if (url.pathname.endsWith('/move') && request.method === 'POST') {
+        const id = url.pathname.split('/')[3]
+        const body = JSON.parse(String(request.body)) as Record<string, unknown>
+        moves.push({ id, body })
+        return json(applyServerMove(id, body))
+      }
+    },
+  })
+
+  await act(async () => root.render(<App />))
+  const dayZone = query('.day-entries.drop-zone')
+  const hitTest = Object.getOwnPropertyDescriptor(document, 'elementFromPoint')
+  Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => dayZone })
+  const send = (target: EventTarget, type: string, y: number) => target.dispatchEvent(
+    new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1, isPrimary: true, button: 0, clientX: 80, clientY: y, pointerType: 'touch' }),
+  )
+  const stubRect = (el: HTMLElement, top: number, height: number) => Object.defineProperty(el, 'getBoundingClientRect', {
+    configurable: true,
+    value: () => ({ left: 0, right: 300, top, bottom: top + height, width: 300, height, x: 0, y: top, toJSON: () => ({}) }),
+  })
+  const stubLayout = () => {
+    let y = 100
+    container.querySelectorAll<HTMLElement>('.entry-list > .entry-container').forEach(box => {
+      const row = box.querySelector<HTMLElement>(':scope > .swipe-viewport > .entry-row')!
+      stubRect(row, y, 50)
+      y += 50
+      box.querySelectorAll<HTMLElement>(':scope > .sub-entries > .sub-entry-row').forEach(sub => {
+        stubRect(sub, y, 40)
+        y += 40
+      })
+    })
+  }
+  const topTitles = () => Array.from(container.querySelectorAll('.entry-list > .entry-container > .swipe-viewport .entry-text span')).map(el => el.textContent)
+  const subTitles = (parentId: string) => Array.from(container.querySelectorAll(`[data-sub-list="${parentId}"] .sub-entry-row .entry-text span`)).map(el => el.textContent)
+  const dayBadge = () => query('.bottom-nav button.active span').textContent
+
+  try {
+    expect(topTitles()).toEqual(['Parent A', 'Parent B', 'Loose'])
+    expect(dayBadge()).toBe('3')
+
+    // 1. Drag Loose onto middle 40% of Parent A (100..150 -> center 125) -> nest box + auto-expand + badge 3->2
+    stubLayout()
+    const looseRow = container.querySelector<HTMLElement>('[data-entry-id="loose"] .gesture-row')!
+    act(() => { send(looseRow, 'pointerdown', 220); vi.advanceTimersByTime(240) })
+    act(() => { send(document, 'pointermove', 125) })
+    expect(container.querySelector('[data-entry-id="parentA"]')?.getAttribute('data-nest-target')).toBe('true')
+    expect(container.querySelector('.drop-indicator')).toBeNull()
+    await act(async () => { send(document, 'pointerup', 125) })
+    expect(topTitles()).toEqual(['Parent A', 'Parent B'])
+    expect(subTitles('parentA')).toEqual(['Loose'])
+    expect(dayBadge()).toBe('2')
+    expect(moves.at(-1)).toEqual({ id: 'loose', body: { scope: 'day', scope_key: day, parent_id: 'parentA', base_version: 1 } })
+
+    // 2. Forbid 3rd-level nesting: Parent A (has child) dragged over Parent B center -> NO nest box, only 50/50 line
+    stubLayout() // ParentA 100..150, Loose 150..190, ParentB 190..240
+    const parentARow = container.querySelector<HTMLElement>('[data-entry-id="parentA"] .gesture-row')!
+    act(() => { send(parentARow, 'pointerdown', 120); vi.advanceTimersByTime(240) })
+    act(() => { send(document, 'pointermove', 215) })
+    expect(container.querySelector('[data-nest-target="true"]')).toBeNull()
+    expect(query('.drop-indicator').dataset.dropIndex).toBe('2')
+    act(() => { document.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 1 })) })
+
+    // Also add Child 2 under Parent A so we can test sub-entry reorder + cannot nest into sub-entry
+    list = list.map(item => item.id === 'parentA'
+      ? { ...item, children: [...(item.children ?? []), { ...entry('child2', 'Child 2'), parent_id: 'parentA', sort_order: 1, version: 1 }] }
+      : item)
+    await act(async () => window.dispatchEvent(new Event('focus')))
+    expect(subTitles('parentA')).toEqual(['Loose', 'Child 2'])
+
+    // Drag Parent B (childless) over sub-entry Loose center -> NO nest box, only indented sub-list line
+    stubLayout() // ParentA 100..150, Loose 150..190, Child2 190..230, ParentB 230..280
+    const parentBRow = container.querySelector<HTMLElement>('[data-entry-id="parentB"] .gesture-row')!
+    act(() => { send(parentBRow, 'pointerdown', 250); vi.advanceTimersByTime(240) })
+    act(() => { send(document, 'pointermove', 170) })
+    expect(container.querySelector('[data-nest-target="true"]')).toBeNull()
+    expect(query('.sub-drop-indicator').dataset.dropParent).toBe('parentA')
+    act(() => { document.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 1 })) })
+
+    // 3. Reorder sub-entries inside Parent A: drag Child 2 above Loose midline (170)
+    stubLayout()
+    const child2Row = container.querySelector<HTMLElement>('.sub-entry-row[data-entry-id="child2"]')!
+    act(() => { send(child2Row, 'pointerdown', 210); vi.advanceTimersByTime(240) })
+    act(() => { send(document, 'pointermove', 160) })
+    expect(query('.sub-drop-indicator').dataset.dropParent).toBe('parentA')
+    expect(query('.sub-drop-indicator').dataset.dropIndex).toBe('0')
+    await act(async () => { send(document, 'pointerup', 160) })
+    expect(subTitles('parentA')).toEqual(['Child 2', 'Loose'])
+    expect(moves.at(-1)).toEqual({ id: 'child2', body: { scope: 'day', scope_key: day, parent_id: 'parentA', target_index: 0, base_version: 1 } })
+
+    // 4. Promote sub-entry Child 2 out to top-level below Parent B (bottom 30% of ParentB 230..280 -> y=270)
+    stubLayout()
+    const movedChild2Row = container.querySelector<HTMLElement>('.sub-entry-row[data-entry-id="child2"]')!
+    act(() => { send(movedChild2Row, 'pointerdown', 170); vi.advanceTimersByTime(240) })
+    act(() => { send(document, 'pointermove', 270) })
+    expect(container.querySelector('.sub-drop-indicator')).toBeNull()
+    expect(query('.drop-indicator').dataset.dropIndex).toBe('2')
+    await act(async () => { send(document, 'pointerup', 270) })
+    expect(topTitles()).toEqual(['Parent A', 'Parent B', 'Child 2'])
+    expect(subTitles('parentA')).toEqual(['Loose'])
+    expect(dayBadge()).toBe('3')
+    expect(moves.at(-1)).toEqual({ id: 'child2', body: { scope: 'day', scope_key: day, parent_id: null, target_index: 2, base_version: 2 } })
+
+    // 5. Reparent sub-entry Loose from Parent A into Parent B middle 40% (190..240 -> center 215)
+    stubLayout()
+    const looseSubRow = container.querySelector<HTMLElement>('.sub-entry-row[data-entry-id="loose"]')!
+    act(() => { send(looseSubRow, 'pointerdown', 170); vi.advanceTimersByTime(240) })
+    act(() => { send(document, 'pointermove', 215) })
+    expect(container.querySelector('[data-entry-id="parentB"]')?.getAttribute('data-nest-target')).toBe('true')
+    await act(async () => { send(document, 'pointerup', 215) })
+    expect(subTitles('parentA')).toEqual([])
+    expect(subTitles('parentB')).toEqual(['Loose'])
+    expect(moves.at(-1)).toEqual({ id: 'loose', body: { scope: 'day', scope_key: day, parent_id: 'parentB', base_version: 2 } })
+  } finally {
+    if (hitTest) Object.defineProperty(document, 'elementFromPoint', hitTest)
+    else Reflect.deleteProperty(document, 'elementFromPoint')
+  }
+})
+
+it('appends cross-pool moves without targetIndex to the end, matching server ordering', () => {
+  const dayEntry = { ...entry('d1', 'Day Task'), scope: 'day' as const, scope_key: day, sort_order: 0 }
+  const week1 = { ...entry('w1', 'Week 1'), scope: 'week' as const, scope_key: '2026-W50', sort_order: 0 }
+  const week2 = { ...entry('w2', 'Week 2'), scope: 'week' as const, scope_key: '2026-W50', sort_order: 1 }
+  const next = applyOptimisticEntryMove([dayEntry, week1, week2], dayEntry, { scope: 'week', key: '2026-W50', parentId: null })
+  const weekItems = next.filter(item => item.scope === 'week')
+  expect(weekItems.map(item => [item.id, item.sort_order])).toEqual([['w1', 0], ['w2', 1], ['d1', 2]])
+})
+
+it('rolls back concurrent rapid drags cleanly to server baseline and badges when both fail offline', async () => {
+  vi.useFakeTimers()
+  const initial: Entry[] = [
+    { ...entry('a', 'A'), sort_order: 0, version: 1, children: [] },
+    { ...entry('b', 'B'), sort_order: 1, version: 1, children: [] },
+    { ...entry('c', 'C'), sort_order: 2, version: 1, children: [] },
+  ]
+  const rejectors: ((err: Error) => void)[] = []
+  serve({
+    route: (url, request) => {
+      if (url.pathname === '/api/entries') return json(initial)
+      if (url.pathname === '/api/badges') return json({ day: 3, week: 0, month: 0, year: 0 })
+      if (url.pathname.endsWith('/move') && request.method === 'POST') {
+        return new Promise((_resolve, reject) => { rejectors.push(reject) })
+      }
+    },
+  })
+  await act(async () => root.render(<App />))
+  const dayZone = query('.day-entries.drop-zone')
+  const hitTest = Object.getOwnPropertyDescriptor(document, 'elementFromPoint')
+  Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => dayZone })
+  const send = (target: EventTarget, type: string, y: number) => target.dispatchEvent(
+    new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1, isPrimary: true, button: 0, clientX: 80, clientY: y, pointerType: 'touch' }),
+  )
+  const stubLayout = () => {
+    let y = 100
+    container.querySelectorAll<HTMLElement>('.entry-list > .entry-container').forEach(box => {
+      const row = box.querySelector<HTMLElement>(':scope > .swipe-viewport > .entry-row')!
+      const top = y
+      Object.defineProperty(row, 'getBoundingClientRect', {
+        configurable: true,
+        value: () => ({ left: 0, right: 300, top, bottom: top + 50, width: 300, height: 50, x: 0, y: top, toJSON: () => ({}) }),
+      })
+      y += 50
+      box.querySelectorAll<HTMLElement>(':scope > .sub-entries > .sub-entry-row').forEach(sub => {
+        const subTop = y
+        Object.defineProperty(sub, 'getBoundingClientRect', {
+          configurable: true,
+          value: () => ({ left: 0, right: 300, top: subTop, bottom: subTop + 40, width: 300, height: 40, x: 0, y: subTop, toJSON: () => ({}) }),
+        })
+        y += 40
+      })
+    })
+  }
+  const topTitles = () => Array.from(container.querySelectorAll('.entry-list > .entry-container > .swipe-viewport .entry-text span')).map(el => el.textContent)
+  const dayBadge = () => query('.bottom-nav button.active span').textContent
+
+  try {
+    // Drag 1: nest C into A (badge 3 -> 2)
+    stubLayout()
+    const rowC = container.querySelector<HTMLElement>('[data-entry-id="c"] .gesture-row')!
+    act(() => { send(rowC, 'pointerdown', 220); vi.advanceTimersByTime(240) })
+    act(() => { send(document, 'pointermove', 125) })
+    await act(async () => { send(document, 'pointerup', 125) })
+    expect(topTitles()).toEqual(['A', 'B'])
+    expect(dayBadge()).toBe('2')
+
+    // Drag 2 immediately before Drag 1 settles: move B to top (above A)
+    stubLayout() // A 100..150, C 150..190, B 190..240
+    const rowB = container.querySelector<HTMLElement>('[data-entry-id="b"] .gesture-row')!
+    act(() => { send(rowB, 'pointerdown', 210); vi.advanceTimersByTime(240) })
+    act(() => { send(document, 'pointermove', 105) })
+    await act(async () => { send(document, 'pointerup', 105) })
+    expect(topTitles()).toEqual(['B', 'A'])
+    expect(dayBadge()).toBe('2')
+    expect(rejectors).toHaveLength(2)
+
+    // Go offline so refresh() cannot bail us out; reject #1 then #2
+    vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+    await act(async () => { rejectors[0](new TypeError('offline')) })
+    // #1 rolled back (C back at top-level, badge restored to 3), #2 still projected (B at top)
+    expect(topTitles()).toEqual(['B', 'A', 'C'])
+    expect(dayBadge()).toBe('3')
+
+    await act(async () => { rejectors[1](new TypeError('offline')) })
+    // Both failed -> exact original server baseline restored!
+    expect(topTitles()).toEqual(['A', 'B', 'C'])
+    expect(dayBadge()).toBe('3')
+  } finally {
+    if (hitTest) Object.defineProperty(document, 'elementFromPoint', hitTest)
+    else Reflect.deleteProperty(document, 'elementFromPoint')
+  }
+})
+
+it('cancels an active drag on Android back instead of minimizing', async () => {
+  vi.useFakeTimers()
+  android.minimize.mockClear()
+  android.platform.mockReturnValueOnce('android')
+  const server = serve({ initialEntries: [entry('one', 'One'), entry('two', 'Two')] })
+  await act(async () => root.render(<App />))
+  const back = () => act(async () => android.listen.mock.calls.at(-1)![1]())
+  const dayZone = query('.day-entries.drop-zone')
+  const hitTest = Object.getOwnPropertyDescriptor(document, 'elementFromPoint')
+  Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => dayZone })
+  try {
+    const row = container.querySelector<HTMLElement>('[data-entry-id="one"] .gesture-row')!
+    act(() => {
+      row.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerId: 1, isPrimary: true, button: 0, clientX: 80, clientY: 120, pointerType: 'touch' }))
+      vi.advanceTimersByTime(240)
+    })
+    expect(container.querySelector('[data-drag-source]')).not.toBeNull()
+    expect(document.body.style.overflow).toBe('hidden')
+    await back()
+    expect(container.querySelector('[data-drag-source]')).toBeNull()
+    expect(document.body.style.overflow).toBe('')
+    expect(android.minimize).not.toHaveBeenCalled()
+    expect(server.requests('/api/entries/one/move')).toHaveLength(0)
+  } finally {
+    if (hitTest) Object.defineProperty(document, 'elementFromPoint', hitTest)
+    else Reflect.deleteProperty(document, 'elementFromPoint')
+  }
 })
