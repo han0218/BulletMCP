@@ -31,16 +31,74 @@ const newEntry = z.object({
   parent_id: z.string().min(1).max(200).nullable().optional(),
   sort_order: z.number().optional(),
 })
-const updateEntry = z.object(editable).partial().extend({ base_version: z.number().int().positive().optional() })
+const updateEntry = z.object(editable).partial().extend({
+  base_version: z.number().int().positive().optional(),
+  restore_ids: z.array(z.string().min(1).max(200)).max(20).optional(),
+  cascade: z.boolean().optional(),
+  expected_deleted_at: z.number().int().positive().optional(),
+})
 const nonNegativeInt = z.number().int().min(0)
 const positiveInt = z.number().int().positive()
 const nullableParentId = z.string().min(1).max(200).nullable()
 export type EntryTombstone = { id: string, scope: Scope, scope_key: string, deleted: true }
+export type ForwardedTo = { id: string, scope: Scope, scope_key: string, status: string }
 
 export class Entries {
   private db: DatabaseSync
   private zone: string
   constructor(db: DatabaseSync, zone = 'Asia/Shanghai') { this.db = db; this.zone = zone }
+
+  private forwardMap(user: string): Map<string, Entry[]> {
+    const rows = this.db.prepare(`
+      SELECT id, scope, scope_key, status, migrated_from, deleted_at, created_at
+      FROM entries
+      WHERE user_id = ? AND migrated_from IS NOT NULL
+      ORDER BY created_at DESC, rowid DESC
+    `).all(user) as Entry[]
+    const byFrom = new Map<string, Entry[]>()
+    for (const row of rows) {
+      const from = String(row.migrated_from)
+      let bucket = byFrom.get(from)
+      if (!bucket) {
+        bucket = []
+        byFrom.set(from, bucket)
+      }
+      bucket.push(row)
+    }
+    return byFrom
+  }
+
+  private resolveForwarded(startId: string, byFrom: Map<string, Entry[]>, seen = new Set<string>([startId])): ForwardedTo | undefined {
+    let currentId = startId
+    let latest: Entry | undefined
+    while (true) {
+      const nexts = byFrom.get(currentId)
+      if (!nexts) break
+      const next = nexts.find(candidate => !seen.has(String(candidate.id)))
+      if (!next) break
+      const nextId = String(next.id)
+      seen.add(nextId)
+      latest = next
+      currentId = nextId
+    }
+    if (!latest) return undefined
+    return {
+      id: String(latest.id),
+      scope: latest.scope as Scope,
+      scope_key: String(latest.scope_key),
+      status: latest.deleted_at !== null ? 'deleted' : String(latest.status),
+    }
+  }
+
+  private attachForwarded(user: string, rows: Entry[], existingMap?: Map<string, Entry[]>): Entry[] {
+    if (!rows.some(row => row.status === 'migrated' || row.status === 'scheduled')) return rows
+    const byFrom = existingMap ?? this.forwardMap(user)
+    return rows.map(row => {
+      if (row.status !== 'migrated' && row.status !== 'scheduled') return row
+      const forwarded_to = this.resolveForwarded(String(row.id), byFrom)
+      return forwarded_to ? { ...row, forwarded_to } : row
+    })
+  }
 
   get(user: string, id: string): Entry {
     const entry = this.db.prepare('SELECT * FROM entries WHERE id = ? AND user_id = ? AND deleted_at IS NULL').get(id, user)
@@ -53,7 +111,8 @@ export class Entries {
   }
 
   children(user: string, id: string): Entry[] {
-    return this.db.prepare('SELECT * FROM entries WHERE user_id = ? AND parent_id = ? AND archived = 0 AND deleted_at IS NULL ORDER BY sort_order, created_at, id').all(user, id)
+    const rows = this.db.prepare('SELECT * FROM entries WHERE user_id = ? AND parent_id = ? AND archived = 0 AND deleted_at IS NULL ORDER BY sort_order, created_at, id').all(user, id) as Entry[]
+    return this.attachForwarded(user, rows)
   }
 
   getDetail(user: string, id: string) {
@@ -70,7 +129,20 @@ export class Entries {
       })
       previous = ancestor.migrated_from
     }
-    return { ...item, children: this.children(user, id), history }
+    const rawChildren = this.db.prepare('SELECT * FROM entries WHERE user_id = ? AND parent_id = ? AND archived = 0 AND deleted_at IS NULL ORDER BY sort_order, created_at, id').all(user, id) as Entry[]
+    const needsForward = item.status === 'migrated' || item.status === 'scheduled'
+      || rawChildren.some(child => child.status === 'migrated' || child.status === 'scheduled')
+    const byFrom = needsForward ? this.forwardMap(user) : undefined
+    const children = byFrom ? this.attachForwarded(user, rawChildren, byFrom) : rawChildren
+    const forwarded_to = byFrom && (item.status === 'migrated' || item.status === 'scheduled')
+      ? this.resolveForwarded(id, byFrom)
+      : undefined
+    return {
+      ...item,
+      ...(forwarded_to ? { forwarded_to } : {}),
+      children,
+      history,
+    }
   }
 
   private nextSortOrder(user: string, scope: Scope, key: string, parentId: string | null): number {
@@ -117,17 +189,82 @@ export class Entries {
     return { scope: scope as Scope, key }
   }
 
+  private checkRestoreNesting(user: string, row: Entry) {
+    if (row.parent_id === null) return
+    const parent = this.getRaw(user, String(row.parent_id))
+    if (!parent || parent.parent_id !== null) {
+      throw new DomainError(400, 'Cannot restore sub-entry under a nested parent')
+    }
+    const hasChild = this.db.prepare('SELECT 1 FROM entries WHERE user_id = ? AND parent_id = ? LIMIT 1').get(user, String(row.id))
+    if (hasChild) {
+      throw new DomainError(400, 'Cannot restore nested entry that has sub-entries')
+    }
+  }
+
+  deleteEntry(user: string, id: string, cascade = false): Entry {
+    if (typeof cascade !== 'boolean') throw new DomainError(400, 'Invalid cascade flag')
+    if (!cascade) return this.update(user, id, { deleted_at: Date.now() })
+    const now = Date.now()
+    this.db.exec('SAVEPOINT delete_entry')
+    try {
+      const current = this.get(user, id)
+      const cascadedIds: string[] = []
+      let target: Entry | undefined
+      if (current.status === 'migrated' || current.status === 'scheduled') {
+        const latest = this.resolveForwarded(id, this.forwardMap(user))
+        if (latest && latest.status !== 'deleted' && latest.id !== id) {
+          const row = this.getRaw(user, latest.id)
+          if (row && row.deleted_at === null) target = row
+        }
+      }
+      const softDelete = this.db.prepare(`
+        UPDATE entries SET deleted_at = ?, updated_at = ?, version = version + 1
+        WHERE id = ? AND user_id = ? AND version = ? AND deleted_at IS NULL
+      `)
+      if (softDelete.run(now, now, id, user, current.version).changes !== 1) {
+        throw new DomainError(409, 'Entry changed before it was deleted',
+          this.db.prepare('SELECT * FROM entries WHERE id = ? AND user_id = ? AND deleted_at IS NULL').get(id, user))
+      }
+      if (target) {
+        if (softDelete.run(now, now, target.id, user, target.version).changes !== 1) {
+          throw new DomainError(409, 'Linked entry changed before it was deleted')
+        }
+        cascadedIds.push(String(target.id))
+      }
+      this.db.exec('RELEASE delete_entry')
+      return {
+        ...current,
+        deleted_at: now,
+        updated_at: now,
+        version: current.version + 1,
+        cascaded_ids: cascadedIds,
+      }
+    } catch (error) {
+      try { this.db.exec('ROLLBACK TO delete_entry; RELEASE delete_entry;') } catch { /* Preserve the original error. */ }
+      throw error
+    }
+  }
+
   update(user: string, id: string, input: Record<string, unknown>): Entry {
     const parsed = updateEntry.safeParse(input)
     if (!parsed.success) throw new DomainError(400, 'Invalid entry update')
     const keys = (Object.keys(editable) as (keyof typeof editable)[]).filter(key => Object.hasOwn(input, key))
     if (!keys.length) throw new DomainError(400, 'No fields to update')
-    const { base_version, status, ...rest } = parsed.data
+    const { base_version, restore_ids, cascade, expected_deleted_at, status, ...rest } = parsed.data
     const values = { ...rest, status }
-    if (keys.some(key => values[key] === undefined) || (Object.hasOwn(input, 'base_version') && base_version === undefined)) {
+    if (
+      keys.some(key => values[key] === undefined)
+      || (Object.hasOwn(input, 'base_version') && base_version === undefined)
+      || (Object.hasOwn(input, 'restore_ids') && restore_ids === undefined)
+      || (Object.hasOwn(input, 'cascade') && cascade === undefined)
+      || (Object.hasOwn(input, 'expected_deleted_at') && expected_deleted_at === undefined)
+    ) {
       throw new DomainError(400, 'Invalid entry update')
     }
     const undo = keys.length === 1 && keys[0] === 'deleted_at' && values.deleted_at === null
+    if ((restore_ids !== undefined || cascade !== undefined || expected_deleted_at !== undefined) && !undo) {
+      throw new DomainError(400, 'Invalid entry update')
+    }
     const current = undo ? this.getRaw(user, id) : this.get(user, id)
     if (!current) throw new DomainError(404, 'Entry not found')
     if ((base_version === undefined && Object.hasOwn(input, 'content_md')) || (base_version !== undefined && base_version !== current.version)) {
@@ -136,19 +273,61 @@ export class Entries {
     if (status !== undefined && ['migrated', 'scheduled'].includes(current.status)) {
       throw new DomainError(400, 'Migration history cannot change status')
     }
-    if ((undo || values.archived === 0) && current.parent_id !== null) {
-      const parent = this.getRaw(user, current.parent_id)
-      if (!parent || parent.parent_id !== null) {
-        throw new DomainError(400, 'Cannot restore sub-entry under a nested parent')
-      }
-      const hasChild = this.db.prepare('SELECT 1 FROM entries WHERE user_id = ? AND parent_id = ? LIMIT 1').get(user, id)
-      if (hasChild) {
-        throw new DomainError(400, 'Cannot restore nested entry that has sub-entries')
-      }
+    if (undo || values.archived === 0) {
+      this.checkRestoreNesting(user, current)
     }
     const assignments = keys.map(key => `${key} = ?`).join(', ')
     const now = Date.now()
     const completedAt = status === undefined ? current.completed_at : status === 'completed' ? now : null
+    if (undo) {
+      const hasCascadeRestore = restore_ids !== undefined || cascade
+      if (current.deleted_at === null) {
+        return hasCascadeRestore ? { ...current, restored_ids: [] } : current
+      }
+      if (expected_deleted_at !== undefined && current.deleted_at !== expected_deleted_at) {
+        throw new DomainError(409, 'Entry deletion batch changed before it was restored', current)
+      }
+      const batchDeletedAt = current.deleted_at
+      if (hasCascadeRestore) {
+        this.db.exec('SAVEPOINT restore_entry')
+        try {
+          const extraIds = new Set<string>(restore_ids ?? [])
+          extraIds.delete(id)
+          if (cascade && (current.status === 'migrated' || current.status === 'scheduled')) {
+            const latest = this.resolveForwarded(id, this.forwardMap(user))
+            if (latest && latest.id !== id) {
+              const linked = this.getRaw(user, latest.id)
+              if (linked && linked.deleted_at === batchDeletedAt) extraIds.add(String(linked.id))
+            }
+          }
+          const changes = this.db.prepare(`
+            UPDATE entries SET deleted_at = NULL, completed_at = ?, updated_at = ?, version = version + 1
+            WHERE id = ? AND user_id = ? AND version = ? AND deleted_at = ?
+          `).run(completedAt, now, id, user, base_version ?? current.version, batchDeletedAt).changes
+          if (changes !== 1) throw new DomainError(409, 'Entry changed before it was saved',
+            this.db.prepare('SELECT * FROM entries WHERE id = ? AND user_id = ? AND deleted_at IS NULL').get(id, user))
+          const restoreExtra = this.db.prepare(`
+            UPDATE entries SET deleted_at = NULL, updated_at = ?, version = version + 1
+            WHERE id = ? AND user_id = ? AND version = ? AND deleted_at = ?
+          `)
+          const restoredIds: string[] = []
+          for (const extraId of extraIds) {
+            const extra = this.getRaw(user, extraId)
+            if (!extra || extra.deleted_at !== batchDeletedAt) continue
+            this.checkRestoreNesting(user, extra)
+            if (restoreExtra.run(now, extraId, user, extra.version, batchDeletedAt).changes !== 1) {
+              throw new DomainError(409, 'Linked entry changed before it was restored')
+            }
+            restoredIds.push(extraId)
+          }
+          this.db.exec('RELEASE restore_entry')
+          return { ...current, deleted_at: null, completed_at: completedAt, updated_at: now, version: current.version + 1, restored_ids: restoredIds }
+        } catch (error) {
+          try { this.db.exec('ROLLBACK TO restore_entry; RELEASE restore_entry;') } catch { /* Preserve the original error. */ }
+          throw error
+        }
+      }
+    }
     const changes = this.db.prepare(`
       UPDATE entries SET ${assignments}, completed_at = ?, updated_at = ?, version = version + 1
       WHERE id = ? AND user_id = ? AND version = ? AND (? = 1 OR deleted_at IS NULL)
@@ -162,7 +341,7 @@ export class Entries {
   list(user: string, scope: Scope, key: string, children = false): Entry[] {
     this.validateScope(scope, key)
     const rows = this.db.prepare('SELECT * FROM entries WHERE user_id = ? AND parent_id IS NULL AND archived = 0 AND deleted_at IS NULL ORDER BY sort_order, created_at, id').all(user) as Entry[]
-    return rows.filter(row => {
+    const filtered = rows.filter(row => {
       if (row.scope === scope && row.scope_key === key) return true
       if (!children) return false
       if (scope === 'year') return row.scope === 'month' && row.scope_key.startsWith(`${key}-`)
@@ -170,6 +349,7 @@ export class Entries {
       if (scope === 'week') return row.scope === 'day' && scopeKeys(row.scope_key).week === key
       return false
     })
+    return this.attachForwarded(user, filtered)
   }
 
   badges(user: string, keys: Record<Scope, string>) {
@@ -251,13 +431,13 @@ export class Entries {
       const now = Date.now()
       const sameScope = entry.scope === scope && entry.scope_key === key
       const sameParent = oldParentId === nextParentId
-      const isActive = !['completed', 'cancelled'].includes(entry.status)
+      const isActive = !['completed', 'cancelled', 'migrated', 'scheduled'].includes(entry.status)
       const currentEntry = () => this.db.prepare('SELECT * FROM entries WHERE id = ? AND user_id = ? AND deleted_at IS NULL').get(id, user)
       const listActivePeers = (peerScope: Scope, peerKey: string) => this.db.prepare(`
         SELECT * FROM entries
         WHERE user_id = ? AND scope = ? AND scope_key = ?
           AND parent_id IS NULL AND archived = 0 AND deleted_at IS NULL
-          AND status NOT IN ('completed', 'cancelled')
+          AND status NOT IN ('completed', 'cancelled', 'migrated', 'scheduled')
         ORDER BY sort_order, created_at, id
       `).all(user, peerScope, peerKey) as Entry[]
       const listChildren = (parentId: string) => this.db.prepare(`
@@ -413,30 +593,99 @@ export class Entries {
     }
   }
 
-  migrate(user: string, id: string, targetScope: unknown, targetKey: unknown) {
+  migrate(user: string, id: string, targetScope: unknown, targetKey: unknown, reassign = false) {
+    if (typeof reassign !== 'boolean') throw new DomainError(400, 'Invalid reassign flag')
     const source = this.get(user, id)
     const { scope, key } = this.validateScope(targetScope, targetKey)
-    if (source.status !== 'open' || source.archived !== 0) throw new DomainError(400, 'Only open entries can be migrated')
+    if (source.archived !== 0) throw new DomainError(400, 'Only open entries can be migrated')
+    const isForwarded = source.status === 'migrated' || source.status === 'scheduled'
+    if (source.status !== 'open' && !(reassign && isForwarded)) {
+      throw new DomainError(400, 'Only open entries can be migrated')
+    }
     if (source.scope === scope && source.scope_key === key) throw new DomainError(400, 'Migration requires a different time scope')
-    const now = Date.now(), destination = randomUUID()
-    const status = key > scopeKeys(today(this.zone))[scope] ? 'scheduled' : 'migrated'
+    const now = Date.now()
+    const nextSourceStatus = key > scopeKeys(today(this.zone))[scope] ? 'scheduled' : 'migrated'
+    if (source.status === 'open') {
+      const destination = randomUUID()
+      this.db.exec('SAVEPOINT migrate_entry')
+      try {
+        const markSource = this.db.prepare(`UPDATE entries SET status = ?, version = version + 1, updated_at = ?
+          WHERE id = ? AND user_id = ? AND version = ? AND status = 'open' AND archived = 0 AND deleted_at IS NULL`)
+        if (markSource.run(nextSourceStatus, now, id, user, source.version).changes !== 1) throw new DomainError(409, 'Entry changed before it was migrated')
+        const insert = this.db.prepare(`INSERT INTO entries (id,user_id,type,status,title,content_md,scope,scope_key,parent_id,sort_order,migrated_from,created_at,updated_at) VALUES (?,?,?,'open',?,?,?,?,?,?,?,?,?)`)
+        insert.run(destination, user, source.type, source.title, source.content_md, scope, key, null, source.sort_order, id, now, now)
+        const children = this.db.prepare("SELECT * FROM entries WHERE parent_id = ? AND user_id = ? AND status = 'open' AND archived = 0 AND deleted_at IS NULL").all(id, user) as Entry[]
+        for (const child of children) {
+          insert.run(randomUUID(), user, child.type, child.title, child.content_md, scope, key, destination, child.sort_order, child.id, now, now)
+          if (markSource.run(nextSourceStatus, now, child.id, user, child.version).changes !== 1) throw new DomainError(409, 'Sub-entry changed before it was migrated')
+        }
+        this.db.exec('RELEASE migrate_entry')
+      } catch (error) {
+        try { this.db.exec('ROLLBACK TO migrate_entry; RELEASE migrate_entry;') } catch { /* Preserve the original error. */ }
+        throw error
+      }
+      return this.get(user, destination)
+    }
+
+    let resultId: string
     this.db.exec('SAVEPOINT migrate_entry')
     try {
-      const markSource = this.db.prepare(`UPDATE entries SET status = ?, version = version + 1, updated_at = ?
-        WHERE id = ? AND user_id = ? AND version = ? AND status = 'open' AND archived = 0 AND deleted_at IS NULL`)
-      if (markSource.run(status, now, id, user, source.version).changes !== 1) throw new DomainError(409, 'Entry changed before it was migrated')
-      const insert = this.db.prepare(`INSERT INTO entries (id,user_id,type,status,title,content_md,scope,scope_key,parent_id,sort_order,migrated_from,created_at,updated_at) VALUES (?,?,?,'open',?,?,?,?,?,?,?,?,?)`)
-      insert.run(destination, user, source.type, source.title, source.content_md, scope, key, null, source.sort_order, id, now, now)
-      const children = this.db.prepare("SELECT * FROM entries WHERE parent_id = ? AND user_id = ? AND status = 'open' AND archived = 0 AND deleted_at IS NULL").all(id, user) as Entry[]
-      for (const child of children) {
-        insert.run(randomUUID(), user, child.type, child.title, child.content_md, scope, key, destination, child.sort_order, child.id, now, now)
-        if (markSource.run(status, now, child.id, user, child.version).changes !== 1) throw new DomainError(409, 'Sub-entry changed before it was migrated')
+      const latestForward = this.resolveForwarded(id, this.forwardMap(user))
+      if (latestForward && latestForward.status !== 'deleted' && latestForward.scope === scope && latestForward.scope_key === key) {
+        throw new DomainError(400, 'Entry is already forwarded to that time scope')
+      }
+      const target = latestForward ? this.getRaw(user, latestForward.id) : undefined
+      const updateSource = this.db.prepare(`
+        UPDATE entries SET status = ?, version = version + 1, updated_at = ?
+        WHERE id = ? AND user_id = ? AND version = ? AND status IN ('migrated', 'scheduled') AND archived = 0 AND deleted_at IS NULL
+      `)
+      if (updateSource.run(nextSourceStatus, now, id, user, source.version).changes !== 1) {
+        throw new DomainError(409, 'Entry changed before it was migrated')
+      }
+      if (target && target.deleted_at === null && target.archived === 0 && target.status === 'open') {
+        const nextOrder = this.nextSortOrder(user, scope, key, null)
+        const moveTarget = this.db.prepare(`
+          UPDATE entries SET parent_id = NULL, scope = ?, scope_key = ?, sort_order = ?, version = version + 1, updated_at = ?
+          WHERE id = ? AND user_id = ? AND version = ? AND status = 'open' AND archived = 0 AND deleted_at IS NULL
+        `)
+        if (moveTarget.run(scope, key, nextOrder, now, target.id, user, target.version).changes !== 1) {
+          throw new DomainError(409, 'Forwarded entry changed before it was reassigned')
+        }
+        this.db.prepare(`
+          WITH RECURSIVE descendants(id) AS (
+            SELECT id FROM entries WHERE parent_id = ? AND user_id = ? AND archived = 0 AND deleted_at IS NULL
+            UNION
+            SELECT e.id FROM entries e JOIN descendants d ON e.parent_id = d.id
+              WHERE e.user_id = ? AND e.archived = 0 AND e.deleted_at IS NULL
+          )
+          UPDATE entries SET scope = ?, scope_key = ?, version = version + 1, updated_at = ?
+          WHERE id IN descendants
+        `).run(target.id, user, user, scope, key, now)
+        resultId = String(target.id)
+      } else {
+        const destination = randomUUID()
+        const nextOrder = this.nextSortOrder(user, scope, key, null)
+        const insert = this.db.prepare(`
+          INSERT INTO entries (id,user_id,type,status,title,content_md,scope,scope_key,parent_id,sort_order,migrated_from,created_at,updated_at)
+          VALUES (?,?,?,'open',?,?,?,?,?,?,?,?,?)
+        `)
+        insert.run(destination, user, source.type, source.title, source.content_md, scope, key, null, nextOrder, id, now, now)
+        const openChildren = this.db.prepare("SELECT * FROM entries WHERE parent_id = ? AND user_id = ? AND status = 'open' AND archived = 0 AND deleted_at IS NULL").all(id, user) as Entry[]
+        const markChild = this.db.prepare(`UPDATE entries SET status = ?, version = version + 1, updated_at = ?
+          WHERE id = ? AND user_id = ? AND version = ? AND status = 'open' AND archived = 0 AND deleted_at IS NULL`)
+        for (const child of openChildren) {
+          insert.run(randomUUID(), user, child.type, child.title, child.content_md, scope, key, destination, child.sort_order, child.id, now, now)
+          if (markChild.run(nextSourceStatus, now, child.id, user, child.version).changes !== 1) {
+            throw new DomainError(409, 'Sub-entry changed before it was migrated')
+          }
+        }
+        resultId = destination
       }
       this.db.exec('RELEASE migrate_entry')
     } catch (error) {
       try { this.db.exec('ROLLBACK TO migrate_entry; RELEASE migrate_entry;') } catch { /* Preserve the original error. */ }
       throw error
     }
-    return this.get(user, destination)
+    return this.get(user, resultId)
   }
 }

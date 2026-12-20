@@ -1,14 +1,18 @@
-import { Check, Circle, Minus, Square, SquareCheck } from 'lucide-react'
+import { Check, Circle, Minus, Square, SquareCheck, X } from 'lucide-react'
 import { addDays, dateKey, weekDays } from './lib/date'
 import type { Entry, Habit } from './lib/types'
 
-export function Mark({ entry }: { entry: Pick<Entry, 'type' | 'status'> }) {
+export function Mark({ entry }: { entry: Pick<Entry, 'type' | 'status' | 'forwarded_to'> }) {
+  const isForwarded = entry.status === 'migrated' || entry.status === 'scheduled'
+  if (isForwarded && entry.forwarded_to?.status === 'deleted') {
+    return <X size={16} className="mark-deleted" />
+  }
   const Icon =
     entry.type === 'note'
       ? Minus
       : entry.type === 'event'
         ? Circle
-        : entry.status === 'completed'
+        : entry.status === 'completed' || (isForwarded && entry.forwarded_to?.status === 'completed')
           ? SquareCheck
           : Square
   return <Icon size={entry.type === 'event' ? 15 : 19} />

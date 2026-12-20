@@ -915,3 +915,256 @@ it('cancels an active drag on Android back instead of minimizing', async () => {
     else Reflect.deleteProperty(document, 'elementFromPoint')
   }
 })
+
+it('uses the task base date (e.g. 2027) for Move Forward Next day and supports Week/Month/Year drill-down', async () => {
+  const futureDay = '2027-06-15'
+  const futureEntry: Entry = { ...entry('f1', 'Future Plan'), scope: 'day', scope_key: futureDay }
+  const migratedBodies: Record<string, unknown>[] = []
+  serve({
+    route: (url, request) => {
+      if (url.pathname === '/api/entries') return json(url.searchParams.get('scope_key') === '2027-06' ? [futureEntry] : [])
+      if (url.pathname === '/api/entries/f1' && (!request.method || request.method === 'GET')) return json(futureEntry)
+      if (url.pathname === '/api/entries/f1/migrate' && request.method === 'POST') {
+        migratedBodies.push(JSON.parse(String(request.body)))
+        return json({ ...futureEntry, id: 'f2', scope_key: '2027-06-16' }, 201)
+      }
+    },
+  })
+  await act(async () => root.render(<App />))
+  // Navigate to Year 2027 -> June (Month view) where 2027-06-15 task lives while real today stays 2026-12-11
+  await click('Year')
+  await click('Next')
+  await click('June')
+  await click('Future Plan')
+  await click('Migrate')
+
+  // Real today is 2026-12-11, task base date is 2027-06-15 -> Next day must target 2027-06-16
+  const quickButtons = container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')
+  expect(quickButtons[0].dataset.targetKey).toBe(day)
+  expect(quickButtons[1].dataset.targetKey).toBe('2027-06-16')
+
+  // Verify Week tab defaults to 2027-W24 and has ALL WEEK + 7 days
+  expect(query('.migrate-pool-btn').dataset.targetKey).toBe('2027-W24')
+  expect(container.querySelectorAll('.migrate-panel .migrate-item')).toHaveLength(7)
+
+  const modalTab = (label: string) => Array.from(container.querySelectorAll<HTMLButtonElement>('.migrate-tabs button')).find(el => el.textContent === label)!
+
+  // Switch to Month tab -> defaults to 2027-06 with ALL MONTH + 30 days
+  await act(async () => { modalTab('Month').click() })
+  expect(query('.migrate-pool-btn').dataset.targetKey).toBe('2027-06')
+  expect(container.querySelectorAll('.migrate-panel .migrate-item')).toHaveLength(30)
+
+  // Switch to Year tab -> defaults to 2027, lists 12 months, and supports drilling into a month and returning
+  await act(async () => { modalTab('Year').click() })
+  expect(query('.migrate-pool-btn').dataset.targetKey).toBe('2027')
+  expect(container.querySelectorAll('.migrate-year-month-row')).toHaveLength(12)
+  await click('Choose day in January 2027')
+  expect(query('.migrate-pool-btn').dataset.targetKey).toBe('2027-01')
+  expect(container.querySelectorAll('.migrate-panel .migrate-item')).toHaveLength(31)
+  await act(async () => { query<HTMLButtonElement>('.migrate-back-btn').click() })
+  expect(query('.migrate-pool-btn').dataset.targetKey).toBe('2027')
+
+  // Click Next day -> submits 2027-06-16 without reassign
+  await act(async () => { quickButtons[1].click() })
+  expect(migratedBodies).toEqual([{ scope: 'day', scope_key: '2027-06-16' }])
+})
+
+it('shows reassign confirmation modal when re-moving from MOVED FORWARD and submits reassign: true only after confirm', async () => {
+  const movedOpen: Entry = {
+    ...entry('m1', 'Moved Open'),
+    status: 'scheduled',
+    forwarded_to: { id: 't1', scope: 'day', scope_key: '2026-12-15', status: 'open' },
+  }
+  const movedDone: Entry = {
+    ...entry('m2', 'Moved Done'),
+    status: 'scheduled',
+    forwarded_to: { id: 't2', scope: 'day', scope_key: '2026-12-16', status: 'completed' },
+  }
+  const calls: { path: string; body: Record<string, unknown> }[] = []
+  serve({
+    initialEntries: [movedOpen, movedDone],
+    route: (url, request) => {
+      if (url.pathname.endsWith('/migrate') && request.method === 'POST') {
+        calls.push({ path: url.pathname, body: JSON.parse(String(request.body)) })
+        return json({ id: 't-new' }, 201)
+      }
+    },
+  })
+  await act(async () => root.render(<App />))
+  const fold = query<HTMLDetailsElement>('.fold-moved')
+  expect(fold.querySelector('summary')?.textContent).toBe('2 MOVED FORWARD')
+  fold.open = true
+
+  // 1. Open Detail for movedOpen (forwarded to 2026-12-15) -> Migrate -> Next day is based on current target (2026-12-16) -> Cancel first -> Confirm
+  await click('Moved Open')
+  await click('Migrate')
+  expect(container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')[1].dataset.targetKey).toBe('2026-12-16')
+  await act(async () => { container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')[1].click() })
+  expect(query('.reassign-modal h2').textContent).toBe('Move to a new date?')
+  expect(query('.reassign-copy').textContent).toContain('Dec 15, 2026')
+  expect(query('.reassign-copy').textContent).toContain('Dec 16, 2026')
+  await click('Cancel')
+  expect(calls).toHaveLength(0)
+
+  await act(async () => { container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')[1].click() })
+  await click('Confirm')
+  expect(calls).toEqual([{ path: '/api/entries/m1/migrate', body: { scope: 'day', scope_key: '2026-12-16', reassign: true } }])
+
+  // 2. Open Detail for movedDone (forwarded to 2026-12-16) -> Migrate -> Next day is 2026-12-17 -> confirmation explains original was completed
+  await click('Moved Done')
+  await click('Migrate')
+  expect(container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')[1].dataset.targetKey).toBe('2026-12-17')
+  await act(async () => { container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')[1].click() })
+  expect(query('.reassign-modal h2').textContent).toBe('Schedule as a new task?')
+  expect(query('.reassign-copy').textContent).toContain('already completed')
+  await click('Confirm')
+  expect(calls.at(-1)).toEqual({ path: '/api/entries/m2/migrate', body: { scope: 'day', scope_key: '2026-12-17', reassign: true } })
+})
+
+it('uses forwarded_to as baseDate when re-moving an active forwarded entry and falls back to origin when target is deleted', async () => {
+  const movedJan1ToJan10: Entry = {
+    ...entry('jan-moved', 'Jan 1 -> Jan 10'),
+    scope: 'day',
+    scope_key: '2026-12-11',
+    status: 'scheduled',
+    forwarded_to: { id: 't-jan10', scope: 'day', scope_key: '2027-01-10', status: 'open' },
+  }
+  const movedDeletedTarget: Entry = {
+    ...entry('jan-deleted', 'Deleted Target'),
+    scope: 'day',
+    scope_key: '2026-12-11',
+    status: 'scheduled',
+    forwarded_to: { id: 't-del', scope: 'day', scope_key: '2027-01-10', status: 'deleted' },
+  }
+  serve({ initialEntries: [movedJan1ToJan10, movedDeletedTarget] })
+  await act(async () => root.render(<App />))
+  query<HTMLDetailsElement>('.fold-moved').open = true
+
+  // Active forwarded target 2027-01-10 -> Next day must be 2027-01-11 (not origin + 1)
+  await click('Jan 1 -> Jan 10')
+  await click('Migrate')
+  expect(container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')[1].dataset.targetKey).toBe('2027-01-11')
+  expect(query('.migrate-pool-btn').dataset.targetKey).toBe('2027-W01')
+  await click('Close')
+
+  // Deleted forwarded target -> falls back to origin 2026-12-11 -> Next day is 2026-12-12
+  await click('Deleted Target')
+  await click('Migrate')
+  expect(container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')[1].dataset.targetKey).toBe('2026-12-12')
+})
+
+it('dismisses operational error notices manually or automatically after timeout while keeping 401 notice persistent', async () => {
+  vi.useFakeTimers()
+  const item = entry('e1', 'Fail Me')
+  serve({
+    initialEntries: [item],
+    route: (url, request) => {
+      if (url.pathname === '/api/entries/e1' && request.method === 'PATCH') {
+        return json({ error: 'Cannot complete right now' }, 400)
+      }
+    },
+  })
+  await act(async () => root.render(<App />))
+  await click('Complete task')
+  expect(query('.notice').textContent).toContain('Cannot complete right now')
+  // Manual dismiss via × button
+  await click('Dismiss')
+  expect(container.querySelector('.notice')).toBeNull()
+
+  // Trigger again and verify auto-dismiss after 4500ms
+  await click('Complete task')
+  expect(query('.notice').textContent).toContain('Cannot complete right now')
+  await act(async () => { vi.advanceTimersByTime(4499) })
+  expect(container.querySelector('.notice')).not.toBeNull()
+  await act(async () => { vi.advanceTimersByTime(1) })
+  expect(container.querySelector('.notice')).toBeNull()
+})
+
+it('prompts before deleting a MOVED FORWARD entry with an active target, cascades soft-delete, and restores both on Undo', async () => {
+  const activeMoved: Entry = {
+    ...entry('m-active', 'Moved Active'),
+    status: 'scheduled',
+    forwarded_to: { id: 'target-1', scope: 'day', scope_key: '2026-12-20', status: 'open' },
+  }
+  const deletedMoved: Entry = {
+    ...entry('m-deleted', 'Moved Deleted'),
+    status: 'scheduled',
+    forwarded_to: { id: 'target-2', scope: 'day', scope_key: '2026-12-21', status: 'deleted' },
+  }
+  const deleteRequests: string[] = []
+  const undoBodies: { path: string; body: Record<string, unknown> }[] = []
+  serve({
+    initialEntries: [activeMoved, deletedMoved],
+    route: (url, request) => {
+      if (request.method === 'DELETE') {
+        deleteRequests.push(`${url.pathname}${url.search}`)
+        return json({ ...activeMoved, deleted_at: 123, cascaded_ids: url.searchParams.get('cascade') === 'true' ? ['target-1'] : [] })
+      }
+      if (request.method === 'PATCH' && url.pathname.startsWith('/api/entries/')) {
+        undoBodies.push({ path: url.pathname, body: JSON.parse(String(request.body)) })
+        return json({ ...activeMoved, deleted_at: null })
+      }
+    },
+  })
+  await act(async () => root.render(<App />))
+  const fold = query<HTMLDetailsElement>('.fold-moved')
+  fold.open = true
+
+  // 1. Delete entry with active target from Detail -> shows confirmation modal
+  await click('Moved Active')
+  await click('Delete')
+  expect(query('.delete-cascade-modal h2').textContent).toBe('Delete linked task too?')
+  expect(query('.delete-cascade-modal .reassign-copy').textContent).toContain('Dec 20, 2026')
+  expect(deleteRequests).toHaveLength(0)
+
+  // Cancelling leaves both intact
+  await act(async () => { query<HTMLButtonElement>('.delete-cascade-modal .outlined').click() })
+  expect(container.querySelector('.delete-cascade-modal')).toBeNull()
+  expect(deleteRequests).toHaveLength(0)
+
+  // Confirming deletes with ?cascade=true and Undo sends restore_ids + expected_deleted_at
+  await click('Delete')
+  await click('Delete both')
+  expect(deleteRequests).toEqual(['/api/entries/m-active?cascade=true'])
+  expect(container.querySelector('.modal')).toBeNull()
+  expect(query('.toast').textContent).toContain('Entry deleted')
+  await click('Undo')
+  expect(undoBodies).toEqual([{ path: '/api/entries/m-active', body: { deleted_at: null, restore_ids: ['target-1'], expected_deleted_at: 123 } }])
+
+  // 2. Delete entry whose target is already deleted -> deletes directly without cascade modal
+  await click('Moved Deleted')
+  await click('Delete')
+  expect(container.querySelector('.delete-cascade-modal')).toBeNull()
+  expect(deleteRequests.at(-1)).toBe('/api/entries/m-deleted')
+})
+
+it('never allows timeline swipe suppression to swallow the first click on a swiped-out entry action button', async () => {
+  vi.useFakeTimers()
+  serve({ initialEntries: [entry('t1', 'First Tap Action')] })
+  await act(async () => root.render(<App />))
+  const main = query('[data-timeline]')
+  const row = query('.gesture-row')
+
+  // Open left-swipe actions on the row
+  await act(async () => {
+    swipePointer(row, 'pointerdown', 0, 0)
+    swipePointer(document as unknown as HTMLElement, 'pointermove', -80, 30)
+    swipePointer(document as unknown as HTMLElement, 'pointerup', -80, 40)
+  })
+  expect(query('.swipe-viewport').dataset.swipeOpen).toBe('right')
+
+  // Trigger an unmistakable horizontal timeline swipe (dx=-60, dy=0) so useTimelineSwipe enters horizontal tracking and sets suppressClick=true
+  await act(async () => {
+    swipePointer(main, 'pointerdown', 0, 100, 0)
+    swipePointer(main, 'pointermove', -60, 260, 0)
+    expect(main.style.transform).toBe('translateX(-60px)')
+    swipePointer(main, 'pointerup', -60, 320, 0)
+  })
+
+  // Immediately click Migrate action button (detail=1) before the 0ms timer clears suppressClick -> must open Move forward modal on first click!
+  const migrateBtn = query<HTMLButtonElement>('.swipe-actions-right .action-migrate')
+  await act(async () => {
+    migrateBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }))
+  })
+  expect(query('.migrate-modal h2').textContent).toBe('Move forward')
+})

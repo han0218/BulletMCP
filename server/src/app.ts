@@ -246,7 +246,15 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
   api('GET', '/api/entries/:id', c => c.json(entries.getDetail(user, c.req.param('id'))))
   api('POST', '/api/entries', async c => { const item = entries.create(user, await jsonObject(c)); notify('entries'); return c.json(item, 201) })
   api('PATCH', '/api/entries/:id', async c => { const item = entries.update(user, c.req.param('id'), await jsonObject(c)); notify('entries'); return c.json(item) })
-  api('DELETE', '/api/entries/:id', c => { const item = entries.update(user, c.req.param('id'), { deleted_at: Date.now() }); notify('entries'); return c.json(item) })
+  api('DELETE', '/api/entries/:id', c => {
+    const cascadeParam = c.req.query('cascade')
+    if (cascadeParam !== undefined && cascadeParam !== 'true' && cascadeParam !== 'false') {
+      throw new DomainError(400, 'Invalid cascade flag')
+    }
+    const item = entries.deleteEntry(user, c.req.param('id'), cascadeParam === 'true')
+    notify('entries')
+    return c.json(item)
+  })
   api('POST', '/api/entries/:id/move', async c => {
     const body = await jsonObject(c)
     const { item, changed } = entries.moveEntry(user, c.req.param('id'), body)
@@ -255,7 +263,10 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
   })
   api('POST', '/api/entries/:id/migrate', async c => {
     const body = await jsonObject(c)
-    const item = entries.migrate(user, c.req.param('id'), body.scope, body.scope_key)
+    if (body.reassign !== undefined && typeof body.reassign !== 'boolean') {
+      throw new DomainError(400, 'Invalid reassign flag')
+    }
+    const item = entries.migrate(user, c.req.param('id'), body.scope, body.scope_key, body.reassign ?? false)
     notify('entries')
     return c.json(item, 201)
   })

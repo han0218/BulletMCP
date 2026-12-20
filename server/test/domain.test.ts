@@ -2,6 +2,7 @@ import { strict as assert } from 'node:assert'
 import { test, type TestContext } from 'node:test'
 import { createApp } from '../src/app.ts'
 import { openDatabase } from '../src/database.ts'
+import { scopeKeys, today } from '../src/time.ts'
 
 function journal(t: TestContext) {
   const db = openDatabase(':memory:')
@@ -345,4 +346,313 @@ test('2-level nesting is enforced across create, archived/deleted children, rest
   const noopZ = await request(`/api/entries/${z.id}/move`, 'POST', { scope: 'day', scope_key: day2, base_version: zAfter.version })
   assert.equal(noopZ.status, 200)
   assert.equal((await noopZ.json() as { version: number }).version, zAfter.version)
+})
+
+test('forwarded_to tracks latest non-deleted target across chains, completion, deletion and cycles without schema change', async t => {
+  const { db, create, request } = journal(t)
+  assert.equal(Number(db.prepare('PRAGMA user_version').get()!.user_version), 2)
+
+  const a = await create({ title: 'Follow up', scope: 'day', scope_key: '2025-01-01' })
+  const b = await (await request(`/api/entries/${a.id}/migrate`, 'POST', { scope: 'day', scope_key: '2025-01-05' })).json() as { id: string }
+  const c = await (await request(`/api/entries/${b.id}/migrate`, 'POST', { scope: 'week', scope_key: '2025-W02' })).json() as { id: string }
+
+  // List and detail on origin A and intermediate B both trace to C (open)
+  const listDay1 = await (await request('/api/entries?scope=day&scope_key=2025-01-01')).json() as any[]
+  assert.deepEqual(listDay1[0].forwarded_to, { id: c.id, scope: 'week', scope_key: '2025-W02', status: 'open' })
+  const detailA = await (await request(`/api/entries/${a.id}`)).json() as any
+  assert.deepEqual(detailA.forwarded_to, { id: c.id, scope: 'week', scope_key: '2025-W02', status: 'open' })
+  // Open entry C does not include forwarded_to
+  const detailC = await (await request(`/api/entries/${c.id}`)).json() as any
+  assert.equal(detailC.forwarded_to, undefined)
+
+  // Completing C on the new date immediately reflects on A's forwarded_to without changing A.status
+  assert.equal((await request(`/api/entries/${c.id}`, 'PATCH', { status: 'completed' })).status, 200)
+  const listAfterDone = await (await request('/api/entries?scope=day&scope_key=2025-01-01')).json() as any[]
+  assert.equal(listAfterDone[0].status, 'migrated')
+  assert.deepEqual(listAfterDone[0].forwarded_to, { id: c.id, scope: 'week', scope_key: '2025-W02', status: 'completed' })
+
+  // Soft-deleting intermediate B does not break A -> C tracking
+  assert.equal((await request(`/api/entries/${b.id}`, 'DELETE')).status, 200)
+  const detailAfterDeleteB = await (await request(`/api/entries/${a.id}`)).json() as any
+  assert.deepEqual(detailAfterDeleteB.forwarded_to, { id: c.id, scope: 'week', scope_key: '2025-W02', status: 'completed' })
+
+  // Soft-deleting leaf C reports forwarded_to.status = 'deleted' on both list and detail
+  assert.equal((await request(`/api/entries/${c.id}`, 'DELETE')).status, 200)
+  const detailAfterDeleteC = await (await request(`/api/entries/${a.id}`)).json() as any
+  assert.deepEqual(detailAfterDeleteC.forwarded_to, { id: c.id, scope: 'week', scope_key: '2025-W02', status: 'deleted' })
+  const listAfterDeleteC = await (await request('/api/entries?scope=day&scope_key=2025-01-01')).json() as any[]
+  assert.deepEqual(listAfterDeleteC[0].forwarded_to, { id: c.id, scope: 'week', scope_key: '2025-W02', status: 'deleted' })
+
+  // Cycle protection: A -> X -> A does not loop infinitely
+  const x = await create({ title: 'Cycle root', scope: 'day', scope_key: '2025-02-01' })
+  const y = await (await request(`/api/entries/${x.id}/migrate`, 'POST', { scope: 'day', scope_key: '2025-02-02' })).json() as { id: string }
+  db.prepare('UPDATE entries SET migrated_from = ? WHERE id = ?').run(y.id, x.id)
+  const cycleDetail = await (await request(`/api/entries/${x.id}`)).json() as any
+  assert.deepEqual(cycleDetail.forwarded_to, { id: y.id, scope: 'day', scope_key: '2025-02-02', status: 'open' })
+})
+
+test('cascade delete from origin atomically soft-deletes multi-hop target, supports Undo restore, and guards cycles', async t => {
+  const { db, app, create, request } = journal(t)
+  assert.equal(Number(db.prepare('PRAGMA user_version').get()!.user_version), 2)
+
+  // Multi-hop chain: A (day 1) -> B (day 2) -> C (day 3, open)
+  const a = await create({ title: 'Chain task', scope: 'day', scope_key: '2026-03-01' })
+  const b = await (await request(`/api/entries/${a.id}/migrate`, 'POST', { scope: 'day', scope_key: '2026-03-02' })).json() as { id: string }
+  const c = await (await request(`/api/entries/${b.id}/migrate`, 'POST', { scope: 'day', scope_key: '2026-03-03' })).json() as { id: string }
+
+  // Invalid cascade query flag rejected with 400
+  assert.equal((await request(`/api/entries/${a.id}?cascade=maybe`, 'DELETE')).status, 400)
+  // Mixing restore_ids with non-undo field rejected with 400
+  assert.equal((await request(`/api/entries/${a.id}`, 'PATCH', { title: 'Bad', restore_ids: [c.id] })).status, 400)
+
+  // Subscribe to SSE to verify cascade delete emits entries change
+  const controller = new AbortController()
+  const stream = await app.request('/api/events', { headers: { authorization: 'Bearer api' }, signal: controller.signal })
+  const reader = stream.body!.getReader()
+  await reader.read()
+  await reader.read()
+  const nextEvent = reader.read()
+
+  // Cascade delete from origin A atomically soft-deletes both A and latest target C
+  const delRes = await request(`/api/entries/${a.id}?cascade=true`, 'DELETE')
+  assert.equal(delRes.status, 200)
+  const deleted = await delRes.json() as { deleted_at: number; cascaded_ids: string[] }
+  assert.deepEqual(deleted.cascaded_ids, [c.id])
+  assert.match(new TextDecoder().decode((await nextEvent).value), /entries/)
+  controller.abort()
+  await reader.cancel().catch(() => {})
+
+  assert.equal((await request(`/api/entries/${a.id}`)).status, 404)
+  assert.equal((await request(`/api/entries/${c.id}`)).status, 404)
+  assert.deepEqual(await (await request('/api/entries?scope=day&scope_key=2026-03-03')).json(), [])
+  // Same deleted_at timestamp on both rows
+  const rawC = db.prepare('SELECT deleted_at FROM entries WHERE id = ?').get(c.id) as { deleted_at: number }
+  assert.equal(rawC.deleted_at, deleted.deleted_at)
+
+  // Unrelated deleted entry with a different deleted_at must NOT be restored by restore_ids
+  const unrelated = await create({ title: 'Unrelated', scope: 'day', scope_key: '2026-03-05' })
+  assert.equal((await request(`/api/entries/${unrelated.id}`, 'DELETE')).status, 200)
+  // Ensure distinct timestamp for unrelated deletion
+  db.prepare('UPDATE entries SET deleted_at = ? WHERE id = ?').run(deleted.deleted_at - 1000, unrelated.id)
+
+  // Mismatched expected_deleted_at returns 409
+  assert.equal((await request(`/api/entries/${a.id}`, 'PATCH', {
+    deleted_at: null, restore_ids: [c.id], expected_deleted_at: deleted.deleted_at - 1,
+  })).status, 409)
+
+  // Undo with restore_ids + expected_deleted_at restores A and C (same batch), ignoring unrelated entry
+  const undoRes = await request(`/api/entries/${a.id}`, 'PATCH', {
+    deleted_at: null, restore_ids: [...deleted.cascaded_ids, unrelated.id], expected_deleted_at: deleted.deleted_at,
+  })
+  assert.equal(undoRes.status, 200)
+  const restored = await undoRes.json() as { deleted_at: null; version: number; restored_ids: string[] }
+  assert.equal(restored.deleted_at, null)
+  assert.deepEqual(restored.restored_ids, [c.id])
+  const detailA = await (await request(`/api/entries/${a.id}`)).json() as any
+  assert.deepEqual(detailA.forwarded_to, { id: c.id, scope: 'day', scope_key: '2026-03-03', status: 'open' })
+  const detailC = await (await request(`/api/entries/${c.id}`)).json() as { version: number }
+  assert.equal((await request(`/api/entries/${unrelated.id}`)).status, 404)
+
+  // Repeated Undo on already-restored entries is strictly idempotent (no writes, no version bumps)
+  const repeatUndo = await request(`/api/entries/${a.id}`, 'PATCH', {
+    deleted_at: null, restore_ids: deleted.cascaded_ids, expected_deleted_at: deleted.deleted_at,
+  })
+  assert.equal(repeatUndo.status, 200)
+  const repeatPayload = await repeatUndo.json() as { version: number; restored_ids: string[] }
+  assert.equal(repeatPayload.version, restored.version)
+  assert.deepEqual(repeatPayload.restored_ids, [])
+  assert.equal((await (await request(`/api/entries/${c.id}`)).json() as { version: number }).version, detailC.version)
+  const plainRepeatUndo = await request(`/api/entries/${a.id}`, 'PATCH', { deleted_at: null })
+  assert.equal(plainRepeatUndo.status, 200)
+  assert.equal((await plainRepeatUndo.json() as { version: number }).version, restored.version)
+
+  // Cascade delete again and Undo with cascade: true also restores both
+  assert.equal((await request(`/api/entries/${a.id}?cascade=true`, 'DELETE')).status, 200)
+  assert.equal((await request(`/api/entries/${c.id}`)).status, 404)
+  const cascadeUndo = await request(`/api/entries/${a.id}`, 'PATCH', { deleted_at: null, cascade: true })
+  assert.equal(cascadeUndo.status, 200)
+  assert.equal((await request(`/api/entries/${a.id}`)).status, 200)
+  assert.equal((await request(`/api/entries/${c.id}`)).status, 200)
+
+  // Cycle protection during cascade delete (X -> Y -> X) terminates cleanly
+  const x = await create({ title: 'Cycle A', scope: 'day', scope_key: '2026-04-01' })
+  const y = await (await request(`/api/entries/${x.id}/migrate`, 'POST', { scope: 'day', scope_key: '2026-04-02' })).json() as { id: string }
+  db.prepare('UPDATE entries SET migrated_from = ? WHERE id = ?').run(y.id, x.id)
+  const cycleDel = await request(`/api/entries/${x.id}?cascade=true`, 'DELETE')
+  assert.equal(cycleDel.status, 200)
+  assert.deepEqual((await cycleDel.json() as { cascaded_ids: string[] }).cascaded_ids, [y.id])
+  assert.equal((await request(`/api/entries/${x.id}`)).status, 404)
+  assert.equal((await request(`/api/entries/${y.id}`)).status, 404)
+})
+
+test('migrate with reassign moves open target in-place without duplicates, creates new copy if target completed/deleted, and broadcasts SSE', async t => {
+  const { db, app, create, request } = journal(t)
+  const origin = await create({ title: 'Ship release', scope: 'day', scope_key: '2027-01-01' })
+  const openSub = await create({ title: 'Open sub', scope: 'day', scope_key: '2027-01-01', parent_id: origin.id })
+  const firstTarget = await (await request(`/api/entries/${origin.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-01-05' })).json() as { id: string; version: number }
+  const firstTargetDetail = await (await request(`/api/entries/${firstTarget.id}`)).json() as { children: { id: string; scope_key: string }[] }
+  assert.equal(firstTargetDetail.children.length, 1)
+  const migratedSubId = firstTargetDetail.children[0].id
+  assert.notEqual(migratedSubId, openSub.id)
+
+  // Without reassign=true, migrating a migrated/scheduled entry still returns 400
+  assert.equal((await request(`/api/entries/${origin.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-01-10' })).status, 400)
+  // Invalid reassign flag type returns 400
+  assert.equal((await request(`/api/entries/${origin.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-01-10', reassign: 'yes' })).status, 400)
+  // Reassigning to exact same pointed scope+key returns 400
+  assert.equal((await request(`/api/entries/${origin.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-01-05', reassign: true })).status, 400)
+
+  // Subscribe to SSE to verify reassign broadcasts entries event
+  const controller = new AbortController()
+  const stream = await app.request('/api/events', { headers: { authorization: 'Bearer api' }, signal: controller.signal })
+  const reader = stream.body!.getReader()
+  await reader.read() // : connected
+  await reader.read() // event: ready
+  const nextEvent = reader.read()
+
+  const originBefore = await (await request(`/api/entries/${origin.id}`)).json() as { version: number; status: string }
+  const countBefore = Number(db.prepare('SELECT COUNT(*) AS n FROM entries WHERE parent_id IS NULL').get()!.n)
+
+  // 1. Reassign open target to a future week pool -> moves in-place (no 3rd entry), origin status uses unified future/past rule ('scheduled')
+  const reassignedPoolRes = await request(`/api/entries/${origin.id}/migrate`, 'POST', {
+    scope: 'week', scope_key: '2027-W03', reassign: true,
+  })
+  assert.equal(reassignedPoolRes.status, 201)
+  const reassignedPool = await reassignedPoolRes.json() as { id: string; scope: string; scope_key: string; version: number }
+  assert.equal(reassignedPool.id, firstTarget.id)
+  assert.equal(reassignedPool.scope, 'week')
+  assert.equal(reassignedPool.scope_key, '2027-W03')
+  assert.equal(reassignedPool.version, firstTarget.version + 1)
+  assert.equal(Number(db.prepare('SELECT COUNT(*) AS n FROM entries WHERE parent_id IS NULL').get()!.n), countBefore)
+  assert.match(new TextDecoder().decode((await nextEvent).value), /entries/)
+  controller.abort()
+  await reader.cancel().catch(() => {})
+
+  // Open sub-entry of target moved together
+  const movedSub = await (await request(`/api/entries/${migratedSubId}`)).json() as { scope: string; scope_key: string }
+  assert.equal(movedSub.scope, 'week')
+  assert.equal(movedSub.scope_key, '2027-W03')
+
+  const originAfterPool = await (await request(`/api/entries/${origin.id}`)).json() as { version: number; status: string; forwarded_to: any }
+  assert.equal(originAfterPool.status, 'scheduled')
+  assert.equal(originAfterPool.version, originBefore.version + 1)
+  assert.deepEqual(originAfterPool.forwarded_to, { id: firstTarget.id, scope: 'week', scope_key: '2027-W03', status: 'open' })
+
+  // Reassign open target to a past day -> origin status becomes 'migrated' under unified rule
+  const reassignedPastRes = await request(`/api/entries/${origin.id}/migrate`, 'POST', {
+    scope: 'day', scope_key: '2020-01-12', reassign: true,
+  })
+  assert.equal(reassignedPastRes.status, 201)
+  assert.equal((await reassignedPastRes.json() as { id: string }).id, firstTarget.id)
+  const originAfterDay = await (await request(`/api/entries/${origin.id}`)).json() as { version: number; status: string; forwarded_to: any }
+  assert.equal(originAfterDay.status, 'migrated')
+  assert.equal(originAfterDay.version, originAfterPool.version + 1)
+  assert.deepEqual(originAfterDay.forwarded_to, { id: firstTarget.id, scope: 'day', scope_key: '2020-01-12', status: 'open' })
+
+  // 2. Complete the target, then reassign from origin -> creates a brand-new open task linked to origin.id
+  assert.equal((await request(`/api/entries/${firstTarget.id}`, 'PATCH', { status: 'completed' })).status, 200)
+  const afterCompleteRes = await request(`/api/entries/${origin.id}/migrate`, 'POST', {
+    scope: 'day', scope_key: '2027-01-20', reassign: true,
+  })
+  assert.equal(afterCompleteRes.status, 201)
+  const brandNew = await afterCompleteRes.json() as { id: string; status: string; migrated_from: string; scope: string; scope_key: string }
+  assert.notEqual(brandNew.id, firstTarget.id)
+  assert.equal(brandNew.status, 'open')
+  assert.equal(brandNew.migrated_from, origin.id)
+  assert.equal(brandNew.scope, 'day')
+  assert.equal(brandNew.scope_key, '2027-01-20')
+
+  // Original's forwarded_to now points to the newly created open entry and version incremented
+  const originFinal = await (await request(`/api/entries/${origin.id}`)).json() as { version: number; forwarded_to: any }
+  assert.equal(originFinal.version, originAfterDay.version + 1)
+  assert.deepEqual(originFinal.forwarded_to, { id: brandNew.id, scope: 'day', scope_key: '2027-01-20', status: 'open' })
+
+  // 3. Soft-delete the latest target, then reassign (even to the same scope_key) -> creates another new open task
+  assert.equal((await request(`/api/entries/${brandNew.id}`, 'DELETE')).status, 200)
+  const originDeletedTarget = await (await request(`/api/entries/${origin.id}`)).json() as { forwarded_to: any }
+  assert.deepEqual(originDeletedTarget.forwarded_to, { id: brandNew.id, scope: 'day', scope_key: '2027-01-20', status: 'deleted' })
+  const afterDeleteRes = await request(`/api/entries/${origin.id}/migrate`, 'POST', {
+    scope: 'day', scope_key: '2027-01-20', reassign: true,
+  })
+  assert.equal(afterDeleteRes.status, 201)
+  const afterDelete = await afterDeleteRes.json() as { id: string; status: string; migrated_from: string; scope: string; scope_key: string }
+  assert.notEqual(afterDelete.id, brandNew.id)
+  assert.equal(afterDelete.status, 'open')
+  assert.equal(afterDelete.migrated_from, origin.id)
+  assert.equal(afterDelete.scope, 'day')
+  assert.equal(afterDelete.scope_key, '2027-01-20')
+})
+
+test('reassign applies unified past/current/future status rule across all scopes and moves completed/cancelled/migrated sub-entries together', async t => {
+  const { create, request } = journal(t)
+  const currentKeys = scopeKeys(today('Asia/Shanghai'))
+  const origin = await create({ title: 'Status matrix', scope: 'day', scope_key: '2019-06-01' })
+  const initialTarget = await (await request(`/api/entries/${origin.id}/migrate`, 'POST', { scope: 'day', scope_key: '2019-06-02' })).json() as { id: string }
+
+  const cases: { scope: 'day' | 'week' | 'month' | 'year'; key: string; expected: 'migrated' | 'scheduled' }[] = [
+    // Past
+    { scope: 'day', key: '2020-01-10', expected: 'migrated' },
+    { scope: 'week', key: '2020-W02', expected: 'migrated' },
+    { scope: 'month', key: '2020-02', expected: 'migrated' },
+    { scope: 'year', key: '2020', expected: 'migrated' },
+    // Current period
+    { scope: 'day', key: currentKeys.day, expected: 'migrated' },
+    { scope: 'week', key: currentKeys.week, expected: 'migrated' },
+    { scope: 'month', key: currentKeys.month, expected: 'migrated' },
+    { scope: 'year', key: currentKeys.year, expected: 'migrated' },
+    // Future
+    { scope: 'day', key: '9999-01-10', expected: 'scheduled' },
+    { scope: 'week', key: '9999-W02', expected: 'scheduled' },
+    { scope: 'month', key: '9999-02', expected: 'scheduled' },
+    { scope: 'year', key: '9999', expected: 'scheduled' },
+  ]
+  for (const item of cases) {
+    const res = await request(`/api/entries/${origin.id}/migrate`, 'POST', {
+      scope: item.scope, scope_key: item.key, reassign: true,
+    })
+    assert.equal(res.status, 201, `${item.scope}:${item.key}`)
+    assert.equal((await res.json() as { id: string }).id, initialTarget.id)
+    const detail = await (await request(`/api/entries/${origin.id}`)).json() as { status: string }
+    assert.equal(detail.status, item.expected, `${item.scope}:${item.key}`)
+  }
+
+  // In-place reassign moves ALL non-deleted sub-entries (open, completed, cancelled, migrated) and bumps their versions
+  const parentOrigin = await create({ title: 'Parent with mixed subs', scope: 'day', scope_key: '2027-03-01' })
+  const targetParent = await (await request(`/api/entries/${parentOrigin.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-03-02' })).json() as { id: string }
+  const subOpen = await create({ title: 'Sub open', scope: 'day', scope_key: '2027-03-02', parent_id: targetParent.id })
+  const subDone = await create({ title: 'Sub done', scope: 'day', scope_key: '2027-03-02', parent_id: targetParent.id })
+  const subCancel = await create({ title: 'Sub cancel', scope: 'day', scope_key: '2027-03-02', parent_id: targetParent.id })
+  const subMigrated = await create({ title: 'Sub migrated', scope: 'day', scope_key: '2027-03-02', parent_id: targetParent.id })
+  const subArchived = await create({ title: 'Sub archived', scope: 'day', scope_key: '2027-03-02', parent_id: targetParent.id })
+  const subDeleted = await create({ title: 'Sub deleted', scope: 'day', scope_key: '2027-03-02', parent_id: targetParent.id })
+
+  const doneAfter = await (await request(`/api/entries/${subDone.id}`, 'PATCH', { status: 'completed' })).json() as { version: number }
+  const cancelAfter = await (await request(`/api/entries/${subCancel.id}`, 'PATCH', { status: 'cancelled' })).json() as { version: number }
+  assert.equal((await request(`/api/entries/${subMigrated.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-03-10' })).status, 201)
+  const migratedSubBefore = await (await request(`/api/entries/${subMigrated.id}`)).json() as { version: number }
+  assert.equal((await request(`/api/entries/${subArchived.id}`, 'PATCH', { archived: 1 })).status, 200)
+  assert.equal((await request(`/api/entries/${subDeleted.id}`, 'DELETE')).status, 200)
+
+  const reassignRes = await request(`/api/entries/${parentOrigin.id}/migrate`, 'POST', {
+    scope: 'month', scope_key: '2027-04', reassign: true,
+  })
+  assert.equal(reassignRes.status, 201)
+  assert.equal((await reassignRes.json() as { id: string }).id, targetParent.id)
+
+  for (const [subId, prevVersion] of [
+    [subOpen.id, subOpen.version],
+    [subDone.id, doneAfter.version],
+    [subCancel.id, cancelAfter.version],
+    [subMigrated.id, migratedSubBefore.version],
+  ] as const) {
+    const subDetail = await (await request(`/api/entries/${subId}`)).json() as { scope: string; scope_key: string; version: number }
+    assert.equal(subDetail.scope, 'month')
+    assert.equal(subDetail.scope_key, '2027-04')
+    assert.equal(subDetail.version, prevVersion + 1)
+  }
+  // Archived sub-entry remains untouched (matching moveTree behavior)
+  const archivedRow = await (await request(`/api/entries/${subArchived.id}`)).json() as { scope_key: string }
+  assert.equal(archivedRow.scope_key, '2027-03-02')
+  // Soft-deleted sub-entry remains soft-deleted
+  assert.equal((await request(`/api/entries/${subDeleted.id}`)).status, 404)
 })

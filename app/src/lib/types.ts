@@ -1,6 +1,14 @@
 export type Scope = 'day' | 'week' | 'month' | 'year'
 export type EntryType = 'task' | 'note' | 'event'
 export type EntryStatus = 'open' | 'completed' | 'cancelled' | 'migrated' | 'scheduled'
+export type ForwardedStatus = EntryStatus | 'deleted'
+
+export interface ForwardedTo {
+  id: string
+  scope: Scope
+  scope_key: string
+  status: ForwardedStatus
+}
 
 export interface Entry {
   id: string
@@ -21,6 +29,7 @@ export interface Entry {
   updated_at: number
   completed_at: number | null
   children?: Entry[]
+  forwarded_to?: ForwardedTo
 }
 
 export interface Habit {

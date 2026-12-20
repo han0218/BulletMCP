@@ -4,7 +4,7 @@ import type { Connection, DailyFocus, Entry, Habit, Scope } from './lib/types'
 import { dateKey, keyFor, parseDate } from './lib/date'
 import type { MoveTarget } from './useEntryDrag'
 
-const isActiveEntry = (item: Entry) => !['completed', 'cancelled'].includes(item.status)
+const isActiveEntry = (item: Entry) => !['completed', 'cancelled', 'migrated', 'scheduled'].includes(item.status)
 
 function locateEntry(entries: Entry[], id: string): { item: Entry; parentId: string | null } | null {
   for (const row of entries) {

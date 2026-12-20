@@ -85,7 +85,7 @@ export function useEntryDrag(
     let hoverTimer = 0
     let currentIndicator: DropIndicator | null = null
     const hasChildren = (entry.children?.length ?? 0) > 0
-    const isActiveTopLevel = entry.parent_id === null && !['completed', 'cancelled'].includes(entry.status)
+    const isActiveTopLevel = entry.parent_id === null && !['completed', 'cancelled', 'migrated', 'scheduled'].includes(entry.status)
     const canNest = !hasChildren && (entry.parent_id !== null || isActiveTopLevel)
     const hit = () => document.elementFromPoint(pointer.x, pointer.y)?.closest<HTMLElement>(DROP_SELECTOR) ?? null
     const setNextIndicator = (next: DropIndicator | null) => {

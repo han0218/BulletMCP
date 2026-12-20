@@ -10,6 +10,7 @@ import type { Api } from './lib/storage'
 import { addDays, dateKey, keyFor, parseDate, weekDays } from './lib/date'
 import type { Connection, DailyFocus, Entry, EntryType, Habit, Heatmap, Scope } from './lib/types'
 import { EntryList } from './EntryList'
+import { DeleteCascadeModal, MoveForwardModal, ReassignConfirmModal } from './MoveForwardModal'
 import { useEntryDrag, type MoveTarget } from './useEntryDrag'
 import { useDraft } from './useDraft'
 import './style.css'
@@ -46,19 +47,33 @@ export default function App() {
   const [newEntry, setNewEntry] = useState(false)
   const [detail, setDetail] = useState<Entry | null>(null)
   const [migrate, setMigrate] = useState<Entry | null>(null)
-  const [toast, setToast] = useState<Entry | null>(null)
+  const [reassignConfirm, setReassignConfirm] = useState<{ entry: Entry; scope: Scope; key: string } | null>(null)
+  const [reassignBusy, setReassignBusy] = useState(false)
+  const [deleteConfirm, setDeleteConfirm] = useState<{ entry: Entry; onDone?: () => void } | null>(null)
+  const [deleteBusy, setDeleteBusy] = useState(false)
+  const [toast, setToast] = useState<{ entry: Entry; cascadedIds?: string[]; deletedAt?: number } | null>(null)
   const toastTimerRef = useRef<number | undefined>(undefined)
-  const activeToast = useRef<Entry | null>(null)
+  const activeToast = useRef<{ entry: Entry; cascadedIds?: string[]; deletedAt?: number } | null>(null)
   const mounted = useRef(false)
-  const [failure, setFailure] = useState('')
+  const [failure, setFailure] = useState<{ id: number; text: string } | null>(null)
+  const failureIdRef = useRef(0)
+  const reportFailure = (text: string) => setFailure({ id: ++failureIdRef.current, text })
+  const clearFailure = () => setFailure(null)
   const [habitEditor, setHabitEditor] = useState<Habit | 'new' | null>(null)
   const [allHabits, setAllHabits] = useState<Habit[]>([])
   const [heatmaps, setHeatmaps] = useState<Record<string,Heatmap>>({})
   const dataSource = api?.connection.url.replace(/\/$/, '') ?? ''
 
   const run = async (action: () => Promise<unknown>) => {
-    try { await action(); await journal.refresh(); setFailure('') } catch (error) { setFailure(error instanceof Error ? error.message : 'Something went wrong') }
+    try { await action(); await journal.refresh(); clearFailure() } catch (error) { reportFailure(error instanceof Error ? error.message : 'Something went wrong') }
   }
+  useEffect(() => {
+    if (!failure) return
+    const timer = window.setTimeout(() => {
+      setFailure(current => current?.id === failure.id ? null : current)
+    }, 4500)
+    return () => window.clearTimeout(timer)
+  }, [failure])
   useEffect(() => {
     if (!api || page !== 'habits' || journal.authError || !navigator.onLine) return
     let active = true
@@ -74,7 +89,7 @@ export default function App() {
         const values = await Promise.all(all.map(item => api.request<Heatmap>(`/api/habits/${item.id}/heatmap?days=140`)))
         if (active) setHeatmaps(Object.fromEntries(all.map((item,index) => [item.id,values[index]])))
       } catch (error) {
-        if (active) setFailure(error instanceof Error ? error.message : 'Unable to load habits')
+        if (active) reportFailure(error instanceof Error ? error.message : 'Unable to load habits')
       }
     }
     void load()
@@ -100,14 +115,29 @@ export default function App() {
     activeToast.current = null
     setToast(null)
   }
-  const showDeleted = (entry: Entry) => {
+  const showDeleted = (entry: Entry, cascadedIds?: string[], deletedAt?: number) => {
     if (!mounted.current) return
     window.clearTimeout(toastTimerRef.current)
-    activeToast.current = entry
-    setToast(entry)
+    const next = {
+      entry,
+      ...(cascadedIds?.length ? { cascadedIds } : {}),
+      ...(deletedAt ? { deletedAt } : {}),
+    }
+    activeToast.current = next
+    setToast(next)
     toastTimerRef.current = window.setTimeout(clearToast, 5000)
   }
-  const remove = (entry: Entry) => run(async () => { await api!.request(`/api/entries/${entry.id}`,'DELETE'); showDeleted(entry) })
+  const hasActiveForwardedTarget = (entry: Entry) =>
+    (entry.status === 'migrated' || entry.status === 'scheduled')
+    && !!entry.forwarded_to
+    && entry.forwarded_to.status !== 'deleted'
+  const remove = (entry: Entry) => {
+    if (hasActiveForwardedTarget(entry)) {
+      setDeleteConfirm({ entry })
+      return
+    }
+    void run(async () => { await api!.request(`/api/entries/${entry.id}`,'DELETE'); showDeleted(entry) })
+  }
   const editStatus = (entry: Entry, status: string) => run(() => api!.request(`/api/entries/${entry.id}`,'PATCH',{status}))
   const items = (filter: (entry: Entry) => boolean) => entries.filter(filter)
   const [openSwipe, setOpenSwipe] = useState<string | null>(null)
@@ -135,10 +165,10 @@ export default function App() {
         await api!.request(`/api/entries/${entry.id}/move`,'POST',body)
         pending.commit()
         await journal.refresh()
-        setFailure('')
+        clearFailure()
       } catch (error) {
         pending.rollback()
-        setFailure(error instanceof Error ? error.message : 'Something went wrong')
+        reportFailure(error instanceof Error ? error.message : 'Something went wrong')
         void journal.refresh()
       }
     })()
@@ -155,7 +185,7 @@ export default function App() {
     journal.setDate(next)
   }
   const swipe = useTimelineSwipe(
-    page === 'timeline' && !drag.preview && !drawer && !settings && !newEntry && !detail && !migrate && !habitEditor,
+    page === 'timeline' && !drag.preview && !drawer && !settings && !newEntry && !detail && !migrate && !reassignConfirm && !deleteConfirm && !habitEditor,
     scope, date, direction => {
       setOpenSwipe(null)
       moveDate(direction)
@@ -179,7 +209,13 @@ export default function App() {
     <div className="rail-footer"><button onClick={()=>{setSettings(true);setDrawer(false)}}><Settings2/>Connection settings</button><div className="connection-state"><span className={journal.connected ? 'dot online' : 'dot'} />{journal.authError ? 'Token required' : journal.connected ? 'Synced' : 'Connecting'}</div></div>
     </aside>
     {page==='timeline' && <nav className="bottom-nav">{scopes.map(item => <button className={scope === item ? 'active' : ''} aria-current={scope === item ? 'true' : undefined} data-drop-capsule data-drop-scope={item} data-drop-key={keyFor(item,date)} key={item} onClick={() => {journal.setScope(item);setOpenSwipe(null)}}>{({day:<CalendarDays/>,week:<CalendarRange/>,month:<Calendar/>,year:<LayoutGrid/>})[item]}{title(item)}{journal.badges[item] > 0 && <span>{journal.badges[item]}</span>}</button>)}</nav>}
-    {(journal.authError || journal.error || failure) && <div className="notice" role="alert">{journal.authError ? 'The server rejected the API token. Update it in Settings.' : failure || journal.error} <button onClick={() => {setFailure('');setSettings(true)}}>Settings</button></div>}
+    {journal.authError ? (
+      <div className="notice" role="alert"><span>The server rejected the API token. Update it in Settings.</span><button type="button" onClick={() => {clearFailure();setSettings(true)}}>Settings</button></div>
+    ) : journal.error ? (
+      <div className="notice" role="alert"><span>{journal.error}</span><button type="button" onClick={() => {clearFailure();setSettings(true)}}>Settings</button></div>
+    ) : failure && (
+      <div className="notice is-transient" role="alert"><span>{failure.text}</span><button type="button" className="notice-dismiss" aria-label="Dismiss" onClick={clearFailure}><X size={15}/></button></div>
+    )}
     {page === 'timeline' ? <main className={`content ${scope}-view ${scope === 'month' ? 'month-log' : ''}`} data-timeline {...swipe}>
       <div className="date-nav"><button onClick={() => moveDate(-1)} aria-label="Previous"><ChevronLeft/></button><div><p className="eyebrow">{scope==='day'?date.toLocaleDateString('en-US',{weekday:'long'})+' · '+date.getFullYear():title(scope)+' log'}</p><h1>{scope === 'day' ? date.toLocaleDateString('en-US',{month:'long',day:'numeric'}) : scope === 'week' ? `${shortDate(weekDays(date)[0])} – ${shortDate(weekDays(date)[6])}` : scope === 'month' ? date.toLocaleDateString('en-US',{month:'long',year:'numeric'}) : date.getFullYear()}</h1></div><button onClick={() => moveDate(1)} aria-label="Next"><ChevronRight/></button>{dateKey(date) !== today() && <button className="today-button" onClick={() => journal.setDate(parseDate(today()))}>Today</button>}</div>
       {scope==='day' && <MiniCalendar date={date} today={today()} select={journal.setDate}/> }
@@ -223,13 +259,80 @@ export default function App() {
       <span className="drag-preview-title">{drag.preview.entry.title}</span>
     </div>}
     {toast && <div className="toast">Entry deleted <button onClick={() => run(async () => {
-      await api!.request(`/api/entries/${toast.id}`,'PATCH',{deleted_at:null})
+      await api!.request(`/api/entries/${toast.entry.id}`,'PATCH',{
+        deleted_at:null,
+        ...(toast.cascadedIds?.length ? { restore_ids: toast.cascadedIds } : {}),
+        ...(toast.cascadedIds?.length && toast.deletedAt ? { expected_deleted_at: toast.deletedAt } : {}),
+      })
       if (activeToast.current === toast) clearToast()
     })}>Undo</button></div>}
     {settings && <Settings initial={journal.connection} onClose={() => {setSettings(false);setPage('timeline')}} onSave={value => {journal.connect(value);setSettings(false)}} />}
     {newEntry && <NewEntry scope={scope} date={date} onClose={() => setNewEntry(false)} onSave={(value) => run(async () => {await api!.request('/api/entries','POST',value);setNewEntry(false)})} />}
-    {detail && <Detail key={JSON.stringify([dataSource,detail.id])} draftKey={`bullet.draft.entry:${JSON.stringify([dataSource,detail.id])}`} entry={detail} api={api!} onClose={() => setDetail(null)} onChanged={() => void journal.refresh()} onOpenChild={setDetail} onDeleted={showDeleted} onMigrate={() => {setMigrate(detail);setDetail(null)}} />}
-    {migrate && <Migrate entry={migrate} currentDate={journal.today} onClose={() => setMigrate(null)} onSelect={(targetScope,key) => run(async () => {await api!.request(`/api/entries/${migrate.id}/migrate`,'POST',{scope:targetScope,scope_key:key});setMigrate(null)})} />}
+    {detail && <Detail key={JSON.stringify([dataSource,detail.id])} draftKey={`bullet.draft.entry:${JSON.stringify([dataSource,detail.id])}`} entry={detail} api={api!} onClose={() => setDetail(null)} onChanged={() => void journal.refresh()} onOpenChild={setDetail} onDeleted={showDeleted} onRequestCascadeDelete={latest => setDeleteConfirm({ entry: latest, onDone: () => setDetail(null) })} onMigrate={latest => {setMigrate(latest);setDetail(null)}} />}
+    {migrate && <MoveForwardModal key={migrate.id} entry={migrate} todayKey={journal.today} onClose={() => {setMigrate(null);setReassignConfirm(null)}} onSelect={(targetScope,key) => {
+      if (migrate.status === 'migrated' || migrate.status === 'scheduled') {
+        setReassignConfirm({ entry: migrate, scope: targetScope, key })
+        return
+      }
+      void run(async () => {
+        await api!.request(`/api/entries/${migrate.id}/migrate`,'POST',{scope:targetScope,scope_key:key})
+        setMigrate(null)
+      })
+    }} />}
+    {reassignConfirm && <ReassignConfirmModal
+      entry={reassignConfirm.entry}
+      targetScope={reassignConfirm.scope}
+      targetKey={reassignConfirm.key}
+      busy={reassignBusy}
+      onCancel={() => setReassignConfirm(null)}
+      onConfirm={() => {
+        if (reassignBusy) return
+        setReassignBusy(true)
+        void (async () => {
+          try {
+            await api!.request(`/api/entries/${reassignConfirm.entry.id}/migrate`, 'POST', {
+              scope: reassignConfirm.scope,
+              scope_key: reassignConfirm.key,
+              reassign: true,
+            })
+            setReassignConfirm(null)
+            setMigrate(null)
+            await journal.refresh()
+            clearFailure()
+          } catch (error) {
+            setReassignConfirm(null)
+            reportFailure(error instanceof Error ? error.message : 'Something went wrong')
+          } finally {
+            setReassignBusy(false)
+          }
+        })()
+      }}
+    />}
+    {deleteConfirm && <DeleteCascadeModal
+      entry={deleteConfirm.entry}
+      busy={deleteBusy}
+      onCancel={() => setDeleteConfirm(null)}
+      onConfirm={() => {
+        if (deleteBusy) return
+        setDeleteBusy(true)
+        void (async () => {
+          try {
+            const deleted = await api!.request<Entry & { cascaded_ids?: string[] }>(`/api/entries/${deleteConfirm.entry.id}?cascade=true`, 'DELETE')
+            const after = deleteConfirm.onDone
+            setDeleteConfirm(null)
+            after?.()
+            showDeleted(deleteConfirm.entry, deleted?.cascaded_ids, deleted?.deleted_at ?? undefined)
+            await journal.refresh()
+            clearFailure()
+          } catch (error) {
+            setDeleteConfirm(null)
+            reportFailure(error instanceof Error ? error.message : 'Something went wrong')
+          } finally {
+            setDeleteBusy(false)
+          }
+        })()
+      }}
+    />}
     {habitEditor && <HabitForm habit={habitEditor === 'new' ? null : habitEditor}
       onClose={() => setHabitEditor(null)}
       onSubmit={async value => {
@@ -313,9 +416,9 @@ const isEntryText = (value: unknown): value is EntryText =>
   typeof value === 'object' && value !== null && 'title' in value && typeof value.title === 'string' &&
   'content' in value && typeof value.content === 'string'
 
-function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onMigrate}:{
+function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onRequestCascadeDelete,onMigrate}:{
   draftKey:string, entry:Entry, api:Api, onClose:()=>void, onChanged:()=>void,
-  onOpenChild:(entry:Entry)=>void, onDeleted:(entry:Entry)=>void, onMigrate:()=>void
+  onOpenChild:(entry:Entry)=>void, onDeleted:(entry:Entry)=>void, onRequestCascadeDelete:(latest:Entry)=>void, onMigrate:(latest:Entry)=>void
 }) {
   const [data,setData] = useState(entry)
   const [error,setError] = useState('')
@@ -421,22 +524,23 @@ function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onMi
     <div className="section-label detail-section">TYPE</div>
     <div className="segmented">{(['task','note','event'] as EntryType[]).map(item => <button key={item} disabled={!!busy} className={data.type===item?'active':''} onClick={() => modify('Unable to change entry type',{type:item})}>{title(item)}</button>)}</div>
     <div className="detail-actions">
-      <button disabled={!!busy} onClick={() => modify('Unable to complete entry',{status:'completed'},true)}>Complete</button>
-      <button disabled={!!busy} onClick={() => modify('Unable to cancel entry',{status:'cancelled'},true)}>Cancel</button>
-      <button disabled={!!busy} onClick={() => guarded(onMigrate)}>Migrate</button>
+      <button disabled={!!busy || data.status === 'migrated' || data.status === 'scheduled'} onClick={() => modify('Unable to complete entry',{status:'completed'},true)}>Complete</button>
+      <button disabled={!!busy || data.status === 'migrated' || data.status === 'scheduled'} onClick={() => modify('Unable to cancel entry',{status:'cancelled'},true)}>Cancel</button>
+      <button disabled={!!busy} onClick={() => guarded(() => onMigrate(data))}>Migrate</button>
       <button disabled={!!busy} onClick={() => modify('Unable to archive entry',{archived:1},true)}>Archive</button>
-      <button className="danger" disabled={!!busy} onClick={() => guarded(() => void perform('Unable to delete entry', async () => {
-        await api.request(path,'DELETE')
-        onDeleted(data)
-        onClose()
-      }))}>Delete</button>
+      <button className="danger" disabled={!!busy} onClick={() => guarded(() => {
+        if ((data.status === 'migrated' || data.status === 'scheduled') && data.forwarded_to && data.forwarded_to.status !== 'deleted') {
+          onRequestCascadeDelete(data)
+          return
+        }
+        void perform('Unable to delete entry', async () => {
+          await api.request(path,'DELETE')
+          onDeleted(data)
+          onClose()
+        })
+      })}>Delete</button>
     </div>
   </Modal>
-}
-function Migrate({entry,currentDate,onClose,onSelect}:{entry:Entry,currentDate:string,onClose:()=>void,onSelect:(scope:Scope,key:string)=>void}) {
-  const now = parseDate(currentDate), nextMonth = new Date(now.getFullYear(),now.getMonth()+1,1), nextYear = new Date(now.getFullYear()+1,0,1)
-  const choices: [string,Scope,Date][] = [['Today','day',now],['Tomorrow','day',addDays(now,1)],['This week','week',now],['Next week','week',addDays(now,7)],['This month','month',now],['Next month','month',nextMonth],['This year','year',now],['Next year','year',nextYear]]
-  return <Modal onClose={onClose}><p className="eyebrow">{entry.title}</p><h2>Move forward</h2><div className="migrate-grid">{choices.map(([label,scope,date]) => <button key={label} onClick={() => onSelect(scope,keyFor(scope,date))}>{label}</button>)}</div><label>Choose date<input type="date" onChange={event => {if(event.target.value) onSelect('day',event.target.value)}} /></label></Modal>
 }
 function HabitForm({habit,onClose,onSubmit}:{
   habit: Habit | null

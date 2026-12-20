@@ -23,6 +23,19 @@ export function useTimelineSwipe(enabled: boolean, scope: string, date: Date, tu
   const ref = useRef<HTMLElement>(null)
   const gesture = useRef<Gesture | null>(null)
   const suppressClick = useRef(false)
+  const suppressTimer = useRef<number | undefined>(undefined)
+  const clearSuppress = () => {
+    window.clearTimeout(suppressTimer.current)
+    suppressTimer.current = undefined
+    suppressClick.current = false
+  }
+  const scheduleSuppressClear = () => {
+    window.clearTimeout(suppressTimer.current)
+    suppressTimer.current = window.setTimeout(() => {
+      suppressTimer.current = undefined
+      suppressClick.current = false
+    }, 0)
+  }
   const animation = useRef<Animation | undefined>(undefined)
   const outgoing = useRef<HTMLElement | null>(null)
 
@@ -40,6 +53,7 @@ export function useTimelineSwipe(enabled: boolean, scope: string, date: Date, tu
   function cancel() {
     gesture.current = null
     clearMotion()
+    if (suppressClick.current) scheduleSuppressClear()
   }
 
   useLayoutEffect(() => {
@@ -48,6 +62,7 @@ export function useTimelineSwipe(enabled: boolean, scope: string, date: Date, tu
     document.addEventListener('visibilitychange', hidden)
     return () => {
       cancel()
+      window.clearTimeout(suppressTimer.current)
       window.removeEventListener('blur', cancel)
       document.removeEventListener('visibilitychange', hidden)
     }
@@ -102,6 +117,7 @@ export function useTimelineSwipe(enabled: boolean, scope: string, date: Date, tu
     const commit = distance >= Math.min(window.innerWidth * .24, 96) || (distance >= 32 && speed >= .35)
     const from = {transform: main.style.transform, opacity: main.style.opacity}
     clearMotion()
+    if (suppressClick.current) scheduleSuppressClear()
     if (!commit) {
       animation.current = main.animate?.([from, {transform: translate(0), opacity: 1}],
         {duration: 210, easing: 'cubic-bezier(.2, 1.25, .4, 1)'})
@@ -135,7 +151,8 @@ export function useTimelineSwipe(enabled: boolean, scope: string, date: Date, tu
     ref,
     onPointerDownCapture(event: PointerEvent<HTMLElement>) {
       if (!event.isPrimary || event.button !== 0) return
-      suppressClick.current = false
+      clearSuppress()
+      if ((event.target as Element | null)?.closest('.swipe-actions')) return
       cancel()
       if (!enabled || excluded(event.target as Element, event.currentTarget)) return
       gesture.current = {id:event.pointerId, x:event.clientX, y:event.clientY, time:event.nativeEvent.timeStamp, horizontal:false}
@@ -150,7 +167,12 @@ export function useTimelineSwipe(enabled: boolean, scope: string, date: Date, tu
       if (event.target === event.currentTarget && gesture.current?.id === event.pointerId) cancel()
     },
     onClickCapture(event: MouseEvent<HTMLElement>) {
+      if ((event.target as Element | null)?.closest('.swipe-actions')) {
+        clearSuppress()
+        return
+      }
       if (suppressClick.current && event.detail !== 0) {
+        clearSuppress()
         event.preventDefault()
         event.stopPropagation()
       }
