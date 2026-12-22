@@ -11,10 +11,11 @@ import { DomainError, Entries } from './entries.ts'
 import { Focus } from './focus.ts'
 import { Habits } from './habits.ts'
 import { createMcpServer } from './mcp/tools.ts'
+import { Releases, type WriteStreamFactory } from './releases.ts'
 import { scopeKeys, today, type Scope } from './time.ts'
 
 type Env = { Bindings: HttpBindings }
-type Surface = 'api' | 'mcp'
+type Surface = 'api' | 'mcp' | 'release'
 type AppConfig = {
   token: string
   userId: string
@@ -24,6 +25,10 @@ type AppConfig = {
   apiAuthDisabled?: boolean
   corsOrigins?: string[]
   trustProxy?: boolean
+  releasesDir?: string
+  releaseUploadToken?: string
+  maxApkBytes?: number
+  releaseWriteStreamFactory?: WriteStreamFactory
 }
 type IpWindow = { expires: number, requests: number, failures: Record<Surface, number> }
 
@@ -56,6 +61,7 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
   const entries = new Entries(db, config.timeZone)
   const habits = new Habits(db, config.timeZone)
   const focus = new Focus(db)
+  const releases = new Releases(config.releasesDir ?? '/data/releases', config.maxApkBytes, config.releaseWriteStreamFactory)
   const user = config.userId
 
   let stopping = false
@@ -84,7 +90,7 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
     referrerPolicy: 'no-referrer',
   }))
   app.onError((error, c) => {
-    if (error instanceof DomainError) return c.json({ error: error.message, current: error.current }, error.status as 400 | 404 | 409)
+    if (error instanceof DomainError) return c.json({ error: error.message, current: error.current }, error.status as 400 | 404 | 409 | 413 | 503)
     console.error(error)
     return c.json({ error: 'Internal server error' }, 500)
   })
@@ -94,6 +100,7 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
     origin: origin => origin !== '*' && origin !== 'null' && origins.has(origin) ? origin : undefined,
     allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowHeaders: ['Authorization', 'Content-Type'],
+    exposeHeaders: ['X-APK-SHA256'],
   })
   // Known paths handle their preflights separately so unknown OPTIONS still return 404.
   app.use('/api/*', (c, next) => c.req.method === 'OPTIONS' ? next() : apiCors(c, next))
@@ -118,7 +125,7 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
       let window = ipWindows.get(ip)
       if (!window || window.expires <= now) {
         if (!window && ipWindows.size >= maxTrackedIps) return throttled(nextSweep)
-        window = { expires: now + windowMs, requests: 0, failures: { api: 0, mcp: 0 } }
+        window = { expires: now + windowMs, requests: 0, failures: { api: 0, mcp: 0, release: 0 } }
         ipWindows.set(ip, window)
       }
       if (window.requests >= requestsPerWindow || window.failures[surface] >= failuresPerWindow) return throttled(window.expires)
@@ -292,6 +299,40 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
     return c.json(log)
   })
   api('GET', '/api/habits/:id/heatmap', c => c.json(habits.heatmap(user, c.req.param('id'), Number(c.req.query('days') ?? 365))))
+  api('GET', '/api/app/update', c => {
+    const latest = releases.getLatest()
+    if (!latest) return c.json({ available: false })
+    return c.json({ available: true, ...latest })
+  })
+  api('GET', '/api/app/update/apk', c => {
+    const asset = releases.openApk(c.req.query('sha256'))
+    if (!asset) return c.json({ error: 'No release available' }, 404)
+    return c.newResponse(asset.stream, 200, {
+      'Content-Type': 'application/vnd.android.package-archive',
+      'Content-Length': String(asset.size),
+      'X-APK-SHA256': asset.info.sha256,
+      'Content-Disposition': `attachment; filename="bullet-${asset.info.version}.apk"`,
+      'Cache-Control': 'no-store',
+    })
+  })
+  const protectRelease = protect('release', config.releaseUploadToken)
+  app.post(
+    '/api/app/update/publish',
+    async (c, next) => {
+      if (!config.releaseUploadToken) return c.json({ error: 'Release upload is not configured' }, 503)
+      return protectRelease(c, next)
+    },
+    async c => {
+      const published = await releases.publish(c.req.raw.body, {
+        version: c.req.header('X-App-Version'),
+        versionCode: c.req.header('X-App-Version-Code'),
+        notes: c.req.header('X-App-Notes'),
+        notesEncoding: c.req.header('X-App-Notes-Encoding'),
+        contentLength: c.req.header('Content-Length'),
+      })
+      return c.json({ available: true, ...published }, 201)
+    },
+  )
   app.all('/api', c => c.json({ error: 'Not found' }, 404))
   app.all('/api/*', c => c.json({ error: 'Not found' }, 404))
   return Object.assign(app, { closeEventStreams })

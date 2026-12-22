@@ -32,13 +32,13 @@ textarea {
   color: var(--ink);
   background: var(--paper);
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: var(--radius-control);
   padding: 12px;
   width: 100%;
 }
 input[type="color"] {
   height: 44px;
-  padding: 6px;
+  padding: var(--color-input-pad);
   cursor: pointer;
 }
 input[type="color"]::-webkit-color-swatch-wrapper {
@@ -46,11 +46,11 @@ input[type="color"]::-webkit-color-swatch-wrapper {
 }
 input[type="color"]::-webkit-color-swatch {
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--radius-color-swatch);
 }
 input[type="color"]::-moz-color-swatch {
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--radius-color-swatch);
 }
 textarea {
   resize: vertical;
@@ -173,7 +173,7 @@ h2 {
   white-space: nowrap;
   padding: 10px 14px;
   background: var(--paper);
-  border-radius: 14px;
+  border-radius: var(--radius-pill-card);
   text-align: left;
 }
 .habit-pills small,
@@ -240,7 +240,7 @@ h2 {
   padding: 24px;
   background: var(--paper);
   border: 1px solid var(--line);
-  border-radius: 16px;
+  border-radius: var(--radius-card);
 }
 .focus-card label {
   font-size: 17px;
@@ -281,8 +281,8 @@ h2 {
   transform: translateX(-50%);
   background: var(--panel);
   border: 1px solid #3a3a3a;
-  border-radius: 30px;
-  padding: 5px;
+  border-radius: var(--radius-nav);
+  padding: var(--nav-pad);
   display: flex;
   gap: 3px;
   box-shadow: 0 10px 35px #0008;
@@ -290,7 +290,7 @@ h2 {
 .bottom-nav button {
   font-size: 12px;
   color: var(--soft);
-  border-radius: 25px;
+  border-radius: var(--radius-nav-item);
   padding: 11px 15px;
   white-space: nowrap;
 }
@@ -330,7 +330,7 @@ h2 {
   position: relative;
   background: var(--panel);
   border: 1px solid #373737;
-  border-radius: 20px;
+  border-radius: var(--radius-modal);
   padding: 28px;
   width: min(520px, 100%);
   max-height: 90vh;
@@ -352,7 +352,7 @@ h2 {
 .primary {
   background: var(--ink);
   color: var(--paper);
-  border-radius: 10px;
+  border-radius: var(--radius-control);
   width: 100%;
   padding: 13px;
   font-weight: 700;
@@ -361,8 +361,8 @@ h2 {
 .segmented {
   display: flex;
   background: var(--panel);
-  border-radius: 10px;
-  padding: 4px;
+  border-radius: var(--radius-segmented);
+  padding: var(--segmented-pad);
   gap: 4px;
   margin: 12px 0;
 }
@@ -371,7 +371,7 @@ h2 {
   padding: 10px;
   font-size: 12px;
   color: var(--soft);
-  border-radius: 7px;
+  border-radius: var(--radius-segmented-item);
 }
 .segmented button.active {
   background: #454545;
@@ -386,20 +386,17 @@ h2 {
 }
 .body-editor {
   min-height: 150px;
+  margin-top: 12px;
 }
-.toolbar {
-  display: flex;
-  gap: 6px;
-  margin: 15px 0 8px;
-}
-.toolbar button,
-.detail-actions button,
 .outlined,
 .migrate-grid button,
 .conflict button {
   border: 1px solid #444;
-  border-radius: 8px;
+  border-radius: var(--radius-card-inner);
   padding: 9px 12px;
+}
+.conflict button {
+  border-radius: var(--radius-picker-item);
 }
 .detail-section {
   margin: 25px 0 10px;
@@ -410,12 +407,13 @@ h2 {
 }
 .inline-form button {
   padding: 10px;
+  border-radius: var(--radius-control);
 }
 .detail-actions {
   display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 20px;
+  margin-top: 24px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
 }
 .modal .habit-delete {
   display: block;
@@ -423,12 +421,18 @@ h2 {
   min-height: 44px;
   margin-top: 16px;
   border: 1px solid #ff9d9d55;
-  border-radius: 12px;
+  border-radius: var(--radius-control);
   background: #ff9d9d0a;
   color: #ff9d9d;
 }
 .detail-actions .danger {
-  color: #ff9d9d;
+  width: 100%;
+  min-height: 44px;
+  border: 1px solid #dc99924d;
+  border-radius: var(--radius-control);
+  background: #dc99920d;
+  color: #dc9992;
+  font-weight: 600;
 }
 .migrate-grid {
   display: grid;
@@ -446,8 +450,8 @@ h2 {
   z-index: 20;
   background: #343434;
   border: 1px solid #555;
-  border-radius: 10px;
-  padding: 12px 16px;
+  border-radius: var(--radius-toast);
+  padding: var(--toast-pad-y) 16px;
   left: 50%;
   transform: translateX(-50%);
   font-size: 13px;
@@ -462,6 +466,7 @@ h2 {
 .toast button {
   color: var(--gold);
   margin-left: 14px;
+  border-radius: var(--radius-toast-action);
 }
 .page-heading {
   display: flex;
@@ -477,7 +482,7 @@ h2 {
 .habit-card {
   background: var(--paper);
   border: 1px solid var(--line);
-  border-radius: 16px;
+  border-radius: var(--radius-card);
   padding: 20px;
 }
 .paused-divider {
@@ -530,7 +535,7 @@ h2 {
 .modal .habit-actions button {
   margin: 0;
   min-height: 46px;
-  border-radius: 12px;
+  border-radius: var(--radius-control);
 }
 .habit-actions .habit-delete {
   color: #dc9992;
@@ -547,6 +552,7 @@ h2 {
 .edit-habit {
   margin-left: auto;
   font-size: 22px;
+  border-radius: var(--radius-picker-item);
 }
 .streak {
   color: var(--soft);
@@ -583,7 +589,7 @@ h2 {
 .conflict {
   background: #352c21;
   padding: 14px;
-  border-radius: 10px;
+  border-radius: var(--radius-control);
   margin-top: 15px;
 }
 .conflict p {
@@ -622,7 +628,7 @@ h2 {
     padding: 0;
   }
   .modal {
-    border-radius: 20px 20px 0 0;
+    border-radius: var(--radius-modal) var(--radius-modal) 0 0;
     max-height: 92vh;
   }
   .habit-grid {
@@ -681,7 +687,10 @@ h2 {
 .bottom-nav button.drop-hover {
   outline: 2px solid var(--gold);
   background: #383327;
-  border-radius: 9px;
+  border-radius: var(--radius-rail-item);
+}
+.bottom-nav button.drop-hover {
+  border-radius: var(--radius-nav-item);
 }
 .drop-indicator {
   position: relative;
@@ -758,7 +767,7 @@ textarea,
   top: 0;
   bottom: 0;
   display: flex;
-  width: 144px;
+  width: 96px;
   gap: 0;
   padding: 0;
   touch-action: manipulation;
@@ -769,7 +778,7 @@ textarea,
 }
 .swipe-actions-right {
   right: 0;
-  width: 144px;
+  width: 96px;
 }
 .swipe-actions button {
   display: flex;
@@ -803,10 +812,6 @@ textarea,
 }
 .swipe-actions .action-delete {
   background: #f4a9ad;
-  color: var(--line);
-}
-.swipe-actions .action-archive {
-  background: #e5e5e3;
   color: var(--line);
 }
 .swipe-actions .action-migrate {
@@ -983,6 +988,28 @@ textarea,
   --wash: #302c24;
   --rail: 216px;
   --serif: Georgia, 'Times New Roman', serif;
+  /* Concentric border-radius system (R_outer = R_inner + padding) */
+  --nav-pad: 5px;
+  --radius-nav-item: 20px;
+  --radius-nav: calc(var(--radius-nav-item) + var(--nav-pad));
+  --segmented-pad: 4px;
+  --radius-control: 12px;
+  --radius-segmented: var(--radius-control);
+  --radius-segmented-item: calc(var(--radius-segmented) - var(--segmented-pad));
+  --picker-pad: 10px;
+  --radius-picker-item: 8px;
+  --radius-modal: 28px;
+  --radius-card: 20px;
+  --radius-card-inner: 10px;
+  --radius-focus-input: 8px;
+  --radius-pill-card: 16px;
+  --radius-rail-item: 10px;
+  --radius-icon-btn: 10px;
+  --toast-pad-y: 12px;
+  --radius-toast-action: 6px;
+  --radius-toast: calc(var(--radius-toast-action) + var(--toast-pad-y));
+  --color-input-pad: 6px;
+  --radius-color-swatch: calc(var(--radius-control) - var(--color-input-pad));
   color-scheme: dark;
 }
 button {
@@ -1057,7 +1084,7 @@ h1 {
   height: 38px;
   display: grid;
   place-items: center;
-  border-radius: 10px;
+  border-radius: var(--radius-icon-btn);
   padding: 0;
 }
 .date-nav .today-button {
@@ -1120,7 +1147,7 @@ h1 {
 .rail-footer button {
   width: 100%;
   padding: 13px;
-  border-radius: 9px;
+  border-radius: var(--radius-rail-item);
   color: var(--soft);
   font-size: 14px;
 }
@@ -1223,7 +1250,7 @@ h1 {
 }
 .focus-card {
   background: var(--paper);
-  border-radius: 14px;
+  border-radius: var(--radius-card);
   padding: 20px;
   margin-top: 28px;
 }
@@ -1233,7 +1260,7 @@ h1 {
 }
 .focus-card textarea {
   font-size: 15px;
-  border-radius: 4px;
+  border-radius: var(--radius-focus-input);
   color: var(--ink);
   min-height: 84px;
   line-height: 1.7;
@@ -1298,14 +1325,15 @@ h1 {
 .streak {
   gap: 6px;
 }
-.modal,
 .habit-card,
-.focus-card,
+.focus-card {
+  border-radius: var(--radius-card);
+}
 .habit-pills button {
-  border-radius: 14px;
+  border-radius: var(--radius-pill-card);
 }
 .modal {
-  border-radius: 20px;
+  border-radius: var(--radius-modal);
   box-shadow: 0 24px 80px #0006;
 }
 .modal h2 {
@@ -1334,13 +1362,10 @@ h1 {
   overflow-wrap: anywhere;
 }
 .outlined,
-.detail-actions button,
-.toolbar button,
 .migrate-grid button {
   border-color: #41423d;
   color: var(--ink);
 }
-.toolbar,
 .weekdays {
   flex-wrap: wrap;
 }
@@ -1372,14 +1397,16 @@ h1 {
   .date-nav button:hover,
   .mini button:hover,
   .outlined:hover,
-  .toolbar button:hover,
-  .detail-actions button:hover,
   .modal-close:hover,
   .habit-pills button:hover,
   .icon-button:hover,
   .migrate-grid button:hover {
     background: #ffffff0c;
     color: var(--ink);
+  }
+  .detail-actions .danger:not(:disabled):hover {
+    background: #dc999222;
+    color: #f0b0a8;
   }
   .entry-text:hover,
   .inline-add:hover,
@@ -1487,6 +1514,7 @@ h1 {
   .habit-pills button {
     background: none;
     padding: 10px 5px;
+    border-radius: var(--radius-rail-item);
   }
   .inline-add {
     display: flex;
@@ -1525,10 +1553,13 @@ h1 {
     display: flex;
     align-items: center;
     gap: 12px;
-    border-radius: 9px;
+    border-radius: var(--radius-rail-item);
     font-size: 14px;
     font-weight: 500;
     padding: 12px 13px;
+  }
+  .bottom-nav button.drop-hover {
+    border-radius: var(--radius-rail-item);
   }
   .bottom-nav button.active {
     color: var(--gold);
@@ -1594,7 +1625,7 @@ h1 {
   .modal {
     width: 100%;
     padding: 24px 20px calc(24px + env(safe-area-inset-bottom));
-    border-radius: 20px 20px 0 0;
+    border-radius: var(--radius-modal) var(--radius-modal) 0 0;
     max-height: 92dvh;
   }
   .entry-mark {
@@ -1642,7 +1673,7 @@ h1 {
 .notice .notice-dismiss {
   width: 26px;
   height: 26px;
-  border-radius: 6px;
+  border-radius: var(--radius-toast-action);
   display: inline-grid;
   place-items: center;
   color: var(--soft);
@@ -1701,6 +1732,34 @@ h1 {
   opacity: 0.65;
 }
 .fold-moved .entry-row.is-forwarded-deleted .entry-mark {
+  color: var(--soft);
+  opacity: 0.75;
+}
+.sub-entry-row.is-completed .entry-mark,
+.sub-entry-row.is-completed .entry-text,
+.sub-entry-row.is-cancelled .entry-mark,
+.sub-entry-row.is-cancelled .entry-text,
+.sub-entry-row.is-forwarded .entry-mark,
+.sub-entry-row.is-forwarded .entry-text {
+  color: var(--soft);
+}
+.sub-entry-row.is-completed .entry-text span,
+.sub-entry-row.is-cancelled .entry-text span {
+  text-decoration: line-through;
+}
+.fold .sub-entry-row:not(.is-completed):not(.is-cancelled):not(.is-forwarded-done):not(.is-forwarded-deleted) .entry-text span,
+.sub-entry-row.is-forwarded .entry-text span {
+  text-decoration: none;
+}
+.sub-entry-row.is-forwarded-done .entry-text span {
+  text-decoration: line-through;
+  opacity: 0.78;
+}
+.sub-entry-row.is-forwarded-deleted .entry-text span {
+  text-decoration: line-through;
+  opacity: 0.65;
+}
+.sub-entry-row.is-forwarded-deleted .entry-mark {
   color: var(--soft);
   opacity: 0.75;
 }
@@ -1763,7 +1822,7 @@ h1 {
   justify-content: space-between;
   gap: 8px;
   padding: 10px 13px;
-  border-radius: 10px;
+  border-radius: var(--radius-control);
   border: 1px solid #41423d;
   background: var(--page);
   color: var(--ink);
@@ -1782,8 +1841,8 @@ h1 {
   grid-template-columns: 96px minmax(0, 1fr);
   gap: 12px;
   margin-top: 14px;
-  padding: 10px;
-  border-radius: 14px;
+  padding: var(--picker-pad);
+  border-radius: calc(var(--radius-picker-item) + var(--picker-pad));
   border: 1px solid var(--line);
   background: var(--page);
 }
@@ -1797,7 +1856,7 @@ h1 {
 .migrate-tabs button {
   text-align: left;
   padding: 10px 11px;
-  border-radius: 9px;
+  border-radius: var(--radius-picker-item);
   font-size: 13px;
   font-weight: 600;
   color: var(--soft);
@@ -1821,7 +1880,7 @@ h1 {
 .migrate-nav-btn {
   width: 32px;
   height: 32px;
-  border-radius: 8px;
+  border-radius: var(--radius-picker-item);
   display: grid;
   place-items: center;
   color: var(--soft);
@@ -1849,7 +1908,7 @@ h1 {
   justify-content: space-between;
   gap: 8px;
   padding: 9px 12px;
-  border-radius: 9px;
+  border-radius: var(--radius-picker-item);
   border: 1px solid #ceb58b40;
   background: var(--wash);
   color: var(--gold);
@@ -1870,13 +1929,14 @@ h1 {
   max-height: 256px;
   overflow-y: auto;
   padding-right: 2px;
+  border-radius: var(--radius-picker-item);
 }
 .migrate-item {
   display: flex;
   align-items: center;
   gap: 10px;
   padding: 8px 10px;
-  border-radius: 8px;
+  border-radius: var(--radius-picker-item);
   border: 1px solid transparent;
   background: var(--paper);
   color: var(--ink);
@@ -1927,7 +1987,7 @@ h1 {
   justify-content: space-between;
   gap: 8px;
   padding: 8px 10px;
-  border-radius: 8px;
+  border-radius: var(--radius-picker-item);
   border: 1px solid transparent;
   background: var(--paper);
   color: var(--ink);
@@ -1945,7 +2005,7 @@ h1 {
   align-items: center;
   gap: 2px;
   padding: 0 9px;
-  border-radius: 8px;
+  border-radius: var(--radius-picker-item);
   border: 1px solid var(--line);
   background: var(--paper);
   color: var(--soft);
@@ -1965,7 +2025,7 @@ h1 {
   align-items: center;
   gap: 4px;
   padding: 4px 8px 4px 4px;
-  border-radius: 7px;
+  border-radius: var(--radius-picker-item);
   color: var(--gold);
   font-size: 12px;
   font-weight: 600;
@@ -1991,7 +2051,7 @@ h1 {
   flex: 1;
   margin-top: 0;
   min-height: 44px;
-  border-radius: 10px;
+  border-radius: var(--radius-control);
 }
 .reassign-actions .danger-confirm {
   border: 1px solid #dc999255;
@@ -2022,9 +2082,10 @@ h1 {
 }
 @media (max-width: 600px) {
   .migrate-picker {
+    --picker-pad: 8px;
     grid-template-columns: 78px minmax(0, 1fr);
     gap: 8px;
-    padding: 8px;
+    padding: var(--picker-pad);
   }
   .migrate-tabs {
     padding-right: 6px;
@@ -2035,5 +2096,159 @@ h1 {
   }
   .migrate-list {
     max-height: 215px;
+  }
+}
+
+/* App update modal & settings section */
+.settings-update {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+}
+.settings-update-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.settings-update-row strong {
+  display: block;
+  font-size: 14px;
+}
+.settings-update-row .muted {
+  margin-top: 3px;
+  font-size: 13px;
+}
+.settings-update-row .outlined {
+  margin-top: 0;
+  min-height: 40px;
+  padding: 9px 14px;
+  font-size: 13px;
+}
+.update-status {
+  margin-top: 12px;
+  font-size: 13px;
+}
+.update-status.is-ok {
+  color: #8dcba3;
+}
+.update-status.is-available {
+  color: var(--gold);
+}
+.update-modal .update-meta {
+  font-size: 13px;
+  margin-top: 6px;
+}
+.update-notes {
+  margin-top: 14px;
+  padding: 12px 14px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink);
+  white-space: pre-wrap;
+}
+.update-progress {
+  margin-top: 16px;
+}
+.update-progress-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--soft);
+  margin-bottom: 8px;
+}
+.update-progress-track {
+  height: 8px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.update-progress-fill {
+  height: 100%;
+  background: var(--gold);
+  border-radius: 999px;
+  transition: width 140ms ease;
+}
+.update-progress-fill.is-indeterminate {
+  width: 40%;
+  animation: update-indeterminate 1.2s ease-in-out infinite;
+}
+@keyframes update-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(260%); }
+}
+.update-callout {
+  margin-top: 16px;
+  padding: 13px 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid #d4b0724d;
+  background: #d4b07214;
+}
+.update-callout strong {
+  display: block;
+  font-size: 13px;
+  color: var(--gold);
+}
+.update-callout p {
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink);
+}
+.update-actions {
+  margin-top: 22px;
+}
+
+/* Continuous curvature (Squircle) progressive enhancement.
+   Engines without native corner-shape support fall back cleanly to concentric border-radius. */
+@supports (corner-shape: squircle) {
+  .modal,
+  .focus-card,
+  .habit-card,
+  .habit-pills button,
+  .migrate-picker,
+  .conflict,
+  .update-notes,
+  .update-callout,
+  .notice,
+  .toast,
+  .segmented,
+  .segmented button,
+  .primary,
+  .outlined,
+  .detail-actions .danger,
+  .modal .habit-delete,
+  .modal .habit-actions button,
+  .reassign-actions button,
+  .migrate-quick-btn,
+  .migrate-tabs button,
+  .migrate-pool-btn,
+  .migrate-item,
+  .migrate-month-select,
+  .migrate-month-drill,
+  .migrate-nav-btn,
+  .migrate-back-btn,
+  .rail nav button,
+  .rail-footer button,
+  .date-nav > button:not(.today-button),
+  .modal-close,
+  .icon-button,
+  .brand button,
+  .inline-form button,
+  input,
+  textarea {
+    corner-shape: squircle;
+  }
+  @media (min-width: 1100px) {
+    .bottom-nav button {
+      corner-shape: squircle;
+    }
   }
 }

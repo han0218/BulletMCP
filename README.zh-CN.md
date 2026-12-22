@@ -27,11 +27,11 @@
 
 需要写入时，将 `MCP_READ_ONLY` 设为 `false` 并重建服务。写入时可传入 `idempotency_key`，用相同参数和键重试即可复用首次成功的结果。工具调用的审计记录保存在 `mcp_audit_logs`。详见 [Codex、Antigravity 与通用 JSON 客户端接入指南](docs/MCP_SETUP.md)。
 
-## 手帐体验 · v1.3.0
+## 手帐体验 · v1.4.0
 
-- **Day / Week / Month / Year** 四级视图都支持跟手横滑和快速轻扫翻页。暖黑底色搭配纸墨质感，桌面采用三栏布局，带迷你日历。
-- 记录任务、笔记和事件，可在父条目下折叠子条目。左右滑动条目可展开单击即触发的快捷操作，包括完成、取消、恢复、归档、删除和顺延迁移。
-- 全新顺延（Move Forward）面板支持按 **Week / Month / Year** 选定目标日期并保留来源/去向追踪；已顺延条目收纳在 **MOVED FORWARD** 折叠区，实时同步下游完成或删除状态，支持改派目标与可选级联删除。
+- **Day / Week / Month / Year** 四级视图都支持跟手横滑和快速轻扫翻页。暖黑底色搭配纸墨质感与同心圆角界面，桌面采用三栏布局，带迷你日历。
+- 记录任务、笔记和事件，详情弹窗支持编辑、失焦或关闭时自动保存。可在父条目下折叠子条目；顶级条目与子条目均支持左右滑动触发单击快捷操作，包括完成、取消、恢复、删除和顺延迁移。
+- 全新顺延（Move Forward v2）面板支持按 **Week / Month / Year** 选定目标日期并保留来源/去向追踪；已顺延条目收纳在 **MOVED FORWARD** 折叠区，子条目同步展示顺延标记，实时反映下游完成或删除状态，支持改派目标与可选级联删除。
 - 长按条目可在当前列表内上下拖拽重排；拖入另一条目的中间热区即可嵌套为两级子条目，子条目也支持内部排序或拖出恢复为顶级条目。拖动时悬停在其他时间胶囊上可切换视图再放置，在 Android 上按返回键可随时取消拖拽。
 - 手机 Day 页的习惯快捷打卡区采用两列布局。在 Habits 页可新建、编辑和取色。暂停后，**PAUSED** 分区会保留历史热力图，可随时恢复。永久删除需二次确认。
 
@@ -56,7 +56,9 @@ Node 24 提供前端和 API 服务，通过内置的 `node:sqlite` 使用 SQLite
 
 ## Android
 
-推送到 `main` 且涉及 `app/` 变更时，[GitHub Actions](https://github.com/han0218/BulletMCP/actions/workflows/build-android-apk.yml) 会自动打包 `bulletmcp-android-debug.apk`，也可手动触发。请从运行记录的产物区下载调试版。使用 Android 客户端时，设置 `CORS_ORIGINS=http://localhost,https://localhost,capacitor://localhost` 并重建服务，连接时填写手机可访问的服务器地址。
+推送到 `main` 且涉及 `app/` 变更、推送 `v*` 标签或手动触发时，[GitHub Actions](https://github.com/han0218/BulletMCP/actions/workflows/build-android-apk.yml) 会默认打包 `bulletmcp-android-debug.apk`（若配置了签名密钥 Secrets 则自动构建签名的 `bulletmcp-android-release.apk`），请从运行记录的产物区下载。使用 Android 客户端时，设置 `CORS_ORIGINS=http://localhost,https://localhost,capacitor://localhost` 并重建服务，连接时填写手机可访问的服务器地址。
+
+应用内置自托管 Android 应用内更新流程：在服务端配置 `RELEASE_UPLOAD_TOKEN`，并在自有 fork 的 Actions Secrets 中可选配置 `ANDROID_KEYSTORE_*`、`RELEASE_UPLOAD_URL` 与 `RELEASE_UPLOAD_TOKEN` 后，推送 `v*` 标签即可自动发布签名 APK；客户端会在检查 `/api/app/update` 并校验 SHA-256 与签名证书一致后直接引导更新。
 
 [MIT](LICENSE) · [上游来源](UPSTREAM.md) · [致谢](app/CREDITS.md)
 

@@ -108,7 +108,7 @@ export function useEntryDrag(
         for (const container of containers) {
           const parentId = container.dataset.entryId
           if (!parentId || parentId === entry.id) continue
-          const subRows = Array.from(container.querySelectorAll<HTMLElement>(':scope > .sub-entries > .sub-entry-row'))
+          const subRows = Array.from(container.querySelectorAll<HTMLElement>(':scope > .sub-entries > .swipe-viewport > .sub-entry-row'))
           if (!subRows.length) continue
           const firstBox = subRows[0].getBoundingClientRect()
           const lastBox = subRows[subRows.length - 1].getBoundingClientRect()
@@ -168,7 +168,7 @@ export function useEntryDrag(
       let gapIndex = containers.length
       for (let i = 0; i < containers.length; i++) {
         const box = rowRect(containers[i])
-        const subRows = containers[i].querySelectorAll<HTMLElement>(':scope > .sub-entries > .sub-entry-row')
+        const subRows = containers[i].querySelectorAll<HTMLElement>(':scope > .sub-entries > .swipe-viewport > .sub-entry-row')
         let midpoint = box.top + box.height / 2
         if (!canNest && subRows.length > 0) {
           const lastSub = subRows[subRows.length - 1].getBoundingClientRect()

@@ -2,6 +2,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import App from './App'
+import { setAppUpdaterPluginForTests, type DownloadProgress } from './appUpdater'
 import { applyOptimisticEntryMove } from './store'
 import type { DailyFocus, Entry } from './lib/types'
 
@@ -74,6 +75,9 @@ beforeEach(() => {
   root = createRoot(container)
 })
 afterEach(async () => {
+  setAppUpdaterPluginForTests(null)
+  android.platform.mockReturnValue('web')
+  android.isNative.mockReturnValue(false)
   await act(async () => { root.unmount() })
   container.remove()
   vi.restoreAllMocks()
@@ -258,7 +262,7 @@ it('does not replace the visible day’s focus when a previous day’s save fini
   expect(drafts('focus')).toHaveLength(0)
 })
 
-it('keeps a detail draft when closing is declined or writes fail and clears it after a successful save', async () => {
+it('keeps a detail draft when auto-save or manual writes fail and clears it after a successful save', async () => {
   const parent = {...entry('parent','Parent'),children:[entry('child','Child')]}
   let allowSave = false
   serve({initialEntries:[parent],route:(url,request) => {
@@ -268,10 +272,9 @@ it('keeps a detail draft when closing is declined or writes fail and clears it a
       const change = JSON.parse(request.body as string)
       return allowSave && change.title
         ? json({...parent,title:change.title,content_md:change.content_md,version:2})
-        : json({error:change.archived ? 'Archive unavailable' : 'Save unavailable'},503)
+        : json({error:'Save unavailable'},503)
     }
   }})
-  const confirm = vi.spyOn(window,'confirm').mockReturnValue(false)
   await act(async () => root.render(<App/>))
   await click('Parent')
   await act(async () => input(query('.body-editor'),'My local draft'))
@@ -280,20 +283,20 @@ it('keeps a detail draft when closing is declined or writes fail and clears it a
   expect(beforeUnload.defaultPrevented).toBe(true)
   await click('Close')
   expect(query('.modal')).not.toBeNull()
+  expect(query('.modal [role=alert]').textContent).toContain('Unable to save entry')
   await click('Complete sub-entry')
   expect(query('.modal [role=alert]').textContent).toContain('Unable to update sub-entry')
-  confirm.mockReturnValue(true)
-  await click('Archive')
-  expect(query('.modal [role=alert]').textContent).toContain('Unable to archive entry')
   await click('Save')
   expect(query('.modal [role=alert]').textContent).toContain('Unable to save entry')
   await click('Close')
+  expect(container.querySelector('.modal')).toBeNull()
   await click('Parent')
   expect(query<HTMLTextAreaElement>('.body-editor').value).toBe('My local draft')
   allowSave = true
   await click('Save')
   expect(drafts('entry')).toHaveLength(0)
   expect(query<HTMLTextAreaElement>('.body-editor').value).toBe('My local draft')
+  expect(button('Saved')).toBeTruthy()
 })
 
 it('keeps the latest delete toast when the previous timer or Undo response completes', async () => {
@@ -322,10 +325,14 @@ it('keeps the latest delete toast when the previous timer or Undo response compl
 
 const android = vi.hoisted(() => ({
   platform: vi.fn(() => 'web'),
+  isNative: vi.fn(() => false),
   listen: vi.fn(async (_name: string, _callback: () => void) => ({remove: vi.fn()})),
   minimize: vi.fn(),
 }))
-vi.mock('@capacitor/core', () => ({Capacitor:{getPlatform:android.platform}}))
+vi.mock('@capacitor/core', () => ({
+  Capacitor: { getPlatform: android.platform, isNativePlatform: android.isNative },
+  registerPlugin: vi.fn(() => ({})),
+}))
 vi.mock('@capacitor/app', () => ({App:{addListener:android.listen,minimizeApp:android.minimize}}))
 
 it('handles Android back one layer at a time before minimizing', async () => {
@@ -702,7 +709,7 @@ it('supports 2-level drag nesting, child reordering, promoting to top-level and 
       const row = box.querySelector<HTMLElement>(':scope > .swipe-viewport > .entry-row')!
       stubRect(row, y, 50)
       y += 50
-      box.querySelectorAll<HTMLElement>(':scope > .sub-entries > .sub-entry-row').forEach(sub => {
+      box.querySelectorAll<HTMLElement>(':scope > .sub-entries > .swipe-viewport > .sub-entry-row').forEach(sub => {
         stubRect(sub, y, 40)
         y += 40
       })
@@ -837,7 +844,7 @@ it('rolls back concurrent rapid drags cleanly to server baseline and badges when
         value: () => ({ left: 0, right: 300, top, bottom: top + 50, width: 300, height: 50, x: 0, y: top, toJSON: () => ({}) }),
       })
       y += 50
-      box.querySelectorAll<HTMLElement>(':scope > .sub-entries > .sub-entry-row').forEach(sub => {
+      box.querySelectorAll<HTMLElement>(':scope > .sub-entries > .swipe-viewport > .sub-entry-row').forEach(sub => {
         const subTop = y
         Object.defineProperty(sub, 'getBoundingClientRect', {
           configurable: true,
@@ -916,6 +923,17 @@ it('cancels an active drag on Android back instead of minimizing', async () => {
   }
 })
 
+async function swipeMigrate(entryId: string) {
+  const row = query<HTMLElement>(`[data-entry-id="${entryId}"] .gesture-row`)
+  await act(async () => {
+    swipePointer(row, 'pointerdown', 0, 0)
+    swipePointer(document as unknown as HTMLElement, 'pointermove', -80, 30)
+    swipePointer(document as unknown as HTMLElement, 'pointerup', -80, 40)
+  })
+  const migrateBtn = query<HTMLButtonElement>(`[data-entry-id="${entryId}"] .swipe-actions-right .action-migrate`)
+  await act(async () => { migrateBtn.click() })
+}
+
 it('uses the task base date (e.g. 2027) for Move Forward Next day and supports Week/Month/Year drill-down', async () => {
   const futureDay = '2027-06-15'
   const futureEntry: Entry = { ...entry('f1', 'Future Plan'), scope: 'day', scope_key: futureDay }
@@ -935,8 +953,7 @@ it('uses the task base date (e.g. 2027) for Move Forward Next day and supports W
   await click('Year')
   await click('Next')
   await click('June')
-  await click('Future Plan')
-  await click('Migrate')
+  await swipeMigrate('f1')
 
   // Real today is 2026-12-11, task base date is 2027-06-15 -> Next day must target 2027-06-16
   const quickButtons = container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')
@@ -995,9 +1012,8 @@ it('shows reassign confirmation modal when re-moving from MOVED FORWARD and subm
   expect(fold.querySelector('summary')?.textContent).toBe('2 MOVED FORWARD')
   fold.open = true
 
-  // 1. Open Detail for movedOpen (forwarded to 2026-12-15) -> Migrate -> Next day is based on current target (2026-12-16) -> Cancel first -> Confirm
-  await click('Moved Open')
-  await click('Migrate')
+  // 1. Swipe Migrate for movedOpen (forwarded to 2026-12-15) -> Next day is based on current target (2026-12-16) -> Cancel first -> Confirm
+  await swipeMigrate('m1')
   expect(container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')[1].dataset.targetKey).toBe('2026-12-16')
   await act(async () => { container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')[1].click() })
   expect(query('.reassign-modal h2').textContent).toBe('Move to a new date?')
@@ -1010,9 +1026,8 @@ it('shows reassign confirmation modal when re-moving from MOVED FORWARD and subm
   await click('Confirm')
   expect(calls).toEqual([{ path: '/api/entries/m1/migrate', body: { scope: 'day', scope_key: '2026-12-16', reassign: true } }])
 
-  // 2. Open Detail for movedDone (forwarded to 2026-12-16) -> Migrate -> Next day is 2026-12-17 -> confirmation explains original was completed
-  await click('Moved Done')
-  await click('Migrate')
+  // 2. Swipe Migrate for movedDone (forwarded to 2026-12-16) -> Next day is 2026-12-17 -> confirmation explains original was completed
+  await swipeMigrate('m2')
   expect(container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')[1].dataset.targetKey).toBe('2026-12-17')
   await act(async () => { container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')[1].click() })
   expect(query('.reassign-modal h2').textContent).toBe('Schedule as a new task?')
@@ -1041,15 +1056,13 @@ it('uses forwarded_to as baseDate when re-moving an active forwarded entry and f
   query<HTMLDetailsElement>('.fold-moved').open = true
 
   // Active forwarded target 2027-01-10 -> Next day must be 2027-01-11 (not origin + 1)
-  await click('Jan 1 -> Jan 10')
-  await click('Migrate')
+  await swipeMigrate('jan-moved')
   expect(container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')[1].dataset.targetKey).toBe('2027-01-11')
   expect(query('.migrate-pool-btn').dataset.targetKey).toBe('2027-W01')
   await click('Close')
 
   // Deleted forwarded target -> falls back to origin 2026-12-11 -> Next day is 2026-12-12
-  await click('Deleted Target')
-  await click('Migrate')
+  await swipeMigrate('jan-deleted')
   expect(container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')[1].dataset.targetKey).toBe('2026-12-12')
 })
 
@@ -1145,13 +1158,16 @@ it('never allows timeline swipe suppression to swallow the first click on a swip
   const main = query('[data-timeline]')
   const row = query('.gesture-row')
 
-  // Open left-swipe actions on the row
+  // Open left-swipe actions on the row -> only Delete and Migrate (no Archive), snapped to 2-button width (-96px)
   await act(async () => {
     swipePointer(row, 'pointerdown', 0, 0)
     swipePointer(document as unknown as HTMLElement, 'pointermove', -80, 30)
     swipePointer(document as unknown as HTMLElement, 'pointerup', -80, 40)
   })
   expect(query('.swipe-viewport').dataset.swipeOpen).toBe('right')
+  expect(row.style.transform).toBe('translateX(-96px)')
+  expect(Array.from(container.querySelectorAll('.swipe-actions-right button')).map(el => el.getAttribute('aria-label'))).toEqual(['Delete', 'Migrate'])
+  expect(container.querySelector('.swipe-actions-right .action-archive')).toBeNull()
 
   // Trigger an unmistakable horizontal timeline swipe (dx=-60, dy=0) so useTimelineSwipe enters horizontal tracking and sets suppressClick=true
   await act(async () => {
@@ -1167,4 +1183,578 @@ it('never allows timeline swipe suppression to swallow the first click on a swip
     migrateBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }))
   })
   expect(query('.migrate-modal h2').textContent).toBe('Move forward')
+})
+
+it('simplifies Detail UI (no formatting toolbar or legacy bottom actions) while keeping Save, immediate TYPE switch, and Delete', async () => {
+  vi.useFakeTimers()
+  let current: Entry = { ...entry('e1', 'Original Title'), content_md: 'Initial note', version: 1 }
+  const patches: Record<string, unknown>[] = []
+  serve({
+    route: (url, request) => {
+      if (url.pathname === '/api/entries') return json([current])
+      if (url.pathname === '/api/entries/e1') {
+        if (!request.method || request.method === 'GET') return json(current)
+        if (request.method === 'PATCH') {
+          const body = JSON.parse(String(request.body)) as Record<string, unknown>
+          patches.push(body)
+          current = {
+            ...current,
+            ...(body.title !== undefined ? { title: String(body.title) } : {}),
+            ...(body.content_md !== undefined ? { content_md: String(body.content_md) } : {}),
+            ...(body.type !== undefined ? { type: body.type as Entry['type'] } : {}),
+            version: current.version + 1,
+          }
+          return json(current)
+        }
+      }
+    },
+  })
+
+  await act(async () => root.render(<App />))
+  await click('Original Title')
+
+  // No formatting toolbar (B / I / • List)
+  expect(container.querySelector('.modal .toolbar')).toBeNull()
+  const modalButtons = () => Array.from(container.querySelectorAll<HTMLButtonElement>('.modal button')).map(el => el.textContent)
+  for (const removed of ['B', 'I', '• List', 'Complete', 'Cancel', 'Migrate', 'Archive']) {
+    expect(modalButtons()).not.toContain(removed)
+  }
+
+  // Only Delete remains in .detail-actions
+  const bottomActions = Array.from(container.querySelectorAll<HTMLButtonElement>('.modal .detail-actions button')).map(el => el.textContent)
+  expect(bottomActions).toEqual(['Delete'])
+
+  // Save button is retained and disabled when clean
+  expect(button('Save')).toBeTruthy()
+  expect(button('Save').disabled).toBe(true)
+
+  // Clicking Save immediately flushes and cancels pending debounce without duplicate PATCH
+  await act(async () => {
+    input(query<HTMLInputElement>('.detail-title'), 'Saved Title')
+    input(query<HTMLTextAreaElement>('.body-editor'), 'Saved note body')
+  })
+  expect(button('Save').disabled).toBe(false)
+  await click('Save')
+  expect(patches).toEqual([{ title: 'Saved Title', content_md: 'Saved note body', base_version: 1 }])
+  expect(button('Saved')).toBeTruthy()
+  expect(button('Saved').disabled).toBe(true)
+
+  // Advancing past debounce and feedback timeout must not trigger a second PATCH and restores Save label
+  await act(async () => { vi.advanceTimersByTime(2000) })
+  expect(patches).toHaveLength(1)
+  expect(button('Save')).toBeTruthy()
+  expect(button('Save').disabled).toBe(true)
+
+  // TYPE switching still saves immediately
+  await click('Note')
+  expect(patches).toHaveLength(2)
+  expect(patches[1]).toEqual({ type: 'note' })
+  expect(button('Note').classList.contains('active')).toBe(true)
+})
+
+it('auto-saves Detail title and note on 600ms debounce and onBlur without clicking Save', async () => {
+  vi.useFakeTimers()
+  let current: Entry = { ...entry('auto1', 'Auto Title'), content_md: '', version: 1 }
+  const patches: Record<string, unknown>[] = []
+  serve({
+    route: (url, request) => {
+      if (url.pathname === '/api/entries') return json([current])
+      if (url.pathname === '/api/entries/auto1') {
+        if (!request.method || request.method === 'GET') return json(current)
+        if (request.method === 'PATCH') {
+          const body = JSON.parse(String(request.body)) as Record<string, unknown>
+          patches.push(body)
+          current = {
+            ...current,
+            ...(body.title !== undefined ? { title: String(body.title) } : {}),
+            ...(body.content_md !== undefined ? { content_md: String(body.content_md) } : {}),
+            version: current.version + 1,
+          }
+          return json(current)
+        }
+      }
+    },
+  })
+
+  await act(async () => root.render(<App />))
+  await click('Auto Title')
+
+  // 1. Debounce (~600ms) auto-save on Title
+  await act(async () => input(query<HTMLInputElement>('.detail-title'), 'Debounced Title'))
+  await act(async () => { vi.advanceTimersByTime(599) })
+  expect(patches).toHaveLength(0)
+  await act(async () => { vi.advanceTimersByTime(1) })
+  expect(patches).toEqual([{ title: 'Debounced Title', content_md: '', base_version: 1 }])
+  expect(drafts('entry')).toHaveLength(0)
+
+  // 2. onBlur immediately saves Note and cancels debounce
+  const editor = query<HTMLTextAreaElement>('.body-editor')
+  await act(async () => {
+    editor.focus()
+    input(editor, 'Blurred note')
+  })
+  expect(patches).toHaveLength(1)
+  await act(async () => { editor.blur() })
+  expect(patches).toHaveLength(2)
+  expect(patches[1]).toEqual({ title: 'Debounced Title', content_md: 'Blurred note', base_version: 2 })
+  await act(async () => { vi.advanceTimersByTime(1000) })
+  expect(patches).toHaveLength(2)
+})
+
+it('flushes unsaved Detail changes when closing via X, backdrop, Escape, or Android back without clicking Save', async () => {
+  vi.useFakeTimers()
+  android.minimize.mockClear()
+  android.platform.mockReturnValueOnce('android')
+  let current: Entry = { ...entry('flush1', 'Initial'), content_md: '', version: 1 }
+  const patches: Record<string, unknown>[] = []
+  serve({
+    route: (url, request) => {
+      if (url.pathname === '/api/entries') return json([current])
+      if (url.pathname === '/api/entries/flush1') {
+        if (!request.method || request.method === 'GET') return json(current)
+        if (request.method === 'PATCH') {
+          const body = JSON.parse(String(request.body)) as Record<string, unknown>
+          patches.push(body)
+          current = {
+            ...current,
+            ...(body.title !== undefined ? { title: String(body.title) } : {}),
+            ...(body.content_md !== undefined ? { content_md: String(body.content_md) } : {}),
+            version: current.version + 1,
+          }
+          return json(current)
+        }
+      }
+    },
+  })
+
+  await act(async () => root.render(<App />))
+  const back = () => act(async () => android.listen.mock.calls.at(-1)![1]())
+
+  // 1. Close via top-right X button
+  await click('Initial')
+  await act(async () => input(query<HTMLInputElement>('.detail-title'), 'Via Close Button'))
+  await click('Close')
+  expect(container.querySelector('.modal')).toBeNull()
+  expect(patches).toEqual([{ title: 'Via Close Button', content_md: '', base_version: 1 }])
+  await act(async () => { vi.advanceTimersByTime(1000) })
+  expect(patches).toHaveLength(1)
+
+  // 2. Close via backdrop click
+  await click('Via Close Button')
+  await act(async () => input(query<HTMLTextAreaElement>('.body-editor'), 'Via Backdrop'))
+  await act(async () => { query<HTMLElement>('.modal-overlay').click() })
+  expect(container.querySelector('.modal')).toBeNull()
+  expect(patches).toHaveLength(2)
+  expect(patches[1]).toEqual({ title: 'Via Close Button', content_md: 'Via Backdrop', base_version: 2 })
+  await act(async () => { vi.advanceTimersByTime(1000) })
+  expect(patches).toHaveLength(2)
+
+  // 3. Close via Escape key
+  await click('Via Close Button')
+  await act(async () => input(query<HTMLInputElement>('.detail-title'), 'Via Escape'))
+  await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true })) })
+  expect(container.querySelector('.modal')).toBeNull()
+  expect(patches).toHaveLength(3)
+  expect(patches[2]).toEqual({ title: 'Via Escape', content_md: 'Via Backdrop', base_version: 3 })
+  await act(async () => { vi.advanceTimersByTime(1000) })
+  expect(patches).toHaveLength(3)
+
+  // 4. Close via Android hardware back button
+  await click('Via Escape')
+  await act(async () => input(query<HTMLTextAreaElement>('.body-editor'), 'Via Android Back'))
+  await back()
+  expect(container.querySelector('.modal')).toBeNull()
+  expect(android.minimize).not.toHaveBeenCalled()
+  expect(patches).toHaveLength(4)
+  expect(patches[3]).toEqual({ title: 'Via Escape', content_md: 'Via Android Back', base_version: 4 })
+  await act(async () => { vi.advanceTimersByTime(1000) })
+  expect(patches).toHaveLength(4)
+})
+
+it('does not send redundant PATCH requests when closing Detail with no changes or reverted text', async () => {
+  vi.useFakeTimers()
+  const item: Entry = { ...entry('clean1', 'Clean Title'), content_md: 'Clean Note', version: 1 }
+  const patches: Record<string, unknown>[] = []
+  serve({
+    initialEntries: [item],
+    route: (url, request) => {
+      if (url.pathname === '/api/entries/clean1' && request.method === 'PATCH') {
+        patches.push(JSON.parse(String(request.body)))
+        return json({ ...item, version: 2 })
+      }
+    },
+  })
+
+  await act(async () => root.render(<App />))
+
+  // Close untouched via X
+  await click('Clean Title')
+  await click('Close')
+  expect(container.querySelector('.modal')).toBeNull()
+
+  // Close untouched via backdrop
+  await click('Clean Title')
+  await act(async () => { query<HTMLElement>('.modal-overlay').click() })
+  expect(container.querySelector('.modal')).toBeNull()
+
+  // Close untouched via Escape
+  await click('Clean Title')
+  await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true })) })
+  expect(container.querySelector('.modal')).toBeNull()
+
+  // Edit then revert back to original value -> blur & close -> zero PATCHes
+  await click('Clean Title')
+  const titleInput = query<HTMLInputElement>('.detail-title')
+  await act(async () => {
+    titleInput.focus()
+    input(titleInput, 'Temporary edit')
+    input(titleInput, 'Clean Title')
+    titleInput.blur()
+  })
+  await click('Close')
+  await act(async () => { vi.advanceTimersByTime(1000) })
+  expect(patches).toHaveLength(0)
+})
+
+it('supports sub-entry left/right swipe in App with timeline isolation, cascade delete/Undo, and Move Forward reassign', async () => {
+  const openSub: Entry = { ...entry('sub-open', 'Open Sub'), parent_id: 'p1', sort_order: 0 }
+  const forwardedSub: Entry = {
+    ...entry('sub-fwd', 'Forwarded Sub'),
+    parent_id: 'p1',
+    status: 'scheduled',
+    sort_order: 1,
+    forwarded_to: { id: 'target-sub', scope: 'day', scope_key: '2026-12-20', status: 'open' },
+  }
+  const parent: Entry = {
+    ...entry('p1', 'Parent Task'),
+    children: [openSub, forwardedSub],
+  }
+  const patches: { path: string; body: Record<string, unknown> }[] = []
+  const deletes: string[] = []
+  const migrates: { path: string; body: Record<string, unknown> }[] = []
+  serve({
+    initialEntries: [parent],
+    route: (url, request) => {
+      if (request.method === 'PATCH' && url.pathname.startsWith('/api/entries/')) {
+        const body = JSON.parse(String(request.body)) as Record<string, unknown>
+        patches.push({ path: url.pathname, body })
+        return json({ ...openSub, ...body })
+      }
+      if (request.method === 'DELETE' && url.pathname.startsWith('/api/entries/')) {
+        deletes.push(`${url.pathname}${url.search}`)
+        return json({
+          ...forwardedSub,
+          deleted_at: 456,
+          cascaded_ids: url.searchParams.get('cascade') === 'true' ? ['target-sub'] : [],
+        })
+      }
+      if (request.method === 'POST' && url.pathname.endsWith('/migrate')) {
+        const body = JSON.parse(String(request.body)) as Record<string, unknown>
+        migrates.push({ path: url.pathname, body })
+        return json({ id: 'migrated-top', parent_id: null }, 201)
+      }
+    },
+  })
+
+  await act(async () => root.render(<App />))
+  await click('Expand 2 sub-entries')
+
+  const main = query('[data-timeline]')
+  const parentRow = query<HTMLElement>('[data-entry-id="p1"] > .swipe-viewport > .gesture-row')
+  const openSubRow = query<HTMLElement>('.sub-entry-row[data-entry-id="sub-open"]')
+  const fwdSubRow = query<HTMLElement>('.sub-entry-row[data-entry-id="sub-fwd"]')
+
+  // 1. Right-swipe open sub-entry -> does NOT trigger timeline date swipe or parent swipe -> Complete sends PATCH
+  await act(async () => {
+    swipePointer(openSubRow, 'pointerdown', 0, 0)
+    swipePointer(document as unknown as HTMLElement, 'pointermove', 80, 30)
+    expect(main.style.transform).toBe('')
+    expect(parentRow.style.transform).toBe('translateX(0px)')
+    swipePointer(document as unknown as HTMLElement, 'pointerup', 80, 40)
+  })
+  expect(shownDate()).toBe('December 11')
+  expect(openSubRow.style.transform).toBe('translateX(96px)')
+  await act(async () => { openSubRow.parentElement!.querySelector<HTMLButtonElement>('.swipe-actions-left .action-complete')!.click() })
+  expect(patches).toEqual([{ path: '/api/entries/sub-open', body: { status: 'completed' } }])
+
+  // 2. Left-swipe open sub-entry -> Move Forward modal -> Next day sends POST /migrate without reassign
+  await act(async () => {
+    swipePointer(openSubRow, 'pointerdown', 0, 100)
+    swipePointer(document as unknown as HTMLElement, 'pointermove', -80, 130)
+    expect(main.style.transform).toBe('')
+    swipePointer(document as unknown as HTMLElement, 'pointerup', -80, 140)
+  })
+  expect(shownDate()).toBe('December 11')
+  expect(openSubRow.style.transform).toBe('translateX(-96px)')
+  await act(async () => { openSubRow.parentElement!.querySelector<HTMLButtonElement>('.swipe-actions-right .action-migrate')!.click() })
+  expect(query('.migrate-modal h2').textContent).toBe('Move forward')
+  await act(async () => { container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')[1].click() })
+  expect(migrates).toEqual([{ path: '/api/entries/sub-open/migrate', body: { scope: 'day', scope_key: nextDay } }])
+
+  // 3. Left-swipe forwarded sub-entry -> Migrate opens MoveForwardModal + ReassignConfirmModal -> Confirm sends reassign: true
+  expect(fwdSubRow.querySelector('.forwarded-badge')?.textContent).toBe('→ Dec 20')
+  await act(async () => {
+    swipePointer(fwdSubRow, 'pointerdown', 0, 200)
+    swipePointer(document as unknown as HTMLElement, 'pointermove', -80, 230)
+    swipePointer(document as unknown as HTMLElement, 'pointerup', -80, 240)
+  })
+  await act(async () => { fwdSubRow.parentElement!.querySelector<HTMLButtonElement>('.swipe-actions-right .action-migrate')!.click() })
+  await act(async () => { container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')[1].click() })
+  expect(query('.reassign-modal h2').textContent).toBe('Move to a new date?')
+  await click('Confirm')
+  expect(migrates.at(-1)).toEqual({
+    path: '/api/entries/sub-fwd/migrate',
+    body: { scope: 'day', scope_key: '2026-12-21', reassign: true },
+  })
+
+  // 4. Left-swipe forwarded sub-entry -> Delete opens DeleteCascadeModal -> Delete both + Undo restores both
+  await act(async () => {
+    swipePointer(fwdSubRow, 'pointerdown', 0, 300)
+    swipePointer(document as unknown as HTMLElement, 'pointermove', -80, 330)
+    swipePointer(document as unknown as HTMLElement, 'pointerup', -80, 340)
+  })
+  await act(async () => { fwdSubRow.parentElement!.querySelector<HTMLButtonElement>('.swipe-actions-right .action-delete')!.click() })
+  expect(query('.delete-cascade-modal h2').textContent).toBe('Delete linked task too?')
+  await click('Delete both')
+  expect(deletes).toEqual(['/api/entries/sub-fwd?cascade=true'])
+  expect(query('.toast').textContent).toContain('Entry deleted')
+  await click('Undo')
+  expect(patches.at(-1)).toEqual({
+    path: '/api/entries/sub-fwd',
+    body: { deleted_at: null, restore_ids: ['target-sub'], expected_deleted_at: 456 },
+  })
+})
+
+it('skips in-app update checks and hides Android update controls on web', async () => {
+  android.isNative.mockReturnValue(false)
+  android.platform.mockReturnValue('web')
+  const server = serve()
+  await act(async () => root.render(<App />))
+  expect(server.requests('/api/app/update')).toHaveLength(0)
+
+  await click('Open menu')
+  await click('Connection settings')
+  expect(container.querySelector('.settings-update')).toBeNull()
+})
+
+it('checks for updates on Android startup, renders download progress, and guides unknown-apps permission', async () => {
+  android.isNative.mockReturnValue(true)
+  android.platform.mockReturnValue('android')
+
+  let emitProgress: ((event: DownloadProgress) => void) | undefined
+  let resolveDownload!: (value: { status: 'installing' | 'permission_required' }) => void
+  const downloadAndInstall = vi.fn(() => new Promise<{ status: 'installing' | 'permission_required' }>(resolve => {
+    resolveDownload = resolve
+  }))
+
+  setAppUpdaterPluginForTests({
+    getAppVersion: vi.fn(async () => ({ versionName: '1.3.0', versionCode: 6 })),
+    downloadAndInstall,
+    addListener: vi.fn(async (_event, listener) => {
+      emitProgress = listener
+      return { remove: vi.fn(async () => {}) }
+    }),
+  })
+
+  serve({
+    route: url => {
+      if (url.pathname === '/api/app/update') {
+        return json({
+          available: true,
+          version: '1.4.0',
+          versionCode: 7,
+          sha256: 'a'.repeat(64),
+          size: 5_242_880,
+          notes: 'Faster sync and fixes',
+          publishedAt: '2026-12-22T02:00:00Z',
+        })
+      }
+    },
+  })
+
+  await act(async () => root.render(<App />))
+  // Flush startup async check
+  await act(async () => { await Promise.resolve() })
+
+  expect(query('.update-modal h2').textContent).toBe('Version 1.4.0 available')
+  expect(query('.update-notes').textContent).toBe('Faster sync and fixes')
+
+  await click('Update now')
+  expect(button('Downloading…').disabled).toBe(true)
+
+  await act(async () => {
+    emitProgress?.({ received: 2_621_440, total: 5_242_880, percent: 50 })
+  })
+  expect(query('.update-progress-head').textContent).toContain('50%')
+  expect(query('[role="progressbar"]').getAttribute('aria-valuenow')).toBe('50')
+
+  await act(async () => {
+    resolveDownload({ status: 'permission_required' })
+  })
+  expect(query('.update-callout').textContent).toContain('Allow installing unknown apps')
+  expect(button('Update now').disabled).toBe(false)
+
+  await click('Later')
+  expect(container.querySelector('.update-modal')).toBeNull()
+})
+
+it('shows current version and manual check feedback in Connection settings on Android', async () => {
+  android.isNative.mockReturnValue(true)
+  android.platform.mockReturnValue('android')
+
+  let mode: 'up_to_date' | 'error' | 'available' = 'up_to_date'
+  setAppUpdaterPluginForTests({
+    getAppVersion: vi.fn(async () => ({ versionName: '1.3.0', versionCode: 6 })),
+    downloadAndInstall: vi.fn(async () => ({ status: 'installing' as const })),
+    addListener: vi.fn(async () => ({ remove: vi.fn(async () => {}) })),
+  })
+
+  serve({
+    route: url => {
+      if (url.pathname === '/api/app/update') {
+        if (mode === 'up_to_date') return json({ available: false })
+        if (mode === 'error') return json({ error: 'Update server error' }, 500)
+        return json({
+          available: true,
+          version: '1.5.0',
+          versionCode: 8,
+          sha256: 'd'.repeat(64),
+          size: 4_194_304,
+          notes: 'New features',
+          publishedAt: '2026-12-22T03:00:00Z',
+        })
+      }
+    },
+  })
+
+  await act(async () => root.render(<App />))
+  await act(async () => { await Promise.resolve() })
+  expect(container.querySelector('.update-modal')).toBeNull()
+
+  await click('Open menu')
+  await click('Connection settings')
+  expect(query('.settings-update').textContent).toContain('v1.3.0 (6)')
+
+  // Manual check -> Up to date
+  await click('Check for updates')
+  expect(query('.settings-update .update-status').textContent).toBe('Up to date')
+
+  // Manual check -> Error feedback
+  mode = 'error'
+  await click('Check for updates')
+  expect(query('.settings-update .error').textContent).toContain('Update server error')
+
+  // Manual check -> Available opens UpdateModal
+  mode = 'available'
+  await click('Check for updates')
+  expect(query('.settings-update .update-status').textContent).toBe('Version 1.5.0 available')
+  expect(query('.update-modal h2').textContent).toBe('Version 1.5.0 available')
+})
+
+it('retries startup auto-update check after a transient failure once reconnected, then caches success', async () => {
+  android.isNative.mockReturnValue(true)
+  android.platform.mockReturnValue('android')
+
+  let attempt = 0
+  setAppUpdaterPluginForTests({
+    getAppVersion: vi.fn(async () => ({ versionName: '1.3.0', versionCode: 6 })),
+    downloadAndInstall: vi.fn(async () => ({ status: 'installing' as const })),
+    addListener: vi.fn(async () => ({ remove: vi.fn(async () => {}) })),
+  })
+
+  const server = serve({
+    route: url => {
+      if (url.pathname === '/api/app/update') {
+        attempt++
+        if (attempt === 1) return json({ error: 'Temporary outage' }, 503)
+        return json({
+          available: true,
+          version: '1.4.0',
+          versionCode: 7,
+          sha256: 'e'.repeat(64),
+          size: 2_097_152,
+          notes: 'Recovered check',
+          publishedAt: '2026-12-22T04:00:00Z',
+        })
+      }
+    },
+  })
+
+  await act(async () => root.render(<App />))
+  await act(async () => { await Promise.resolve() })
+  expect(server.requests('/api/app/update')).toHaveLength(1)
+  expect(container.querySelector('.update-modal')).toBeNull()
+
+  // Simulate brief disconnect and reconnect -> startup auto-check retries and succeeds
+  await act(async () => { window.dispatchEvent(new Event('offline')) })
+  await act(async () => { window.dispatchEvent(new Event('online')) })
+  await act(async () => { await Promise.resolve() })
+  expect(server.requests('/api/app/update')).toHaveLength(2)
+  expect(query('.update-modal h2').textContent).toBe('Version 1.4.0 available')
+
+  await click('Later')
+  expect(container.querySelector('.update-modal')).toBeNull()
+
+  // Subsequent reconnect in the same session should not re-trigger startup auto-check
+  await act(async () => { window.dispatchEvent(new Event('offline')) })
+  await act(async () => { window.dispatchEvent(new Event('online')) })
+  await act(async () => { await Promise.resolve() })
+  expect(server.requests('/api/app/update')).toHaveLength(2)
+})
+
+it('drains serialized auto-save queue and closes Detail when user keeps typing and clicks Close during an in-flight auto-save', async () => {
+  vi.useFakeTimers()
+  let current: Entry = { ...entry('race1', 'Initial'), content_md: '', version: 1 }
+  const patches: Record<string, unknown>[] = []
+  const resolvers: Array<(response: Response) => void> = []
+
+  serve({
+    route: (url, request) => {
+      if (url.pathname === '/api/entries') return json([current])
+      if (url.pathname === '/api/entries/race1') {
+        if (!request.method || request.method === 'GET') return json(current)
+        if (request.method === 'PATCH') {
+          const body = JSON.parse(String(request.body)) as Record<string, unknown>
+          patches.push(body)
+          return new Promise<Response>(resolve => {
+            resolvers.push(resolve)
+          })
+        }
+      }
+    },
+  })
+
+  await act(async () => root.render(<App />))
+  await click('Initial')
+
+  // 1. User types Draft 1 and waits 600ms -> autosave PATCH #1 is now in flight
+  await act(async () => input(query<HTMLInputElement>('.detail-title'), 'Draft 1'))
+  await act(async () => { vi.advanceTimersByTime(600) })
+  expect(patches).toEqual([{ title: 'Draft 1', content_md: '', base_version: 1 }])
+  expect(resolvers).toHaveLength(1)
+
+  // 2. While PATCH #1 is still in flight, user continues typing Draft 2 and immediately clicks Close
+  await act(async () => input(query<HTMLInputElement>('.detail-title'), 'Draft 2'))
+  await click('Close')
+  expect(query('.modal')).not.toBeNull()
+
+  // 3. Complete PATCH #1 -> queue must automatically drain Draft 2 with base_version: 2
+  current = { ...current, title: 'Draft 1', version: 2 }
+  await act(async () => { resolvers[0](json(current)) })
+  expect(patches).toEqual([
+    { title: 'Draft 1', content_md: '', base_version: 1 },
+    { title: 'Draft 2', content_md: '', base_version: 2 },
+  ])
+  expect(resolvers).toHaveLength(2)
+  expect(query('.modal')).not.toBeNull()
+
+  // 4. Complete PATCH #2 -> Detail modal closes automatically without needing a second Close click
+  current = { ...current, title: 'Draft 2', version: 3 }
+  await act(async () => { resolvers[1](json(current)) })
+  expect(container.querySelector('.modal')).toBeNull()
+  expect(drafts('entry')).toHaveLength(0)
+
+  // Advancing timers produces no redundant PATCHes
+  await act(async () => { vi.advanceTimersByTime(1000) })
+  expect(patches).toHaveLength(2)
 })

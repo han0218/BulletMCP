@@ -85,5 +85,6 @@ export function useDraft<T>(key: string, isValue: (value: unknown) => value is T
       flush()
     }
   }
-  return {draft,edit,clear,saved,flush,storageError}
+  const latest = () => current.current
+  return {draft,edit,clear,saved,flush,latest,storageError}
 }

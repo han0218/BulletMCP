@@ -6,7 +6,7 @@ import type { Entry } from './lib/types'
 import { useEntryDrag } from './useEntryDrag'
 
 const entry = (id:string) => ({id,title:id,type:'task',status:'open',content_md:'',children:[]} as unknown as Entry)
-const actions = {onOpen:vi.fn(),onStatus:vi.fn(),onDelete:vi.fn(),onArchive:vi.fn(),onMigrate:vi.fn(),onDragStart:vi.fn(),draggedEntryId:undefined}
+const actions = {onOpen:vi.fn(),onStatus:vi.fn(),onDelete:vi.fn(),onMigrate:vi.fn(),onDragStart:vi.fn(),draggedEntryId:undefined}
 let container:HTMLDivElement
 let root:ReturnType<typeof createRoot>
 afterEach(()=>{act(()=>root?.unmount());container?.remove();vi.restoreAllMocks();vi.clearAllMocks();vi.useRealTimers()})
@@ -20,9 +20,12 @@ it('tracks horizontal movement, snaps without adding a row, closes another row a
   const pointer=(target:EventTarget,type:string,x:number)=>{const e=new MouseEvent(type,{bubbles:true,button:0,clientX:x,clientY:0});Object.defineProperty(e,'pointerId',{value:1});target.dispatchEvent(e)}
   act(()=>{pointer(rows[0],'pointerdown',100);pointer(document,'pointermove',25)})
   expect(rows[0].style.transform).toBe('translateX(-75px)')
-  expect(rows[0].parentElement?.querySelector('.swipe-actions:not([inert])')?.classList.contains('swipe-actions-right')).toBe(true)
+  const rightActions = rows[0].parentElement?.querySelector('.swipe-actions:not([inert])')!
+  expect(rightActions.classList.contains('swipe-actions-right')).toBe(true)
+  expect(Array.from(rightActions.querySelectorAll('button')).map(b => b.getAttribute('aria-label'))).toEqual(['Delete', 'Migrate'])
+  expect(rightActions.querySelector('.action-archive')).toBeNull()
   act(()=>pointer(document,'pointerup',25))
-  expect(rows[0].style.transform).toBe('translateX(-144px)')
+  expect(rows[0].style.transform).toBe('translateX(-96px)')
   expect(container.querySelectorAll('.swipe-viewport')).toHaveLength(2)
   act(()=>{pointer(rows[1],'pointerdown',100);pointer(document,'pointermove',180);pointer(document,'pointerup',180)})
   expect(rows[0].style.transform).toBe('translateX(0px)')
@@ -427,4 +430,181 @@ it('isolates pointerdown, touchstart and click events on swipe action buttons fr
   expect(parentTouchStart).not.toHaveBeenCalled()
   expect(parentClick).not.toHaveBeenCalled()
   expect(actions.onMigrate).toHaveBeenCalledTimes(1)
+})
+
+it('supports right-swipe complete/cancel/restore and left-swipe delete/migrate on expanded sub-entries without triggering parent swipe', () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  container = document.createElement('div')
+  document.body.append(container)
+  root = createRoot(container)
+  const makeSub = (id: string, status: Entry['status'], extra: Partial<Entry> = {}): Entry => ({
+    ...entry(id),
+    parent_id: 'p1',
+    status,
+    scope: 'day',
+    scope_key: '2026-12-20',
+    ...extra,
+  })
+  const parent: Entry = {
+    ...entry('p1'),
+    scope: 'day',
+    scope_key: '2026-12-20',
+    children: [
+      makeSub('sub-open', 'open'),
+      makeSub('sub-done', 'completed'),
+      makeSub('sub-cancelled', 'cancelled'),
+    ],
+  }
+  function Example() {
+    const [open, setOpen] = useState<string | null>(null)
+    return <EntryList entries={[parent]} openSwipe={open} setOpenSwipe={setOpen} {...actions} />
+  }
+  act(() => root.render(<Example />))
+  const pointer = (target: EventTarget, type: string, x: number, y = 10) => {
+    const e = new MouseEvent(type, { bubbles: true, button: 0, clientX: x, clientY: y })
+    Object.defineProperty(e, 'pointerId', { value: 1 })
+    target.dispatchEvent(e)
+  }
+  const swipeRow = (row: HTMLElement, startX: number, endX: number) => {
+    act(() => {
+      pointer(row, 'pointerdown', startX)
+      pointer(document, 'pointermove', endX)
+      pointer(document, 'pointerup', endX)
+    })
+  }
+
+  // Expand sub-entries
+  const expandBtn = container.querySelector<HTMLButtonElement>('.expand-entry')!
+  act(() => expandBtn.click())
+  expect(expandBtn.getAttribute('aria-expanded')).toBe('true')
+
+  const parentRow = container.querySelector<HTMLElement>('[data-entry-id="p1"] > .swipe-viewport > .gesture-row')!
+  const subOpenRow = container.querySelector<HTMLElement>('.sub-entry-row[data-entry-id="sub-open"]')!
+  const subDoneRow = container.querySelector<HTMLElement>('.sub-entry-row[data-entry-id="sub-done"]')!
+  const subCancelledRow = container.querySelector<HTMLElement>('.sub-entry-row[data-entry-id="sub-cancelled"]')!
+
+  // 1. Right-swipe open sub-entry -> Complete + Cancel; parent stays strictly at 0px
+  swipeRow(subOpenRow, 100, 180)
+  expect(subOpenRow.style.transform).toBe('translateX(96px)')
+  expect(parentRow.style.transform).toBe('translateX(0px)')
+  expect(parentRow.parentElement!.dataset.swipeOpen).toBeUndefined()
+  const openLeft = subOpenRow.parentElement!.querySelector('.swipe-actions:not([inert])')!
+  expect(openLeft.classList.contains('swipe-actions-left')).toBe(true)
+  expect(Array.from(openLeft.querySelectorAll('button')).map(b => b.getAttribute('aria-label'))).toEqual(['Complete', 'Cancel'])
+  act(() => openLeft.querySelector<HTMLButtonElement>('.action-complete')!.click())
+  expect(actions.onStatus).toHaveBeenCalledWith(expect.objectContaining({ id: 'sub-open' }), 'completed')
+  expect(subOpenRow.style.transform).toBe('translateX(0px)')
+
+  // Cancel on open sub-entry
+  swipeRow(subOpenRow, 100, 180)
+  act(() => subOpenRow.parentElement!.querySelector<HTMLButtonElement>('.swipe-actions-left .action-cancel')!.click())
+  expect(actions.onStatus).toHaveBeenCalledWith(expect.objectContaining({ id: 'sub-open' }), 'cancelled')
+
+  // 2. Right-swipe completed sub-entry -> Restore + Cancel
+  swipeRow(subDoneRow, 100, 180)
+  expect(subDoneRow.style.transform).toBe('translateX(96px)')
+  const doneLeft = subDoneRow.parentElement!.querySelector('.swipe-actions:not([inert])')!
+  expect(Array.from(doneLeft.querySelectorAll('button')).map(b => b.getAttribute('aria-label'))).toEqual(['Restore', 'Cancel'])
+  expect(doneLeft.querySelector('.action-complete')).toBeNull()
+  act(() => doneLeft.querySelector<HTMLButtonElement>('.action-restore')!.click())
+  expect(actions.onStatus).toHaveBeenCalledWith(expect.objectContaining({ id: 'sub-done' }), 'open')
+
+  // 3. Right-swipe cancelled sub-entry -> Complete + Restore
+  swipeRow(subCancelledRow, 100, 180)
+  expect(subCancelledRow.style.transform).toBe('translateX(96px)')
+  const cancelledLeft = subCancelledRow.parentElement!.querySelector('.swipe-actions:not([inert])')!
+  expect(Array.from(cancelledLeft.querySelectorAll('button')).map(b => b.getAttribute('aria-label'))).toEqual(['Complete', 'Restore'])
+  expect(cancelledLeft.querySelector('.action-cancel')).toBeNull()
+  act(() => cancelledLeft.querySelector<HTMLButtonElement>('.action-restore')!.click())
+  expect(actions.onStatus).toHaveBeenCalledWith(expect.objectContaining({ id: 'sub-cancelled' }), 'open')
+
+  // 4. Left-swipe sub-entry -> only Delete + Migrate (96px, no Archive); parent does not move
+  swipeRow(subOpenRow, 200, 120)
+  expect(subOpenRow.style.transform).toBe('translateX(-96px)')
+  expect(parentRow.style.transform).toBe('translateX(0px)')
+  const rightActions = subOpenRow.parentElement!.querySelector('.swipe-actions:not([inert])')!
+  expect(rightActions.classList.contains('swipe-actions-right')).toBe(true)
+  expect(Array.from(rightActions.querySelectorAll('button')).map(b => b.getAttribute('aria-label'))).toEqual(['Delete', 'Migrate'])
+  expect(rightActions.querySelector('.action-archive')).toBeNull()
+  act(() => rightActions.querySelector<HTMLButtonElement>('.action-delete')!.click())
+  expect(actions.onDelete).toHaveBeenCalledWith(expect.objectContaining({ id: 'sub-open' }))
+  expect(subOpenRow.style.transform).toBe('translateX(0px)')
+
+  swipeRow(subOpenRow, 200, 120)
+  act(() => subOpenRow.parentElement!.querySelector<HTMLButtonElement>('.swipe-actions-right .action-migrate')!.click())
+  expect(actions.onMigrate).toHaveBeenCalledWith(expect.objectContaining({ id: 'sub-open' }))
+
+  // 5. At most one row (parent or sub-entry) stays swiped open at a time
+  swipeRow(parentRow, 200, 120)
+  expect(parentRow.style.transform).toBe('translateX(-96px)')
+  swipeRow(subOpenRow, 200, 120)
+  expect(parentRow.style.transform).toBe('translateX(0px)')
+  expect(subOpenRow.style.transform).toBe('translateX(-96px)')
+  swipeRow(subDoneRow, 100, 180)
+  expect(subOpenRow.style.transform).toBe('translateX(0px)')
+  expect(subDoneRow.style.transform).toBe('translateX(96px)')
+  expect(container.querySelectorAll('.swipe-viewport[data-swipe-open]')).toHaveLength(1)
+})
+
+it('renders forwarded badges on sub-entries and disables status toggles while allowing Delete and Migrate', () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  container = document.createElement('div')
+  document.body.append(container)
+  root = createRoot(container)
+  const makeSub = (id: string, forwarded_to: Entry['forwarded_to']): Entry => ({
+    ...entry(id),
+    parent_id: 'p1',
+    status: 'scheduled',
+    scope: 'day',
+    scope_key: '2027-01-01',
+    forwarded_to,
+  })
+  const parent: Entry = {
+    ...entry('p1'),
+    scope: 'day',
+    scope_key: '2027-01-01',
+    children: [
+      makeSub('sub-f-open', { id: 't1', scope: 'day', scope_key: '2027-01-05', status: 'open' }),
+      makeSub('sub-f-done', { id: 't2', scope: 'day', scope_key: '2027-01-06', status: 'completed' }),
+      makeSub('sub-f-cancel', { id: 't3', scope: 'day', scope_key: '2027-01-07', status: 'cancelled' }),
+      makeSub('sub-f-del', { id: 't4', scope: 'day', scope_key: '2027-01-08', status: 'deleted' }),
+    ],
+  }
+  function Example() {
+    const [open, setOpen] = useState<string | null>(null)
+    return <EntryList entries={[parent]} openSwipe={open} setOpenSwipe={setOpen} {...actions} />
+  }
+  act(() => root.render(<Example />))
+  act(() => container.querySelector<HTMLButtonElement>('.expand-entry')!.click())
+
+  const badges = Array.from(container.querySelectorAll('.sub-entries .forwarded-badge')).map(el => ({
+    text: el.textContent,
+    cls: el.className,
+  }))
+  expect(badges).toEqual([
+    { text: '→ Jan 5', cls: 'forwarded-badge is-open' },
+    { text: '✓ Jan 6', cls: 'forwarded-badge is-completed' },
+    { text: '⊗ Jan 7', cls: 'forwarded-badge is-cancelled' },
+    { text: 'Deleted', cls: 'forwarded-badge is-deleted' },
+  ])
+  const doneSub = container.querySelector<HTMLElement>('.sub-entry-row[data-entry-id="sub-f-done"]')!
+  expect(doneSub.classList.contains('is-forwarded-done')).toBe(true)
+  expect(doneSub.querySelector<HTMLButtonElement>('.entry-mark')!.disabled).toBe(true)
+  const delSub = container.querySelector<HTMLElement>('.sub-entry-row[data-entry-id="sub-f-del"]')!
+  expect(delSub.classList.contains('is-forwarded-deleted')).toBe(true)
+  expect(delSub.querySelector('.mark-deleted')).not.toBeNull()
+
+  const pointer = (target: EventTarget, type: string, x: number) => {
+    const e = new MouseEvent(type, { bubbles: true, button: 0, clientX: x, clientY: 10 })
+    Object.defineProperty(e, 'pointerId', { value: 1 })
+    target.dispatchEvent(e)
+  }
+  const openFwdSub = container.querySelector<HTMLElement>('.sub-entry-row[data-entry-id="sub-f-open"]')!
+  act(() => {
+    pointer(openFwdSub, 'pointerdown', 100)
+    pointer(document, 'pointermove', 180)
+    pointer(document, 'pointerup', 180)
+  })
+  expect(openFwdSub.parentElement!.querySelector<HTMLButtonElement>('.swipe-actions-left .action-complete')!.disabled).toBe(true)
+  expect(openFwdSub.parentElement!.querySelector<HTMLButtonElement>('.swipe-actions-left .action-cancel')!.disabled).toBe(true)
 })

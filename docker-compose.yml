@@ -13,11 +13,16 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-}
       TRUST_PROXY: ${TRUST_PROXY:-false}
       BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+      RELEASES_DIR: ${RELEASES_DIR:-/data/releases}
+      RELEASE_UPLOAD_TOKEN: ${RELEASE_UPLOAD_TOKEN:-}
     volumes:
       - journal-data:/data
+      - journal-releases:/data/releases
       - journal-backups:/backups
     restart: unless-stopped
 
 volumes:
   journal-data:
+  journal-releases:
   journal-backups:
+

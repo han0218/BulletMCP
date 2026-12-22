@@ -19,6 +19,8 @@ const app = createApp(db, {
   mcpReadOnly: process.env.MCP_READ_ONLY !== 'false',
   corsOrigins: process.env.CORS_ORIGINS?.split(',').map(origin => origin.trim()).filter(Boolean),
   trustProxy: process.env.TRUST_PROXY === 'true',
+  releasesDir: process.env.RELEASES_DIR ?? '/data/releases',
+  releaseUploadToken: process.env.RELEASE_UPLOAD_TOKEN ?? '',
 })
 app.get('*', serveStatic({ root: './public' }))
 app.get('*', serveStatic({ path: './public/index.html' }))
