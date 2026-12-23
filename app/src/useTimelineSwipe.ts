@@ -1,11 +1,14 @@
-import { useLayoutEffect, useRef, type PointerEvent, type MouseEvent } from 'react'
+import { useLayoutEffect, useRef, type PointerEvent as ReactPointerEvent, type MouseEvent } from 'react'
+import { cancelTouchClickFallback } from './touchClickFallback'
 
 type Gesture = {
   id: number
+  pointerType: string
   x: number
   y: number
   time: number
   horizontal: boolean
+  captured: boolean
 }
 
 function excluded(target: Element, main: HTMLElement) {
@@ -24,6 +27,7 @@ export function useTimelineSwipe(enabled: boolean, scope: string, date: Date, tu
   const gesture = useRef<Gesture | null>(null)
   const suppressClick = useRef(false)
   const suppressTimer = useRef<number | undefined>(undefined)
+  const docCleanup = useRef<(() => void) | null>(null)
   const clearSuppress = () => {
     window.clearTimeout(suppressTimer.current)
     suppressTimer.current = undefined
@@ -37,11 +41,32 @@ export function useTimelineSwipe(enabled: boolean, scope: string, date: Date, tu
     }, 0)
   }
   const animation = useRef<Animation | undefined>(undefined)
+  const exitAnimation = useRef<Animation | undefined>(undefined)
   const outgoing = useRef<HTMLElement | null>(null)
+  const outgoingTimer = useRef<number | undefined>(undefined)
+
+  function releaseCapture(pointerId: number) {
+    const main = ref.current
+    if (!main) return
+    try {
+      if (main.hasPointerCapture?.(pointerId)) main.releasePointerCapture(pointerId)
+    } catch {
+      // Ignore if capture was already released by the browser.
+    }
+  }
+
+  function removeDocListeners() {
+    docCleanup.current?.()
+    docCleanup.current = null
+  }
 
   function clearMotion() {
     animation.current?.cancel()
     animation.current = undefined
+    exitAnimation.current?.cancel()
+    exitAnimation.current = undefined
+    window.clearTimeout(outgoingTimer.current)
+    outgoingTimer.current = undefined
     outgoing.current?.remove()
     outgoing.current = null
     if (ref.current) {
@@ -50,8 +75,12 @@ export function useTimelineSwipe(enabled: boolean, scope: string, date: Date, tu
       ref.current.style.willChange = ''
     }
   }
+
   function cancel() {
+    const start = gesture.current
     gesture.current = null
+    removeDocListeners()
+    if (start?.captured) releaseCapture(start.id)
     clearMotion()
     if (suppressClick.current) scheduleSuppressClear()
   }
@@ -72,9 +101,10 @@ export function useTimelineSwipe(enabled: boolean, scope: string, date: Date, tu
     if (gesture.current) cancel()
   }, [date])
 
-  function track(event: PointerEvent<HTMLElement>) {
+  function trackNative(event: PointerEvent) {
     const start = gesture.current
-    if (!start || start.id !== event.pointerId) return
+    const main = ref.current
+    if (!start || !main || start.id !== event.pointerId) return
     if (event.type === 'pointermove' && event.pointerType === 'mouse' && (event.buttons & 1) === 0) {
       cancel()
       return
@@ -85,11 +115,15 @@ export function useTimelineSwipe(enabled: boolean, scope: string, date: Date, tu
       if (Math.hypot(dx, dy) <= 10) return
       if (Math.abs(dx) <= Math.abs(dy) * 1.15) {
         gesture.current = null
+        removeDocListeners()
         return
       }
-      if (event.type === 'pointermove') {
+      // Avoid setPointerCapture on touch pointers: Android WebView can drop
+      // synthesized clicks on the next tap after touch capture theft/release.
+      if (event.type === 'pointermove' && start.pointerType !== 'touch') {
         try {
-          event.currentTarget.setPointerCapture?.(start.id)
+          main.setPointerCapture?.(start.id)
+          start.captured = true
         } catch {
           cancel()
           return
@@ -97,23 +131,26 @@ export function useTimelineSwipe(enabled: boolean, scope: string, date: Date, tu
       }
       start.horizontal = true
       suppressClick.current = true
-      event.currentTarget.style.willChange = 'transform, opacity'
+      cancelTouchClickFallback()
+      main.style.willChange = 'transform, opacity'
     }
-    const style = event.currentTarget.style
+    const style = main.style
     style.transform = translate(dx)
     style.opacity = String(1 - Math.min(.16, Math.abs(dx) / window.innerWidth * .4))
     return dx
   }
 
-  function release(event: PointerEvent<HTMLElement>) {
+  function releaseNative(event: PointerEvent) {
     const start = gesture.current
-    if (!start || start.id !== event.pointerId) return
-    const dx = track(event)
+    const main = ref.current
+    if (!start || !main || start.id !== event.pointerId) return
+    const dx = trackNative(event)
     gesture.current = null
+    removeDocListeners()
+    if (start.captured) releaseCapture(start.id)
     if (dx === undefined) return
-    const main = event.currentTarget
     const distance = Math.abs(dx)
-    const speed = distance / Math.max(1, event.nativeEvent.timeStamp - start.time)
+    const speed = distance / Math.max(1, event.timeStamp - start.time)
     const commit = distance >= Math.min(window.innerWidth * .24, 96) || (distance >= 32 && speed >= .35)
     const from = {transform: main.style.transform, opacity: main.style.opacity}
     clearMotion()
@@ -130,40 +167,81 @@ export function useTimelineSwipe(enabled: boolean, scope: string, date: Date, tu
       const rect = main.getBoundingClientRect()
       const offset = direction * Math.max(rect.width, distance)
       const copy = main.cloneNode(true) as HTMLElement
-      copy.inert = true
-      copy.style.pointerEvents = 'none'
-      copy.removeAttribute('data-timeline')
-      copy.querySelectorAll('[id]').forEach(el => el.removeAttribute('id'))
-      Object.assign(copy.style, {position:'fixed', margin:'0', left:rect.left+'px', top:rect.top+'px', width:rect.width+'px'})
-      main.after(copy)
-      outgoing.current = copy
-      const exit = copy.animate([from, {transform: translate(-offset), opacity: 0}], timing)
-      exit.onfinish = () => {
-        copy.remove()
-        if (outgoing.current === copy) outgoing.current = null
+      if (typeof copy.animate === 'function') {
+        copy.inert = true
+        copy.style.pointerEvents = 'none'
+        copy.removeAttribute('data-timeline')
+        copy.querySelectorAll('[id]').forEach(el => el.removeAttribute('id'))
+        Object.assign(copy.style, {position:'fixed', margin:'0', left:rect.left+'px', top:rect.top+'px', width:rect.width+'px'})
+        main.after(copy)
+        outgoing.current = copy
+        const removeCopy = () => {
+          copy.remove()
+          if (outgoing.current === copy) {
+            window.clearTimeout(outgoingTimer.current)
+            outgoingTimer.current = undefined
+            outgoing.current = null
+          }
+          if (exitAnimation.current === exit) exitAnimation.current = undefined
+        }
+        const exit = copy.animate([from, {transform: translate(-offset), opacity: 0}], timing)
+        exitAnimation.current = exit
+        exit.onfinish = removeCopy
+        exit.oncancel = removeCopy
+        outgoingTimer.current = window.setTimeout(removeCopy, timing.duration + 120)
       }
       animation.current = main.animate([{transform: translate(offset + dx), opacity: .65}, {transform: translate(0), opacity: 1}], timing)
     }
     turn(direction)
   }
 
+  function attachDocListeners() {
+    removeDocListeners()
+    const onMove = (event: PointerEvent) => { trackNative(event) }
+    const onUp = (event: PointerEvent) => { releaseNative(event) }
+    const onCancel = (event: PointerEvent) => {
+      if (gesture.current?.id === event.pointerId) cancel()
+    }
+    document.addEventListener('pointermove', onMove)
+    document.addEventListener('pointerup', onUp)
+    document.addEventListener('pointercancel', onCancel)
+    docCleanup.current = () => {
+      document.removeEventListener('pointermove', onMove)
+      document.removeEventListener('pointerup', onUp)
+      document.removeEventListener('pointercancel', onCancel)
+    }
+  }
+
   return {
     ref,
-    onPointerDownCapture(event: PointerEvent<HTMLElement>) {
+    onPointerDownCapture(event: ReactPointerEvent<HTMLElement>) {
       if (!event.isPrimary || event.button !== 0) return
       clearSuppress()
       if ((event.target as Element | null)?.closest('.swipe-actions')) return
       cancel()
       if (!enabled || excluded(event.target as Element, event.currentTarget)) return
-      gesture.current = {id:event.pointerId, x:event.clientX, y:event.clientY, time:event.nativeEvent.timeStamp, horizontal:false}
+      gesture.current = {
+        id: event.pointerId,
+        pointerType: event.pointerType,
+        x: event.clientX,
+        y: event.clientY,
+        time: event.nativeEvent.timeStamp,
+        horizontal: false,
+        captured: false,
+      }
+      if (event.pointerType === 'touch') attachDocListeners()
     },
-    onPointerMove: track,
-    onPointerUp: release,
-    onPointerCancel(event: PointerEvent<HTMLElement>) {
+    onPointerMove(event: ReactPointerEvent<HTMLElement>) {
+      trackNative(event.nativeEvent)
+    },
+    onPointerUp(event: ReactPointerEvent<HTMLElement>) {
+      releaseNative(event.nativeEvent)
+    },
+    onPointerCancel(event: ReactPointerEvent<HTMLElement>) {
       if (gesture.current?.id === event.pointerId) cancel()
     },
-    onLostPointerCapture(event: PointerEvent<HTMLElement>) {
-      // A child loses implicit touch capture when main takes it over.
+    onLostPointerCapture(event: ReactPointerEvent<HTMLElement>) {
+      // A child loses implicit touch capture when another element takes it over.
       if (event.target === event.currentTarget && gesture.current?.id === event.pointerId) cancel()
     },
     onClickCapture(event: MouseEvent<HTMLElement>) {
@@ -175,7 +253,9 @@ export function useTimelineSwipe(enabled: boolean, scope: string, date: Date, tu
         clearSuppress()
         event.preventDefault()
         event.stopPropagation()
+        return
       }
+      if (suppressClick.current) clearSuppress()
     },
   }
 }

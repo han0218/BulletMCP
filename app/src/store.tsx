@@ -5,6 +5,34 @@ import { dateKey, keyFor, parseDate } from './lib/date'
 import type { MoveTarget } from './useEntryDrag'
 
 const isActiveEntry = (item: Entry) => !['completed', 'cancelled', 'migrated', 'scheduled'].includes(item.status)
+const VIEW_CACHE_TTL_MS = 15_000
+const VIEW_CACHE_MAX_ENTRIES = 32
+const NAV_BURST_WINDOW_MS = 250
+const NAV_DEBOUNCE_MS = 180
+
+type CachedView = {
+  entries: Entry[]
+  habits: Habit[]
+  focus: DailyFocus | null
+  badges: Record<Scope, number>
+  fetchedAt: number
+}
+
+type CacheStore = {
+  api: Api | null
+  views: Map<string, CachedView>
+  habits: Map<string, { value: Habit[]; fetchedAt: number }>
+  badges: Map<string, { value: Record<Scope, number>; fetchedAt: number }>
+}
+
+function setBoundedCache<T>(map: Map<string, T>, key: string, value: T) {
+  map.delete(key)
+  map.set(key, value)
+  if (map.size > VIEW_CACHE_MAX_ENTRIES) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+  }
+}
 
 function locateEntry(entries: Entry[], id: string): { item: Entry; parentId: string | null } | null {
   for (const row of entries) {
@@ -192,6 +220,22 @@ export function useJournal() {
   const authFailed = useRef(false)
   const todayRef = useRef(today)
   const api = useMemo(() => connection ? new Api(connection) : null, [connection])
+  const cacheRef = useRef<CacheStore>({ api: null, views: new Map(), habits: new Map(), badges: new Map() })
+  if (cacheRef.current.api !== api) {
+    cacheRef.current = { api, views: new Map(), habits: new Map(), badges: new Map() }
+  }
+  const cacheEpochRef = useRef(0)
+  const invalidateCache = useCallback(() => {
+    cacheEpochRef.current++
+    cacheRef.current.views.clear()
+    cacheRef.current.habits.clear()
+    cacheRef.current.badges.clear()
+  }, [])
+  const navLoadedApiRef = useRef<Api | null>(null)
+  const lastScopeRef = useRef<Scope | null>(null)
+  const serverSyncDateChangeRef = useRef(false)
+  const lastNavTimeRef = useRef(0)
+  const navDebounceTimerRef = useRef<number | undefined>(undefined)
   const syncProjected = useCallback(() => {
     const projected = projectOptimisticState(serverEntriesRef.current, serverBadgesRef.current, pendingMovesRef.current, dateRef.current)
     setEntries(projected.entries)
@@ -199,52 +243,136 @@ export function useJournal() {
   }, [])
   const reportAuthError = useCallback(() => {
     authFailed.current = true
+    invalidateCache()
     setAuthError(true)
+  }, [invalidateCache])
+  const refreshHabits = useCallback(() => {
+    cacheRef.current.views.clear()
+    cacheRef.current.habits.clear()
+    setHabitRevision(revision => revision + 1)
   }, [])
-  const refreshHabits = useCallback(() => setHabitRevision(revision => revision + 1), [])
   const dateString = dateKey(date), activeKey = keyFor(scope,date)
+  const badgeQuery = useMemo(() => {
+    const parsed = parseDate(dateString)
+    return new URLSearchParams(Object.fromEntries((['day','week','month','year'] as Scope[]).map(item => [item,keyFor(item,parsed)]))).toString()
+  }, [dateString])
+  const viewKey = `${scope}|${activeKey}|${dateString}`
   useEffect(() => {
     pendingMovesRef.current = []
   }, [api, scope, activeKey, dateString])
-  const refresh = useCallback(async () => {
+  const applyViewData = useCallback((
+    targetApi: Api,
+    targetDateString: string,
+    nextEntries: Entry[],
+    nextHabits: Habit[],
+    nextFocus: DailyFocus | null,
+    nextBadges: Record<Scope, number>,
+    syncedCommitSeq: number,
+  ) => {
+    serverEntriesRef.current = nextEntries
+    serverBadgesRef.current = nextBadges
+    pendingMovesRef.current = pendingMovesRef.current.filter(
+      op => op.committedAt === undefined || op.committedAt > syncedCommitSeq,
+    )
+    const projected = projectOptimisticState(nextEntries, nextBadges, pendingMovesRef.current, dateRef.current)
+    setEntries(projected.entries)
+    setHabits(nextHabits)
+    setFocus(previous => previous?.api === targetApi && previous.date === targetDateString &&
+      (previous.value?.version ?? 0) > (nextFocus?.version ?? 0) ? previous : {api:targetApi,date:targetDateString,value:nextFocus})
+    setBadges(projected.badges)
+    setError('')
+  }, [])
+  const refresh = useCallback(async (options?: { force?: boolean }) => {
     if (!api || !navigator.onLine || authFailed.current) return
+    const force = options?.force ?? true
+    const now = Date.now()
+    if (force) {
+      invalidateCache()
+    } else {
+      const cachedView = cacheRef.current.views.get(viewKey)
+      if (cachedView) {
+        applyViewData(api, dateString, cachedView.entries, cachedView.habits, cachedView.focus, cachedView.badges, commitSeqRef.current)
+        if (now - cachedView.fetchedAt < VIEW_CACHE_TTL_MS) return
+      }
+    }
     const sequence = ++requestSequence.current
+    const startedCacheEpoch = cacheEpochRef.current
     const syncedCommitSeq = commitSeqRef.current
     try {
       const params = new URLSearchParams({scope,scope_key:activeKey,include_children:'true',include_subentries:'true'})
-      const badgeParams = new URLSearchParams(Object.fromEntries((['day','week','month','year'] as Scope[]).map(item => [item,keyFor(item,date)])))
+      const cachedHabits = !force ? cacheRef.current.habits.get(dateString) : undefined
+      const habitsPromise = cachedHabits && now - cachedHabits.fetchedAt < VIEW_CACHE_TTL_MS
+        ? Promise.resolve(cachedHabits.value)
+        : api.request<Habit[]>(`/api/habits?date=${dateString}`)
+      const cachedBadges = !force ? cacheRef.current.badges.get(badgeQuery) : undefined
+      const badgesPromise = cachedBadges && now - cachedBadges.fetchedAt < VIEW_CACHE_TTL_MS
+        ? Promise.resolve(cachedBadges.value)
+        : api.request<Record<Scope,number>>(`/api/badges?${badgeQuery}`)
       const [nextEntries,nextHabits,nextFocus,nextBadges] = await Promise.all([
         api.request<Entry[]>(`/api/entries?${params}`),
-        api.request<Habit[]>(`/api/habits?date=${dateString}`),
+        habitsPromise,
         api.request<DailyFocus | null>(`/api/focus/${dateString}`),
-        api.request<Record<Scope,number>>(`/api/badges?${badgeParams}`),
+        badgesPromise,
       ])
       if (sequence === requestSequence.current) {
-        serverEntriesRef.current = nextEntries
-        serverBadgesRef.current = nextBadges
-        pendingMovesRef.current = pendingMovesRef.current.filter(
-          op => op.committedAt === undefined || op.committedAt > syncedCommitSeq,
-        )
-        const projected = projectOptimisticState(nextEntries, nextBadges, pendingMovesRef.current, dateRef.current)
-        setEntries(projected.entries)
-        setHabits(nextHabits)
-        setFocus(previous => previous?.api === api && previous.date === dateString &&
-          (previous.value?.version ?? 0) > (nextFocus?.version ?? 0) ? previous : {api,date:dateString,value:nextFocus})
-        setBadges(projected.badges)
-        setError('')
+        if (startedCacheEpoch === cacheEpochRef.current) {
+          const completedAt = Date.now()
+          setBoundedCache(cacheRef.current.views, viewKey, {
+            entries: nextEntries,
+            habits: nextHabits,
+            focus: nextFocus,
+            badges: nextBadges,
+            fetchedAt: completedAt,
+          })
+          setBoundedCache(cacheRef.current.habits, dateString, { value: nextHabits, fetchedAt: completedAt })
+          setBoundedCache(cacheRef.current.badges, badgeQuery, { value: nextBadges, fetchedAt: completedAt })
+        }
+        applyViewData(api, dateString, nextEntries, nextHabits, nextFocus, nextBadges, syncedCommitSeq)
       }
     } catch (err) {
       if (sequence !== requestSequence.current) return
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) reportAuthError()
       else setError(err instanceof Error ? err.message : 'Connection failed')
     }
-  }, [api,scope,activeKey,dateString,date,reportAuthError])
+  }, [api,scope,activeKey,dateString,badgeQuery,viewKey,applyViewData,invalidateCache,reportAuthError])
   const refreshRef = useRef(refresh)
+  refreshRef.current = refresh
   useEffect(() => {
-    refreshRef.current = refresh
-    void refresh()
-    return () => { requestSequence.current++ }
-  }, [refresh])
+    window.clearTimeout(navDebounceTimerRef.current)
+    navDebounceTimerRef.current = undefined
+    if (!api) return
+    const now = Date.now()
+    const isInitialLoad = navLoadedApiRef.current !== api
+    const isScopeChange = !isInitialLoad && lastScopeRef.current !== scope
+    const isServerDateSync = serverSyncDateChangeRef.current
+    serverSyncDateChangeRef.current = false
+    const cachedView = cacheRef.current.views.get(viewKey)
+    const hasFreshCache = !!cachedView && now - cachedView.fetchedAt < VIEW_CACHE_TTL_MS
+    // Only debounce rapid same-scope date changes (e.g. fast horizontal swiping).
+    const isBurst = !isInitialLoad && !isScopeChange && !isServerDateSync
+      && lastNavTimeRef.current > 0 && now - lastNavTimeRef.current <= NAV_BURST_WINDOW_MS
+    navLoadedApiRef.current = api
+    lastScopeRef.current = scope
+    if (isInitialLoad || isScopeChange || isServerDateSync) lastNavTimeRef.current = 0
+    else lastNavTimeRef.current = now
+
+    if (cachedView) {
+      applyViewData(api, dateString, cachedView.entries, cachedView.habits, cachedView.focus, cachedView.badges, commitSeqRef.current)
+    }
+    if (!hasFreshCache && isBurst) {
+      navDebounceTimerRef.current = window.setTimeout(() => {
+        navDebounceTimerRef.current = undefined
+        void refresh({ force: false })
+      }, NAV_DEBOUNCE_MS)
+    } else if (!hasFreshCache) {
+      void refresh({ force: false })
+    }
+    return () => {
+      window.clearTimeout(navDebounceTimerRef.current)
+      navDebounceTimerRef.current = undefined
+      requestSequence.current++
+    }
+  }, [api, scope, viewKey, dateString, applyViewData, refresh])
   useEffect(() => {
     if (!api) return
     let active = true
@@ -259,7 +387,11 @@ export function useJournal() {
         const previousToday = todayRef.current
         todayRef.current = context.today
         setToday(context.today)
-        setDate(current => dateKey(current) === previousToday ? parseDate(context.today) : current)
+        setDate(current => {
+          if (dateKey(current) !== previousToday) return current
+          serverSyncDateChangeRef.current = true
+          return parseDate(context.today)
+        })
       } catch (err) {
         if (active && err instanceof ApiError && (err.status === 401 || err.status === 403)) reportAuthError()
       } finally {
@@ -296,6 +428,8 @@ export function useJournal() {
   }
   const updateFocus = (value: DailyFocus) => {
     if (!api) return
+    cacheEpochRef.current++
+    cacheRef.current.views.clear()
     setFocus(previous => previous?.api === api && previous.date === value.date &&
       (previous.value?.version ?? 0) <= value.version ? {api,date:value.date,value} : previous)
   }
@@ -303,6 +437,8 @@ export function useJournal() {
     const id = ++nextMoveIdRef.current
     pendingMovesRef.current = [...pendingMovesRef.current, { id, entry, target }]
     requestSequence.current++
+    cacheRef.current.views.clear()
+    cacheRef.current.badges.clear()
     syncProjected()
     let settled = false
     return {

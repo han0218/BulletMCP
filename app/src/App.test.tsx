@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import App from './App'
 import { setAppUpdaterPluginForTests, type DownloadProgress } from './appUpdater'
+import { installTouchClickFallback } from './touchClickFallback'
 import { applyOptimisticEntryMove } from './store'
 import type { DailyFocus, Entry } from './lib/types'
 
@@ -1757,4 +1758,94 @@ it('drains serialized auto-save queue and closes Detail when user keeps typing a
   // Advancing timers produces no redundant PATCHes
   await act(async () => { vi.advanceTimersByTime(1000) })
   expect(patches).toHaveLength(2)
+})
+
+it('does not use setPointerCapture on touch timeline swipes and recovers first tap on FAB, date arrows and bottom nav when WebView drops click', async () => {
+  vi.useFakeTimers()
+  const cleanupFallback = installTouchClickFallback()
+  try {
+    serve()
+    await act(async () => root.render(<App />))
+    const main = query('[data-timeline]')
+    const capture = vi.fn()
+    Object.defineProperty(main, 'setPointerCapture', { value: capture })
+    const animate = vi.fn(() => ({ cancel: vi.fn(), onfinish: null as (() => void) | null, oncancel: null as (() => void) | null }))
+    Object.defineProperty(main, 'animate', { value: animate })
+
+    const swipeNext = () => act(async () => {
+      swipePointer(main, 'pointerdown', 0, 0)
+      swipePointer(main, 'pointermove', -120, 80)
+      swipePointer(main, 'pointerup', -120, 120)
+    })
+    const tapNoClick = (el: HTMLElement, id: number) => act(async () => {
+      el.dispatchEvent(new PointerEvent('pointerdown', { pointerId: id, pointerType: 'touch', isPrimary: true, button: 0, clientX: 20, clientY: 20, bubbles: true, cancelable: true }))
+      el.dispatchEvent(new PointerEvent('pointerup', { pointerId: id, pointerType: 'touch', isPrimary: true, button: 0, clientX: 20, clientY: 20, bubbles: true, cancelable: true }))
+      vi.advanceTimersByTime(100)
+    })
+
+    // 1. Horizontal swipe commits without calling setPointerCapture on touch
+    await swipeNext()
+    expect(capture).not.toHaveBeenCalled()
+    expect(shownDate()).toBe('December 12')
+
+    // 2. First tap on Previous arrow (no native click) works immediately
+    await tapNoClick(button('Previous'), 2)
+    expect(shownDate()).toBe('December 11')
+
+    // 3. Swipe again, then first tap on bottom nav "Week" (no native click) works immediately
+    await swipeNext()
+    expect(shownDate()).toBe('December 12')
+    await tapNoClick(button('Week'), 3)
+    expect(query('main').className).toContain('week-view')
+
+    // 4. Swipe in Week view, then first tap on + FAB (no native click) opens New entry modal
+    await swipeNext()
+    await tapNoClick(button('New entry'), 4)
+    expect(query('.modal h2').textContent).toBe('New entry')
+  } finally {
+    cleanupFallback()
+  }
+})
+
+it('debounces rapid consecutive date navigation and reuses short-TTL view cache when swiping back', async () => {
+  vi.useFakeTimers()
+  const server = serve({
+    route: (url) => {
+      if (url.pathname === '/api/focus/2026-12-12') return json({ content: 'Day 12', version: 1, date: '2026-12-12' })
+      if (url.pathname === '/api/focus/2026-12-14') return json({ content: 'Day 14', version: 1, date: '2026-12-14' })
+    },
+  })
+  await act(async () => root.render(<App />))
+  const initialEntriesRequests = server.requests('/api/entries').length
+  expect(initialEntriesRequests).toBeGreaterThanOrEqual(1)
+
+  // First click fetches immediately (December 12)
+  await click('Next')
+  expect(server.requests('/api/entries').length).toBe(initialEntriesRequests + 1)
+
+  // Rapid consecutive clicks within 250ms debounce intermediate day (December 13 skipped!)
+  await act(async () => { vi.advanceTimersByTime(60) })
+  await click('Next') // December 13
+  await act(async () => { vi.advanceTimersByTime(60) })
+  await click('Next') // December 14
+  expect(server.requests('/api/entries').length).toBe(initialEntriesRequests + 1)
+
+  // After 180ms pause, only December 14 is fetched
+  await act(async () => { vi.advanceTimersByTime(180) })
+  expect(server.requests('/api/entries').length).toBe(initialEntriesRequests + 2)
+  expect(new URL(server.requests('/api/entries').at(-1)![0]).searchParams.get('scope_key')).toBe('2026-12-14')
+  expect(query<HTMLTextAreaElement>('#focus').value).toBe('Day 14')
+
+  // Clicking back to cached December 12 reuses cache without re-fetching 2026-12-12
+  const day12RequestsBefore = server.requests('/api/entries')
+    .filter(([url]) => new URL(url).searchParams.get('scope_key') === '2026-12-12').length
+  expect(day12RequestsBefore).toBe(1)
+  await act(async () => { vi.advanceTimersByTime(300) })
+  await click('Previous') // December 13
+  await act(async () => { vi.advanceTimersByTime(60) })
+  await click('Previous') // December 12 (cached!)
+  expect(query<HTMLTextAreaElement>('#focus').value).toBe('Day 12')
+  const day12RequestsAfter = server.requests('/api/entries')
+    .filter(([url]) => new URL(url).searchParams.get('scope_key') === '2026-12-12').length
+  expect(day12RequestsAfter).toBe(1)
 })

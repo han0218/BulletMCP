@@ -727,6 +727,20 @@ h2 {
 .content {
   touch-action: pan-y;
 }
+.bottom-nav button,
+.add-button,
+.date-nav > button,
+.habit-pills button,
+.habit-card-head > button,
+.icon-button,
+.modal-close,
+.inline-add,
+.group-label,
+.expand-entry,
+.entry-mark,
+.entry-text {
+  touch-action: manipulation;
+}
 .content {
   min-height: calc(100dvh - 206px);
 }

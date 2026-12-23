@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Entry, Scope } from './lib/types'
+import { cancelTouchClickFallback } from './touchClickFallback'
 
 const DROP_SELECTOR = '[data-drop-scope][data-drop-key]'
 const CAPSULE_HOVER_MS = 475
@@ -70,6 +71,7 @@ export function useEntryDrag(
     const surface = surfaceRef.current
     const scroller = document.scrollingElement
     if (!surface || stopRef.current) return
+    cancelTouchClickFallback()
     window.getSelection()?.removeAllRanges()
     const rect = row.getBoundingClientRect()
     const offsetX = pointer.x - rect.left

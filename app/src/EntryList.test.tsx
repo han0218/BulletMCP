@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { EntryList } from './EntryList'
 import type { Entry } from './lib/types'
+import { installTouchClickFallback } from './touchClickFallback'
 import { useEntryDrag } from './useEntryDrag'
 
 const entry = (id:string) => ({id,title:id,type:'task',status:'open',content_md:'',children:[]} as unknown as Entry)
@@ -607,4 +608,161 @@ it('renders forwarded badges on sub-entries and disables status toggles while al
   })
   expect(openFwdSub.parentElement!.querySelector<HTMLButtonElement>('.swipe-actions-left .action-complete')!.disabled).toBe(true)
   expect(openFwdSub.parentElement!.querySelector<HTMLButtonElement>('.swipe-actions-left .action-cancel')!.disabled).toBe(true)
+})
+
+it('triggers Delete, Migrate, Complete, Cancel and Restore via global touchClickFallback when native click is dropped, and never double-fires', () => {
+  vi.useFakeTimers()
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  const cleanupFallback = installTouchClickFallback()
+  try {
+    container = document.createElement('div')
+    document.body.append(container)
+    root = createRoot(container)
+    const openItem = { ...entry('p-open'), status: 'open', scope: 'day', scope_key: '2026-12-20' } as unknown as Entry
+    const doneItem = { ...entry('p-done'), status: 'completed', scope: 'day', scope_key: '2026-12-20' } as unknown as Entry
+    const cancelledItem = { ...entry('p-cancel'), status: 'cancelled', scope: 'day', scope_key: '2026-12-20' } as unknown as Entry
+    function Example() {
+      const [open, setOpen] = useState<string | null>(null)
+      return <EntryList entries={[openItem, doneItem, cancelledItem]} openSwipe={open} setOpenSwipe={setOpen} {...actions} />
+    }
+    act(() => root.render(<Example />))
+    container.querySelectorAll<HTMLDetailsElement>('details.fold').forEach(fold => { fold.open = true })
+
+    const dispatchPointer = (target: EventTarget, type: string, x: number, y = 10, pointerId = 10) => {
+      target.dispatchEvent(new PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        clientX: x,
+        clientY: y,
+        pointerId,
+        pointerType: 'touch',
+        isPrimary: true,
+      }))
+    }
+    const swipeRow = (row: HTMLElement, startX: number, endX: number, pointerId: number) => {
+      act(() => {
+        dispatchPointer(row, 'pointerdown', startX, 10, pointerId)
+        dispatchPointer(document, 'pointermove', endX, 10, pointerId)
+        dispatchPointer(document, 'pointerup', endX, 10, pointerId)
+      })
+    }
+    const tapWithoutClick = (btn: HTMLButtonElement, pointerId: number, dx = 1, dy = 0) => {
+      act(() => {
+        dispatchPointer(btn, 'pointerdown', 24, 12, pointerId)
+        dispatchPointer(btn, 'pointerup', 24 + dx, 12 + dy, pointerId)
+      })
+    }
+
+    const openRow = container.querySelector<HTMLElement>('[data-entry-id="p-open"] .gesture-row')!
+    const doneRow = container.querySelector<HTMLElement>('[data-entry-id="p-done"] .gesture-row')!
+    const cancelledRow = container.querySelector<HTMLElement>('[data-entry-id="p-cancel"] .gesture-row')!
+
+    // 1. Delete via touchClickFallback (does NOT fire synchronously on pointerup; fires once after 100ms), late click deduped
+    swipeRow(openRow, 200, 110, 1)
+    const deleteBtn = openRow.parentElement!.querySelector<HTMLButtonElement>('.swipe-actions-right .action-delete')!
+    tapWithoutClick(deleteBtn, 2, 1, 0)
+    expect(actions.onDelete).not.toHaveBeenCalled()
+    act(() => { vi.advanceTimersByTime(100) })
+    expect(actions.onDelete).toHaveBeenCalledTimes(1)
+    expect(actions.onDelete).toHaveBeenCalledWith(expect.objectContaining({ id: 'p-open' }))
+    expect(openRow.style.transform).toBe('translateX(0px)')
+    act(() => {
+      const late = new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 })
+      deleteBtn.dispatchEvent(late)
+      expect(late.defaultPrevented).toBe(true)
+    })
+    expect(actions.onDelete).toHaveBeenCalledTimes(1)
+
+    // 2. Move Forward (Migrate) via touchClickFallback, delayed native click within 400ms deduped
+    swipeRow(openRow, 200, 110, 3)
+    const migrateBtn = openRow.parentElement!.querySelector<HTMLButtonElement>('.swipe-actions-right .action-migrate')!
+    tapWithoutClick(migrateBtn, 4, 1, 0)
+    expect(actions.onMigrate).not.toHaveBeenCalled()
+    act(() => { vi.advanceTimersByTime(100) })
+    expect(actions.onMigrate).toHaveBeenCalledTimes(1)
+    expect(actions.onMigrate).toHaveBeenCalledWith(expect.objectContaining({ id: 'p-open' }))
+    expect(openRow.style.transform).toBe('translateX(0px)')
+    act(() => {
+      vi.advanceTimersByTime(100)
+      migrateBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }))
+    })
+    expect(actions.onMigrate).toHaveBeenCalledTimes(1)
+
+    // 3. Complete (Done) via touchClickFallback
+    swipeRow(openRow, 100, 190, 5)
+    const completeBtn = openRow.parentElement!.querySelector<HTMLButtonElement>('.swipe-actions-left .action-complete')!
+    tapWithoutClick(completeBtn, 6, 0, 1)
+    expect(actions.onStatus).not.toHaveBeenCalled()
+    act(() => { vi.advanceTimersByTime(100) })
+    expect(actions.onStatus).toHaveBeenCalledTimes(1)
+    expect(actions.onStatus).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'p-open' }), 'completed')
+    expect(openRow.style.transform).toBe('translateX(0px)')
+
+    // 4. Cancel via touchClickFallback
+    swipeRow(openRow, 100, 190, 7)
+    const cancelBtn = openRow.parentElement!.querySelector<HTMLButtonElement>('.swipe-actions-left .action-cancel')!
+    tapWithoutClick(cancelBtn, 8, 1, 1)
+    act(() => { vi.advanceTimersByTime(100) })
+    expect(actions.onStatus).toHaveBeenCalledTimes(2)
+    expect(actions.onStatus).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'p-open' }), 'cancelled')
+    expect(openRow.style.transform).toBe('translateX(0px)')
+
+    // 5. Restore (completed entry) via touchClickFallback
+    swipeRow(doneRow, 100, 190, 9)
+    const restoreDoneBtn = doneRow.parentElement!.querySelector<HTMLButtonElement>('.swipe-actions-left .action-restore')!
+    tapWithoutClick(restoreDoneBtn, 10, 0, 0)
+    act(() => { vi.advanceTimersByTime(100) })
+    expect(actions.onStatus).toHaveBeenCalledTimes(3)
+    expect(actions.onStatus).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'p-done' }), 'open')
+    expect(doneRow.style.transform).toBe('translateX(0px)')
+
+    // 6. Restore (cancelled entry) via touchClickFallback
+    swipeRow(cancelledRow, 100, 190, 11)
+    const restoreCancelBtn = cancelledRow.parentElement!.querySelector<HTMLButtonElement>('.swipe-actions-left .action-restore')!
+    tapWithoutClick(restoreCancelBtn, 12, 0, 0)
+    act(() => { vi.advanceTimersByTime(100) })
+    expect(actions.onStatus).toHaveBeenCalledTimes(4)
+    expect(actions.onStatus).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'p-cancel' }), 'open')
+    expect(cancelledRow.style.transform).toBe('translateX(0px)')
+
+    // 7. Normal native click arriving before 100ms cancels fallback and never double-fires
+    swipeRow(openRow, 200, 110, 13)
+    act(() => {
+      dispatchPointer(deleteBtn, 'pointerdown', 24, 12, 14)
+      dispatchPointer(deleteBtn, 'pointerup', 25, 12, 14)
+      deleteBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }))
+      vi.advanceTimersByTime(200)
+    })
+    expect(actions.onDelete).toHaveBeenCalledTimes(2)
+    expect(openRow.style.transform).toBe('translateX(0px)')
+
+    // 8. Movement > 12px or pointercancel does NOT trigger fallback
+    swipeRow(openRow, 200, 110, 15)
+    act(() => {
+      dispatchPointer(deleteBtn, 'pointerdown', 24, 12, 16)
+      dispatchPointer(deleteBtn, 'pointerup', 40, 12, 16)
+      vi.advanceTimersByTime(150)
+    })
+    expect(actions.onDelete).toHaveBeenCalledTimes(2)
+    expect(openRow.style.transform).toBe('translateX(-96px)')
+
+    act(() => {
+      dispatchPointer(deleteBtn, 'pointerdown', 24, 12, 17)
+      dispatchPointer(deleteBtn, 'pointercancel', 24, 12, 17)
+      dispatchPointer(deleteBtn, 'pointerup', 24, 12, 17)
+      vi.advanceTimersByTime(150)
+    })
+    expect(actions.onDelete).toHaveBeenCalledTimes(2)
+    expect(openRow.style.transform).toBe('translateX(-96px)')
+
+    // 9. Pure keyboard/click (no pointerup) still triggers action directly
+    act(() => {
+      deleteBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }))
+    })
+    expect(actions.onDelete).toHaveBeenCalledTimes(3)
+    expect(openRow.style.transform).toBe('translateX(0px)')
+  } finally {
+    cleanupFallback()
+  }
 })

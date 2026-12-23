@@ -5,6 +5,7 @@ import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, 
 import { formatScopeTarget, scopeYear } from './lib/date'
 import type { Entry } from './lib/types'
 import type { DropIndicator, StartEntryDrag } from './useEntryDrag'
+import { cancelTouchClickFallback } from './touchClickFallback'
 
 type Actions = {
   onOpen: (entry:Entry)=>void
@@ -84,7 +85,7 @@ function SwipeableEntryRow({
       document.removeEventListener('pointermove',move)
       document.removeEventListener('pointerup',up)
       document.removeEventListener('pointercancel',cancel)
-      window.removeEventListener('blur',interrupt)
+      window.removeEventListener('blur',onBlur)
       document.removeEventListener('visibilitychange',hidden)
       cleanup.current=null
     }
@@ -95,6 +96,7 @@ function SwipeableEntryRow({
       if(swiping || (Math.abs(dx)>8 && Math.abs(dx)>Math.abs(dy)*1.3)){
         if(e.cancelable)e.preventDefault()
         swiping=true
+        cancelTouchClickFallback()
         setTracking(true)
         setPosition(Math.max(-RIGHT_ACTION_WIDTH,Math.min(LEFT_ACTION_WIDTH,startOffset+dx)))
       }
@@ -116,11 +118,13 @@ function SwipeableEntryRow({
       setTracking(false)
       removeListeners()
     }
+    const onBlur=()=>interrupt()
     const cancel=(e:PointerEvent)=>{if(e.pointerId===id)interrupt()}
     const hidden=()=>{if(document.visibilityState==='hidden')interrupt()}
     const timer=window.setTimeout(()=>{
       removeListeners()
       suppressTrailingClick()
+      cancelTouchClickFallback()
       actions.onDragStart(entry,row,{id,x,y,target})
       setPosition(0)
       setTracking(false)
@@ -129,12 +133,19 @@ function SwipeableEntryRow({
     document.addEventListener('pointermove',move,{passive:false})
     document.addEventListener('pointerup',up)
     document.addEventListener('pointercancel',cancel)
-    window.addEventListener('blur',interrupt)
+    window.addEventListener('blur',onBlur)
     document.addEventListener('visibilitychange',hidden)
     cleanup.current=removeListeners
   }
   const guarded=(fn:()=>void)=>{if(offsetRef.current){setPosition(0);actions.setOpenSwipe(null);return}fn()}
-  const act=(event:ReactMouseEvent<HTMLButtonElement>,fn:()=>void)=>{event.stopPropagation();clearSuppressed();setPosition(0);actions.setOpenSwipe(null);fn()}
+  const act=(event:ReactMouseEvent<HTMLButtonElement>,fn:()=>void)=>{
+    event.stopPropagation()
+    if(event.currentTarget.disabled || event.currentTarget.closest('[inert]'))return
+    clearSuppressed()
+    setPosition(0)
+    actions.setOpenSwipe(null)
+    fn()
+  }
   const forwarded = isForwardedEntry(entry)
   const isCompleted = entry.status === 'completed'
   const isCancelled = entry.status === 'cancelled'
@@ -176,7 +187,7 @@ function SwipeableEntryRow({
   return <div className={isSubEntry ? 'swipe-viewport sub-entry-viewport' : 'swipe-viewport'} data-swipe-side={offset>0?'left':offset<0?'right':undefined} data-swipe-open={swipeOpenSide} data-drag-source={dragging || undefined} data-swipe-tracking={tracking || undefined}>
     <div className="swipe-actions swipe-actions-left" inert={dragging || offset<=0} {...actionGuard}>{isCompleted ? <button type="button" className="action-restore" aria-label="Restore" {...actionGuard} onClick={event=>act(event,()=>actions.onStatus(entry,'open'))}><RotateCcw aria-hidden="true"/></button> : <button type="button" className="action-complete" aria-label="Complete" disabled={forwarded} {...actionGuard} onClick={event=>act(event,()=>actions.onStatus(entry,'completed'))}>✓</button>}{isCancelled ? <button type="button" className="action-restore" aria-label="Restore" {...actionGuard} onClick={event=>act(event,()=>actions.onStatus(entry,'open'))}><RotateCcw aria-hidden="true"/></button> : <button type="button" className="action-cancel" aria-label="Cancel" disabled={forwarded} {...actionGuard} onClick={event=>act(event,()=>actions.onStatus(entry,'cancelled'))}>⊗</button>}</div>
     <div className="swipe-actions swipe-actions-right" inert={dragging || offset>=0} {...actionGuard}><button type="button" className="action-delete" aria-label="Delete" {...actionGuard} onClick={event=>act(event,()=>actions.onDelete(entry))}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/></svg></button><button type="button" className="action-migrate" aria-label="Migrate" {...actionGuard} onClick={event=>act(event,()=>actions.onMigrate(entry))}>»</button></div>
-    <div className={rowClassName} data-entry-id={isSubEntry ? entry.id : undefined} data-parent-id={isSubEntry ? parentId : undefined} style={{transform:`translateX(${offset}px)`}} onPointerDown={down} onContextMenu={event=>{if(cleanup.current)event.preventDefault()}} onClick={event=>{if(event.target===event.currentTarget)guarded(()=>{})}} onClickCapture={event=>{if((event.target as Element | null)?.closest('.swipe-actions')){clearSuppressed();return}if(suppressed.current && event.detail!==0){clearSuppressed();event.preventDefault();event.stopPropagation()}}}>
+    <div className={rowClassName} data-entry-id={isSubEntry ? entry.id : undefined} data-parent-id={isSubEntry ? parentId : undefined} style={{transform:`translateX(${offset}px)`}} onPointerDown={down} onContextMenu={event=>{if(cleanup.current)event.preventDefault()}} onClick={event=>{if(event.target===event.currentTarget)guarded(()=>{})}} onClickCapture={event=>{if((event.target as Element | null)?.closest('.swipe-actions')){clearSuppressed();return}if(suppressed.current && event.detail!==0){clearSuppressed();event.preventDefault();event.stopPropagation();return}if(suppressed.current)clearSuppressed()}}>
       <button className="entry-mark" disabled={forwarded} aria-label={markLabel} onClick={()=>guarded(()=>!forwarded&&entry.type==='task'&&actions.onStatus(entry,isCompleted?'open':'completed'))}><Mark entry={entry}/></button>
       <button className="entry-text" onClick={()=>guarded(()=>actions.onOpen(entry))}><span>{entry.title}</span>{entry.content_md && <small><FileText size={14}/></small>}</button>
       {forwarded && (
