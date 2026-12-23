@@ -27,7 +27,9 @@
 
 需要写入时，将 `MCP_READ_ONLY` 设为 `false` 并重建服务。写入时可传入 `idempotency_key`，用相同参数和键重试即可复用首次成功的结果。工具调用的审计记录保存在 `mcp_audit_logs`。详见 [Codex、Antigravity 与通用 JSON 客户端接入指南](docs/MCP_SETUP.md)。
 
-## 手帐体验 · v1.4.0
+多用户部署时，可选配置 `EXTRA_API_TOKENS`（仅限 REST API、SSE 与应用更新）和 `EXTRA_MCP_TOKENS`（仅限 `/mcp`），格式为逗号分隔的 `user_id:token`。各用户的手帐数据、事件流配额与 MCP 工具调用按 `user_id` 严格隔离，主令牌、扩展令牌及发布令牌之间必须互不重复。
+
+## 手帐体验 · v1.5.0
 
 - **Day / Week / Month / Year** 四级视图都支持跟手横滑和快速轻扫翻页。暖黑底色搭配纸墨质感与同心圆角界面，桌面采用三栏布局，带迷你日历。
 - 记录任务、笔记和事件，详情弹窗支持编辑、失焦或关闭时自动保存。可在父条目下折叠子条目；顶级条目与子条目均支持左右滑动触发单击快捷操作，包括完成、取消、恢复、删除和顺延迁移。
@@ -58,7 +60,7 @@ Node 24 提供前端和 API 服务，通过内置的 `node:sqlite` 使用 SQLite
 
 推送到 `main` 且涉及 `app/` 变更、推送 `v*` 标签或手动触发时，[GitHub Actions](https://github.com/han0218/BulletMCP/actions/workflows/build-android-apk.yml) 会默认打包 `bulletmcp-android-debug.apk`（若配置了签名密钥 Secrets 则自动构建签名的 `bulletmcp-android-release.apk`），请从运行记录的产物区下载。使用 Android 客户端时，设置 `CORS_ORIGINS=http://localhost,https://localhost,capacitor://localhost` 并重建服务，连接时填写手机可访问的服务器地址。
 
-应用内置自托管 Android 应用内更新流程：在服务端配置 `RELEASE_UPLOAD_TOKEN`，并在自有 fork 的 Actions Secrets 中可选配置 `ANDROID_KEYSTORE_*`、`RELEASE_UPLOAD_URL` 与 `RELEASE_UPLOAD_TOKEN` 后，推送 `v*` 标签即可自动发布签名 APK；客户端会在检查 `/api/app/update` 并校验 SHA-256 与签名证书一致后直接引导更新。
+应用内置自托管 Android 应用内更新流程：在服务端配置 `RELEASE_UPLOAD_TOKEN`，并在自有 fork 的 Actions Secrets 中可选配置 `ANDROID_KEYSTORE_*`、`RELEASE_UPLOAD_URL` 与 `RELEASE_UPLOAD_TOKEN` 后，推送 `v*` 标签即可自动发布签名 APK 到 `stable` 频道；客户端会在检查 `/api/app/update?channel=stable` 并校验 SHA-256 与签名证书一致后直接引导更新。
 
 [MIT](LICENSE) · [上游来源](UPSTREAM.md) · [致谢](app/CREDITS.md)
 

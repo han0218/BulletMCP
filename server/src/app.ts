@@ -11,14 +11,17 @@ import { DomainError, Entries } from './entries.ts'
 import { Focus } from './focus.ts'
 import { Habits } from './habits.ts'
 import { createMcpServer } from './mcp/tools.ts'
-import { Releases, type WriteStreamFactory } from './releases.ts'
+import { parseReleaseChannel, Releases, type WriteStreamFactory } from './releases.ts'
 import { scopeKeys, today, type Scope } from './time.ts'
 
-type Env = { Bindings: HttpBindings }
+export type ExtraApiToken = { userId: string, token: string }
+type Env = { Bindings: HttpBindings, Variables: { userId: string } }
 type Surface = 'api' | 'mcp' | 'release'
 type AppConfig = {
   token: string
   userId: string
+  extraApiTokens?: ExtraApiToken[]
+  extraMcpTokens?: ExtraApiToken[]
   timeZone?: string
   mcpToken?: string
   mcpReadOnly?: boolean
@@ -32,11 +35,121 @@ type AppConfig = {
 }
 type IpWindow = { expires: number, requests: number, failures: Record<Surface, number> }
 
+const EXTRA_USER_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/
+const MIN_EXTRA_TOKEN_LENGTH = 16
+const WHITESPACE_PATTERN = /\s/
+
+function assertNoWhitespace(token: string, label: string) {
+  if (WHITESPACE_PATTERN.test(token)) {
+    throw new Error(`${label} must not contain whitespace`)
+  }
+}
+
+export function validatePrimaryTokens(tokens: Array<[string, string | undefined]>) {
+  const seen = new Map<string, string>()
+  for (const [name, value] of tokens) {
+    if (!value) continue
+    assertNoWhitespace(value, name)
+    const existing = seen.get(value)
+    if (existing) {
+      throw new Error(`Duplicate token detected between ${existing} and ${name}`)
+    }
+    seen.set(value, name)
+  }
+}
+
+export function validateExtraTokens(
+  entries: ExtraApiToken[],
+  primaryUserId: string,
+  primaryToken?: string,
+  reservedTokens: string[] = [],
+  envName = 'EXTRA_API_TOKENS',
+): ExtraApiToken[] {
+  const seenUsers = new Set<string>([primaryUserId])
+  const seenTokens = new Set<string>()
+  if (primaryToken) seenTokens.add(primaryToken)
+  for (const reserved of reservedTokens) {
+    if (reserved) seenTokens.add(reserved)
+  }
+  const normalized: ExtraApiToken[] = []
+  for (const entry of entries) {
+    const rawUserId = entry.userId
+    const token = entry.token
+    const userId = rawUserId.trim()
+    if (userId !== rawUserId) {
+      throw new Error(`Invalid ${envName} user_id "${rawUserId}": must not contain whitespace`)
+    }
+    if (!EXTRA_USER_ID_PATTERN.test(userId)) {
+      throw new Error(`Invalid ${envName} user_id "${userId}"`)
+    }
+    if (userId === primaryUserId) {
+      throw new Error(`${envName} user_id "${userId}" conflicts with primary USER_ID`)
+    }
+    if (seenUsers.has(userId)) {
+      throw new Error(`Duplicate ${envName} user_id "${userId}"`)
+    }
+    assertNoWhitespace(token, `${envName} token for "${userId}"`)
+    if (token.length < MIN_EXTRA_TOKEN_LENGTH) {
+      throw new Error(`${envName} token for "${userId}" must be at least ${MIN_EXTRA_TOKEN_LENGTH} characters`)
+    }
+    if (seenTokens.has(token)) {
+      throw new Error(`Duplicate token detected in ${envName} for "${userId}"`)
+    }
+    seenUsers.add(userId)
+    seenTokens.add(token)
+    normalized.push({ userId, token })
+  }
+  return normalized
+}
+
+export function parseExtraTokens(
+  raw: string | undefined,
+  primaryUserId: string,
+  primaryToken?: string,
+  reservedTokens: string[] = [],
+  envName = 'EXTRA_API_TOKENS',
+): ExtraApiToken[] {
+  if (!raw || raw.trim() === '') return []
+  const parsed: ExtraApiToken[] = []
+  for (const rawPart of raw.split(',')) {
+    const part = rawPart.trimStart()
+    if (!part.trim()) throw new Error(`Invalid ${envName} entry: empty item`)
+    const separator = part.indexOf(':')
+    if (separator <= 0 || separator === part.length - 1) {
+      throw new Error(`Invalid ${envName} entry: expected user_id:token`)
+    }
+    parsed.push({
+      userId: part.slice(0, separator),
+      token: part.slice(separator + 1),
+    })
+  }
+  return validateExtraTokens(parsed, primaryUserId, primaryToken, reservedTokens, envName)
+}
+
+export function validateExtraApiTokens(
+  entries: ExtraApiToken[],
+  primaryUserId: string,
+  primaryToken?: string,
+  reservedTokens: string[] = [],
+): ExtraApiToken[] {
+  return validateExtraTokens(entries, primaryUserId, primaryToken, reservedTokens, 'EXTRA_API_TOKENS')
+}
+
+export function parseExtraApiTokens(
+  raw: string | undefined,
+  primaryUserId: string,
+  primaryToken?: string,
+  reservedTokens: string[] = [],
+): ExtraApiToken[] {
+  return parseExtraTokens(raw, primaryUserId, primaryToken, reservedTokens, 'EXTRA_API_TOKENS')
+}
+
 const windowMs = 60_000
 const requestsPerWindow = 180
 const failuresPerWindow = 10
 const maxTrackedIps = 10_000
 const maxEventStreams = 15
+const maxEventStreamsPerUser = 5
 
 async function jsonObject(c: Context<Env>): Promise<Record<string, unknown>> {
   let value: unknown
@@ -63,12 +176,56 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
   const focus = new Focus(db)
   const releases = new Releases(config.releasesDir ?? '/data/releases', config.maxApkBytes, config.releaseWriteStreamFactory)
   const user = config.userId
+  validatePrimaryTokens([
+    ['API_TOKEN', config.token],
+    ['MCP_TOKEN', config.mcpToken],
+    ['RELEASE_UPLOAD_TOKEN', config.releaseUploadToken],
+  ])
+  const extraTokens = validateExtraTokens(
+    config.extraApiTokens ?? [],
+    user,
+    config.token,
+    [config.mcpToken ?? '', config.releaseUploadToken ?? ''],
+    'EXTRA_API_TOKENS',
+  )
+  const extraMcpTokens = validateExtraTokens(
+    config.extraMcpTokens ?? [],
+    user,
+    config.mcpToken,
+    [config.token, config.releaseUploadToken ?? '', ...extraTokens.map(entry => entry.token)],
+    'EXTRA_MCP_TOKENS',
+  )
 
   let stopping = false
   const activeStreams = new Set<() => void>()
-  const listeners = new Set<(resource: string) => void>()
-  const notify = (resource: string) => {
-    for (const listener of listeners) listener(resource)
+  const activeStreamsByUser = new Map<string, Set<() => void>>()
+  const listenersByUser = new Map<string, Set<(resource: string) => void>>()
+  const canOpenStream = (targetUserId: string) =>
+    !stopping
+    && activeStreams.size < maxEventStreams
+    && (activeStreamsByUser.get(targetUserId)?.size ?? 0) < maxEventStreamsPerUser
+  const registerStream = (targetUserId: string, close: () => void) => {
+    activeStreams.add(close)
+    let userStreams = activeStreamsByUser.get(targetUserId)
+    if (!userStreams) {
+      userStreams = new Set()
+      activeStreamsByUser.set(targetUserId, userStreams)
+    }
+    userStreams.add(close)
+  }
+  const unregisterStream = (targetUserId: string, close: () => void) => {
+    const removed = activeStreams.delete(close)
+    const userStreams = activeStreamsByUser.get(targetUserId)
+    if (userStreams) {
+      userStreams.delete(close)
+      if (userStreams.size === 0) activeStreamsByUser.delete(targetUserId)
+    }
+    return removed
+  }
+  const notify = (targetUserId: string, resource: string) => {
+    const userListeners = listenersByUser.get(targetUserId)
+    if (!userListeners) return
+    for (const listener of userListeners) listener(resource)
   }
   const closeEventStreams = () => {
     stopping = true
@@ -108,8 +265,11 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
   const ipWindows = new Map<string, IpWindow>()
   let nextSweep = 0
 
-  function protect(surface: Surface, token?: string): MiddlewareHandler<Env> {
-    const expected = token ? digest(`Bearer ${token}`) : undefined
+  function protect(surface: Surface, token?: string, extraAuth: ExtraApiToken[] = []): MiddlewareHandler<Env> {
+    const expectedEntries = [
+      ...(token ? [{ userId: user, expected: digest(`Bearer ${token}`) }] : []),
+      ...extraAuth.map(entry => ({ userId: entry.userId, expected: digest(`Bearer ${entry.token}`) })),
+    ]
     return async (c, next) => {
       const forwarded = config.trustProxy ? c.req.header('X-Real-IP') : undefined
       const peer = c.env?.incoming.socket.remoteAddress
@@ -130,17 +290,31 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
       }
       if (window.requests >= requestsPerWindow || window.failures[surface] >= failuresPerWindow) return throttled(window.expires)
       window.requests++
-      const authorization = c.req.header('Authorization') ?? ''
-      if (!(surface === 'api' && config.apiAuthDisabled) && (!expected || !timingSafeEqual(digest(authorization), expected))) {
+      if (surface === 'api' && config.apiAuthDisabled) {
+        window.failures[surface] = 0
+        c.set('userId', user)
+        await next()
+        return
+      }
+      const presented = digest(c.req.header('Authorization') ?? '')
+      let matchedUserId: string | undefined
+      for (const entry of expectedEntries) {
+        if (timingSafeEqual(presented, entry.expected)) {
+          matchedUserId = entry.userId
+        }
+      }
+      if (!matchedUserId) {
         window.failures[surface]++
         return c.json({ error: 'Unauthorized' }, 401)
       }
       window.failures[surface] = 0
+      c.set('userId', matchedUserId)
       await next()
     }
   }
 
-  const protectApi = protect('api', config.token)
+  const protectApi = protect('api', config.token, extraTokens)
+  const protectMcp = protect('mcp', config.mcpToken, extraMcpTokens)
   const preflights = new Set<string>()
   function api<P extends string>(method: string, path: P, handler: Handler<Env, P>) {
     app.on(method, path, protectApi, limitBody, handler)
@@ -159,22 +333,23 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
     db.prepare('SELECT 1').get()
     return c.json({ ok: true })
   })
-  app.all('/mcp', protect('mcp', config.mcpToken), limitBody, async c => {
-    if (c.req.method === 'GET' && (stopping || activeStreams.size >= maxEventStreams)) return streamUnavailable(c)
-    const server = createMcpServer(db, user, config.timeZone ?? 'Asia/Shanghai', config.mcpReadOnly ?? true, notify)
+  app.all('/mcp', protectMcp, limitBody, async c => {
+    const mcpUserId = c.get('userId')
+    if (c.req.method === 'GET' && !canOpenStream(mcpUserId)) return streamUnavailable(c)
+    const server = createMcpServer(db, mcpUserId, config.timeZone ?? 'Asia/Shanghai', config.mcpReadOnly ?? true, resource => notify(mcpUserId, resource))
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
     await server.connect(transport)
     const response = await transport.handleRequest(c.req.raw)
     if (!response.body || !response.headers.get('Content-Type')?.startsWith('text/event-stream')) return response
-    if (stopping || activeStreams.size >= maxEventStreams) {
+    if (!canOpenStream(mcpUserId)) {
       await server.close()
       return streamUnavailable(c)
     }
     const reader = response.body.getReader()
     const close = () => {
-      if (activeStreams.delete(close)) void server.close().catch(console.error)
+      if (unregisterStream(mcpUserId, close)) void server.close().catch(console.error)
     }
-    activeStreams.add(close)
+    registerStream(mcpUserId, close)
     return new Response(new ReadableStream({
       async pull(controller) {
         try {
@@ -188,10 +363,11 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
   })
 
   api('GET', '/api/events', c => {
+    const userId = c.get('userId')
     const type = c.req.query('transport') === 'fetch' ? 'text/plain; charset=utf-8' : 'text/event-stream'
     const headers = { 'Content-Type': type, 'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no' }
     if (c.req.method === 'HEAD') return c.newResponse(null, 200, headers)
-    if (stopping || activeStreams.size >= maxEventStreams) return streamUnavailable(c)
+    if (!canOpenStream(userId)) return streamUnavailable(c)
     const encoder = new TextEncoder()
     const pending = new Set<string>()
     let controller: ReadableStreamDefaultController<Uint8Array>
@@ -209,8 +385,12 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
       if ((controller.desiredSize ?? 0) > 0) write(': heartbeat\n\n')
     }, 15_000)
     const cleanup = () => {
-      activeStreams.delete(close)
-      listeners.delete(send)
+      unregisterStream(userId, close)
+      const userListeners = listenersByUser.get(userId)
+      if (userListeners) {
+        userListeners.delete(send)
+        if (userListeners.size === 0) listenersByUser.delete(userId)
+      }
       signal.removeEventListener('abort', close)
       clearInterval(heartbeat)
     }
@@ -228,8 +408,13 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
       pull: flush,
       cancel: cleanup,
     }, { highWaterMark: 2 })
-    listeners.add(send)
-    activeStreams.add(close)
+    let userListeners = listenersByUser.get(userId)
+    if (!userListeners) {
+      userListeners = new Set()
+      listenersByUser.set(userId, userListeners)
+    }
+    userListeners.add(send)
+    registerStream(userId, close)
     signal.addEventListener('abort', close, { once: true })
     if (signal.aborted) close()
     return c.newResponse(body, 200, headers)
@@ -237,75 +422,105 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
 
   api('GET', '/api/context', c => c.json({ today: today(config.timeZone), time_zone: config.timeZone ?? 'Asia/Shanghai' }))
   api('GET', '/api/entries', c => {
+    const userId = c.get('userId')
     const status = c.req.query('status')
-    const result = entries.list(user, c.req.query('scope') as Scope, c.req.query('scope_key') ?? '', c.req.query('include_children') === 'true').filter(entry => !status || entry.status === status)
+    const result = entries.list(userId, c.req.query('scope') as Scope, c.req.query('scope_key') ?? '', c.req.query('include_children') === 'true').filter(entry => !status || entry.status === status)
     if (c.req.query('include_subentries') === 'true') {
-      return c.json(result.map(entry => ({ ...entry, children: entries.children(user, entry.id) })))
+      return c.json(result.map(entry => ({ ...entry, children: entries.children(userId, entry.id) })))
     }
     return c.json(result)
   })
   api('GET', '/api/badges', c => {
+    const userId = c.get('userId')
     const defaults = scopeKeys(today(config.timeZone))
     const keys = Object.fromEntries(Object.entries(defaults).map(([scope, key]) => [scope, c.req.query(scope) ?? key])) as Record<Scope, string>
     for (const [scope, key] of Object.entries(keys)) entries.validateScope(scope, key)
-    return c.json(entries.badges(user, keys))
+    return c.json(entries.badges(userId, keys))
   })
-  api('GET', '/api/entries/:id', c => c.json(entries.getDetail(user, c.req.param('id'))))
-  api('POST', '/api/entries', async c => { const item = entries.create(user, await jsonObject(c)); notify('entries'); return c.json(item, 201) })
-  api('PATCH', '/api/entries/:id', async c => { const item = entries.update(user, c.req.param('id'), await jsonObject(c)); notify('entries'); return c.json(item) })
+  api('GET', '/api/entries/:id', c => c.json(entries.getDetail(c.get('userId'), c.req.param('id'))))
+  api('POST', '/api/entries', async c => {
+    const userId = c.get('userId')
+    const item = entries.create(userId, await jsonObject(c))
+    notify(userId, 'entries')
+    return c.json(item, 201)
+  })
+  api('PATCH', '/api/entries/:id', async c => {
+    const userId = c.get('userId')
+    const item = entries.update(userId, c.req.param('id'), await jsonObject(c))
+    notify(userId, 'entries')
+    return c.json(item)
+  })
   api('DELETE', '/api/entries/:id', c => {
+    const userId = c.get('userId')
     const cascadeParam = c.req.query('cascade')
     if (cascadeParam !== undefined && cascadeParam !== 'true' && cascadeParam !== 'false') {
       throw new DomainError(400, 'Invalid cascade flag')
     }
-    const item = entries.deleteEntry(user, c.req.param('id'), cascadeParam === 'true')
-    notify('entries')
+    const item = entries.deleteEntry(userId, c.req.param('id'), cascadeParam === 'true')
+    notify(userId, 'entries')
     return c.json(item)
   })
   api('POST', '/api/entries/:id/move', async c => {
+    const userId = c.get('userId')
     const body = await jsonObject(c)
-    const { item, changed } = entries.moveEntry(user, c.req.param('id'), body)
-    if (changed) notify('entries')
+    const { item, changed } = entries.moveEntry(userId, c.req.param('id'), body)
+    if (changed) notify(userId, 'entries')
     return c.json(item)
   })
   api('POST', '/api/entries/:id/migrate', async c => {
+    const userId = c.get('userId')
     const body = await jsonObject(c)
     if (body.reassign !== undefined && typeof body.reassign !== 'boolean') {
       throw new DomainError(400, 'Invalid reassign flag')
     }
-    const item = entries.migrate(user, c.req.param('id'), body.scope, body.scope_key, body.reassign ?? false)
-    notify('entries')
+    const item = entries.migrate(userId, c.req.param('id'), body.scope, body.scope_key, body.reassign ?? false)
+    notify(userId, 'entries')
     return c.json(item, 201)
   })
-  api('GET', '/api/focus/:date', c => c.json(focus.get(user, c.req.param('date'))))
+  api('GET', '/api/focus/:date', c => c.json(focus.get(c.get('userId'), c.req.param('date'))))
   api('PUT', '/api/focus/:date', async c => {
+    const userId = c.get('userId')
     const body = await jsonObject(c)
-    const result = focus.set(user, c.req.param('date'), body.content, body.base_version)
-    notify('daily_focus')
+    const result = focus.set(userId, c.req.param('date'), body.content, body.base_version)
+    notify(userId, 'daily_focus')
     return c.json(result)
   })
-  api('GET', '/api/habits', c => c.json(habits.list(user, c.req.query('date'), c.req.query('includePaused') === '1')))
-  api('POST', '/api/habits', async c => { const habit = habits.create(user, await jsonObject(c)); notify('habits'); return c.json(habit, 201) })
-  api('PATCH', '/api/habits/:id', async c => { const habit = habits.update(user, c.req.param('id'), await jsonObject(c)); notify('habits'); return c.json(habit) })
+  api('GET', '/api/habits', c => c.json(habits.list(c.get('userId'), c.req.query('date'), c.req.query('includePaused') === '1')))
+  api('POST', '/api/habits', async c => {
+    const userId = c.get('userId')
+    const habit = habits.create(userId, await jsonObject(c))
+    notify(userId, 'habits')
+    return c.json(habit, 201)
+  })
+  api('PATCH', '/api/habits/:id', async c => {
+    const userId = c.get('userId')
+    const habit = habits.update(userId, c.req.param('id'), await jsonObject(c))
+    notify(userId, 'habits')
+    return c.json(habit)
+  })
   api('DELETE', '/api/habits/:id', c => {
-    habits.delete(user, c.req.param('id'))
-    notify('habits')
+    const userId = c.get('userId')
+    habits.delete(userId, c.req.param('id'))
+    notify(userId, 'habits')
     return c.body(null, 204)
   })
   api('PUT', '/api/habits/:id/logs/:date', async c => {
+    const userId = c.get('userId')
     const body = await jsonObject(c)
-    const log = habits.log(user, c.req.param('id'), c.req.param('date'), body.count)
-    notify('habit_logs')
+    const log = habits.log(userId, c.req.param('id'), c.req.param('date'), body.count)
+    notify(userId, 'habit_logs')
     return c.json(log)
   })
-  api('GET', '/api/habits/:id/heatmap', c => c.json(habits.heatmap(user, c.req.param('id'), Number(c.req.query('days') ?? 365))))
+  api('GET', '/api/habits/:id/heatmap', c => c.json(habits.heatmap(c.get('userId'), c.req.param('id'), Number(c.req.query('days') ?? 365))))
   api('GET', '/api/app/update', c => {
-    const latest = releases.getLatest()
+    const channel = parseReleaseChannel(c.req.query('channel'))
+    const latest = releases.getLatest(channel)
     if (!latest) return c.json({ available: false })
     return c.json({ available: true, ...latest })
   })
   api('GET', '/api/app/update/apk', c => {
-    const asset = releases.openApk(c.req.query('sha256'))
+    const channel = parseReleaseChannel(c.req.query('channel'))
+    const asset = releases.openApk(c.req.query('sha256'), channel)
     if (!asset) return c.json({ error: 'No release available' }, 404)
     return c.newResponse(asset.stream, 200, {
       'Content-Type': 'application/vnd.android.package-archive',
@@ -329,6 +544,7 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
         notes: c.req.header('X-App-Notes'),
         notesEncoding: c.req.header('X-App-Notes-Encoding'),
         contentLength: c.req.header('Content-Length'),
+        channel: c.req.header('X-App-Channel'),
       })
       return c.json({ available: true, ...published }, 201)
     },

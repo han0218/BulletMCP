@@ -6,10 +6,20 @@ import { pipeline } from 'node:stream/promises'
 import { DomainError } from './entries.ts'
 
 export const MAX_APK_BYTES = 200 * 1024 * 1024
+export const RELEASE_CHANNELS = ['beta', 'stable'] as const
+export type ReleaseChannel = (typeof RELEASE_CHANNELS)[number]
+export const DEFAULT_RELEASE_CHANNEL: ReleaseChannel = 'beta'
 const MAX_RETAINED_APKS = 2
 const LATEST_FILE = 'latest.json'
 const VERSION_PATTERN = /^[0-9A-Za-z._+-]{1,64}$/
 const SHA256_PATTERN = /^[0-9a-f]{64}$/
+
+export function parseReleaseChannel(value: string | undefined): ReleaseChannel {
+  if (value === undefined || value.trim() === '') return DEFAULT_RELEASE_CHANNEL
+  const normalized = value.trim().toLowerCase()
+  if (normalized === 'beta' || normalized === 'stable') return normalized
+  throw new DomainError(400, 'Invalid release channel; expected "beta" or "stable"')
+}
 
 export type WriteStreamFactory = (path: string) => Writable
 
@@ -36,6 +46,7 @@ export type PublishMetadata = {
   notes?: string
   notesEncoding?: string
   contentLength?: string
+  channel?: string
 }
 
 function safeFileName(value: unknown): string | null {
@@ -131,8 +142,12 @@ export class Releases {
     this.writeStreamFactory = writeStreamFactory
   }
 
-  private resolveStoredFile(entry: StoredRelease): { stored: StoredRelease, apkPath: string, size: number } | null {
-    const apkPath = join(this.dir, entry.fileName)
+  private channelDir(channel: ReleaseChannel): string {
+    return join(this.dir, channel)
+  }
+
+  private resolveStoredFile(dir: string, entry: StoredRelease): { stored: StoredRelease, apkPath: string, size: number } | null {
+    const apkPath = join(dir, entry.fileName)
     try {
       const stats = statSync(apkPath)
       if (!stats.isFile() || stats.size <= 0) return null
@@ -149,10 +164,10 @@ export class Releases {
     }
   }
 
-  private readRetained(): { stored: StoredRelease, apkPath: string, size: number }[] {
+  private readRetainedFromDir(dir: string): { stored: StoredRelease, apkPath: string, size: number }[] {
     let raw: string
     try {
-      raw = readFileSync(join(this.dir, LATEST_FILE), 'utf8')
+      raw = readFileSync(join(dir, LATEST_FILE), 'utf8')
     } catch {
       return []
     }
@@ -164,7 +179,7 @@ export class Releases {
     }
     const latest = parseStoredRelease(parsed)
     if (!latest) return []
-    const resolvedLatest = this.resolveStoredFile(latest)
+    const resolvedLatest = this.resolveStoredFile(dir, latest)
     if (!resolvedLatest) return []
 
     const results = [resolvedLatest]
@@ -175,20 +190,27 @@ export class Releases {
         const candidate = parseStoredRelease(item)
         if (!candidate || seenFiles.has(candidate.fileName)) continue
         seenFiles.add(candidate.fileName)
-        const resolved = this.resolveStoredFile(candidate)
+        const resolved = this.resolveStoredFile(dir, candidate)
         if (resolved) results.push(resolved)
       }
     }
     return results
   }
 
-  getLatest(): ReleaseInfo | null {
-    const [latest] = this.readRetained()
+  private readRetained(channel: ReleaseChannel): { stored: StoredRelease, apkPath: string, size: number }[] {
+    const channelResults = this.readRetainedFromDir(this.channelDir(channel))
+    if (channelResults.length > 0 || channel !== DEFAULT_RELEASE_CHANNEL) return channelResults
+    // Backward compatibility: serve legacy root latest.json for beta until a beta package is published.
+    return this.readRetainedFromDir(this.dir)
+  }
+
+  getLatest(channel: ReleaseChannel = DEFAULT_RELEASE_CHANNEL): ReleaseInfo | null {
+    const [latest] = this.readRetained(channel)
     return latest ? toPublicRelease(latest.stored) : null
   }
 
-  openApk(expectedSha256?: string): { info: ReleaseInfo, size: number, stream: ReadableStream<Uint8Array> } | null {
-    const retained = this.readRetained()
+  openApk(expectedSha256?: string, channel: ReleaseChannel = DEFAULT_RELEASE_CHANNEL): { info: ReleaseInfo, size: number, stream: ReadableStream<Uint8Array> } | null {
+    const retained = this.readRetained(channel)
     if (retained.length === 0) return null
 
     let target = retained[0]
@@ -217,11 +239,12 @@ export class Releases {
     }
   }
 
-  openLatestApk(): { info: ReleaseInfo, size: number, stream: ReadableStream<Uint8Array> } | null {
-    return this.openApk()
+  openLatestApk(channel: ReleaseChannel = DEFAULT_RELEASE_CHANNEL): { info: ReleaseInfo, size: number, stream: ReadableStream<Uint8Array> } | null {
+    return this.openApk(undefined, channel)
   }
 
   publish(body: ReadableStream<Uint8Array> | null, meta: PublishMetadata): Promise<ReleaseInfo> {
+    const channel = parseReleaseChannel(meta.channel)
     const version = (meta.version ?? '').trim()
     if (!VERSION_PATTERN.test(version)) {
       throw new DomainError(400, 'Valid X-App-Version header is required')
@@ -255,23 +278,24 @@ export class Releases {
       throw new DomainError(400, 'APK body is required')
     }
 
-    const task = this.publishQueue.catch(() => undefined).then(() => this.writeRelease(body, { version, versionCode, notes }))
+    const task = this.publishQueue.catch(() => undefined).then(() => this.writeRelease(body, { channel, version, versionCode, notes }))
     this.publishQueue = task.catch(() => undefined)
     return task
   }
 
   private async writeRelease(
     body: ReadableStream<Uint8Array>,
-    meta: { version: string, versionCode: number, notes: string },
+    meta: { channel: ReleaseChannel, version: string, versionCode: number, notes: string },
   ): Promise<ReleaseInfo> {
-    mkdirSync(this.dir, { recursive: true })
+    const targetDir = this.channelDir(meta.channel)
+    mkdirSync(targetDir, { recursive: true })
     const safeVersion = meta.version.replace(/[^0-9A-Za-z._-]/g, '_')
     const unique = `${Date.now()}-${randomUUID().slice(0, 8)}`
     const finalFileName = `bullet-${safeVersion}-${meta.versionCode}-${unique}.apk`
-    const finalApkPath = join(this.dir, finalFileName)
-    const tmpApkPath = join(this.dir, `.${finalFileName}.tmp`)
-    const tmpMetaPath = join(this.dir, `.${LATEST_FILE}.${unique}.tmp`)
-    const latestPath = join(this.dir, LATEST_FILE)
+    const finalApkPath = join(targetDir, finalFileName)
+    const tmpApkPath = join(targetDir, `.${finalFileName}.tmp`)
+    const tmpMetaPath = join(targetDir, `.${LATEST_FILE}.${unique}.tmp`)
+    const latestPath = join(targetDir, LATEST_FILE)
 
     const hash = createHash('sha256')
     const writer = this.writeStreamFactory(tmpApkPath)
@@ -315,7 +339,7 @@ export class Releases {
         fileName: finalFileName,
       }
 
-      const previousRetained = this.readRetained().map(item => item.stored)
+      const previousRetained = this.readRetainedFromDir(targetDir).map(item => item.stored)
       const retained: StoredRelease[] = [stored]
       for (const prev of previousRetained) {
         if (retained.length >= MAX_RETAINED_APKS) break
@@ -327,7 +351,7 @@ export class Releases {
       renameSync(tmpApkPath, finalApkPath)
       writeFileSync(tmpMetaPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8')
       renameSync(tmpMetaPath, latestPath)
-      this.pruneOldApks(new Set(retained.map(item => item.fileName)))
+      this.pruneOldApks(targetDir, new Set(retained.map(item => item.fileName)))
       return toPublicRelease(stored)
     } catch (error) {
       await waitClosed(writer)
@@ -338,16 +362,16 @@ export class Releases {
     }
   }
 
-  private pruneOldApks(keepFileNames: Set<string>) {
+  private pruneOldApks(dir: string, keepFileNames: Set<string>) {
     let entries: string[]
     try {
-      entries = readdirSync(this.dir)
+      entries = readdirSync(dir)
     } catch {
       return
     }
     for (const name of entries) {
       if (name.endsWith('.apk') && !keepFileNames.has(name)) {
-        unlinkQuietly(join(this.dir, name))
+        unlinkQuietly(join(dir, name))
       }
     }
   }

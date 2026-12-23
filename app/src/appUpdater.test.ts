@@ -5,6 +5,7 @@ import {
   downloadAndInstallUpdate,
   formatBytes,
   getLocalAppVersion,
+  getUpdateChannel,
   isAndroidUpdaterSupported,
   setAppUpdaterPluginForTests,
   type AppUpdaterNativePlugin,
@@ -19,6 +20,7 @@ afterEach(() => {
   setAppUpdaterPluginForTests(null)
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
 })
 
 describe('appUpdater', () => {
@@ -128,7 +130,7 @@ describe('appUpdater', () => {
 
     expect(result).toEqual({ status: 'permission_required' })
     expect(downloadAndInstall).toHaveBeenCalledWith({
-      url: `https://bullet.example.com/api/app/update/apk?sha256=${'c'.repeat(64)}`,
+      url: `https://bullet.example.com/api/app/update/apk?sha256=${'c'.repeat(64)}&channel=beta`,
       token: 'my-token',
       expectedSha256: 'c'.repeat(64),
       expectedSize: 1024,
@@ -140,5 +142,47 @@ describe('appUpdater', () => {
     ])
     expect(remove).toHaveBeenCalledTimes(1)
     expect(formatBytes(10_485_760)).toBe('10.0 MB')
+  })
+
+  it('resolves update channel from VITE_UPDATE_CHANNEL and passes ?channel= to check and download', async () => {
+    expect(getUpdateChannel(undefined)).toBe('beta')
+    expect(getUpdateChannel('')).toBe('beta')
+    expect(getUpdateChannel('unknown')).toBe('beta')
+    expect(getUpdateChannel('beta')).toBe('beta')
+    expect(getUpdateChannel('stable')).toBe('stable')
+    expect(getUpdateChannel(' STABLE ')).toBe('stable')
+
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true)
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android')
+    vi.stubEnv('VITE_UPDATE_CHANNEL', 'stable')
+
+    const downloadAndInstall = vi.fn(async () => ({ status: 'installing' as const }))
+    setAppUpdaterPluginForTests({
+      getAppVersion: vi.fn(async () => ({ versionName: '1.4.0', versionCode: 7 })),
+      downloadAndInstall,
+      addListener: vi.fn(async () => ({ remove: vi.fn(async () => {}) })),
+    })
+
+    const fetchMock = vi.fn(async () => json({ available: false }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const api = new Api({ url: 'https://bullet.example.com/', token: 'tok' })
+    await checkForAppUpdate(api)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect((fetchMock.mock.calls[0] as unknown as [string])[0]).toBe('https://bullet.example.com/api/app/update?channel=stable')
+
+    await downloadAndInstallUpdate(api, { version: '1.5.0', sha256: 'd'.repeat(64), size: 2048 })
+    expect(downloadAndInstall).toHaveBeenCalledWith({
+      url: `https://bullet.example.com/api/app/update/apk?sha256=${'d'.repeat(64)}&channel=stable`,
+      token: 'tok',
+      expectedSha256: 'd'.repeat(64),
+      expectedSize: 2048,
+      version: '1.5.0',
+    })
+
+    // Explicit channel override works regardless of env var
+    fetchMock.mockClear()
+    await checkForAppUpdate(api, 'beta')
+    expect((fetchMock.mock.calls[0] as unknown as [string])[0]).toBe('https://bullet.example.com/api/app/update?channel=beta')
   })
 })

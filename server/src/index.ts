@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
-import { createApp } from './app.ts'
+import { createApp, parseExtraTokens, validatePrimaryTokens } from './app.ts'
 import { openDatabase } from './database.ts'
 
 const path = process.env.DATABASE_PATH ?? './data/journal.sqlite'
@@ -12,15 +12,35 @@ const userId = process.env.USER_ID
 const mcpToken = process.env.MCP_TOKEN
 if (process.env.NODE_ENV === 'production' && apiAuthDisabled) throw new Error('API_AUTH_DISABLED=true is forbidden in production')
 if ((!token && !apiAuthDisabled) || !userId || !mcpToken) throw new Error('API_TOKEN (unless API_AUTH_DISABLED=true), MCP_TOKEN and USER_ID must be configured')
+const releaseUploadToken = process.env.RELEASE_UPLOAD_TOKEN ?? ''
+validatePrimaryTokens([
+  ['API_TOKEN', token],
+  ['MCP_TOKEN', mcpToken],
+  ['RELEASE_UPLOAD_TOKEN', releaseUploadToken],
+])
+const extraApiTokens = parseExtraTokens(
+  process.env.EXTRA_API_TOKENS,
+  userId,
+  token,
+  [mcpToken, releaseUploadToken],
+  'EXTRA_API_TOKENS',
+)
+const extraMcpTokens = parseExtraTokens(
+  process.env.EXTRA_MCP_TOKENS,
+  userId,
+  mcpToken,
+  [token, releaseUploadToken, ...extraApiTokens.map(entry => entry.token)],
+  'EXTRA_MCP_TOKENS',
+)
 mkdirSync(dirname(path), { recursive: true })
 const db = openDatabase(path)
 const app = createApp(db, {
-  token, userId, apiAuthDisabled, timeZone: process.env.USER_TIMEZONE, mcpToken,
+  token, userId, extraApiTokens, extraMcpTokens, apiAuthDisabled, timeZone: process.env.USER_TIMEZONE, mcpToken,
   mcpReadOnly: process.env.MCP_READ_ONLY !== 'false',
   corsOrigins: process.env.CORS_ORIGINS?.split(',').map(origin => origin.trim()).filter(Boolean),
   trustProxy: process.env.TRUST_PROXY === 'true',
   releasesDir: process.env.RELEASES_DIR ?? '/data/releases',
-  releaseUploadToken: process.env.RELEASE_UPLOAD_TOKEN ?? '',
+  releaseUploadToken,
 })
 app.get('*', serveStatic({ root: './public' }))
 app.get('*', serveStatic({ path: './public/index.html' }))

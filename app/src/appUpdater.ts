@@ -86,11 +86,22 @@ export function isUpdateAvailable(
   return remote.available === true && Number.isFinite(remote.versionCode) && remote.versionCode > local.versionCode
 }
 
-export async function checkForAppUpdate(api: Api): Promise<UpdateCheckResult> {
+export type UpdateChannel = 'beta' | 'stable'
+
+export function getUpdateChannel(raw: unknown = import.meta.env.VITE_UPDATE_CHANNEL): UpdateChannel {
+  const normalized = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  return normalized === 'stable' ? 'stable' : 'beta'
+}
+
+export async function checkForAppUpdate(
+  api: Api,
+  channel: UpdateChannel = getUpdateChannel(),
+): Promise<UpdateCheckResult> {
   if (!isAndroidUpdaterSupported()) return { status: 'unsupported' }
   const local = await getLocalAppVersion()
   if (!local) return { status: 'unsupported' }
-  const remote = await api.request<RemoteUpdateResponse>('/api/app/update')
+  const params = new URLSearchParams({ channel })
+  const remote = await api.request<RemoteUpdateResponse>(`/api/app/update?${params.toString()}`)
   if (isUpdateAvailable(remote, local)) {
     return {
       status: 'available',
@@ -114,6 +125,7 @@ export async function downloadAndInstallUpdate(
   api: Api,
   update: Pick<AvailableUpdate, 'sha256' | 'version'> & { size?: number },
   onProgress?: (progress: DownloadProgress) => void,
+  channel: UpdateChannel = getUpdateChannel(),
 ): Promise<InstallResult> {
   if (!isAndroidUpdaterSupported()) {
     throw new Error('In-app updates are only supported on Android')
@@ -130,7 +142,7 @@ export async function downloadAndInstallUpdate(
   }
   try {
     const baseUrl = api.connection.url.replace(/\/$/, '')
-    const params = new URLSearchParams({ sha256: update.sha256 })
+    const params = new URLSearchParams({ sha256: update.sha256, channel })
     return await activePlugin.downloadAndInstall({
       url: `${baseUrl}/api/app/update/apk?${params.toString()}`,
       ...(api.connection.token ? { token: api.connection.token } : {}),

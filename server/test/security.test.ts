@@ -75,24 +75,46 @@ test('rate limiting tracks IPs, repeated authentication failures and request vol
   assert.equal((await proxied.request('/api/context', { headers: { ...auth, 'X-Real-IP': '192.0.2.2' } })).status, 200)
 })
 
-test('event stream slots are bounded and released on disconnect and shutdown', async t => {
+test('event stream slots are bounded per user and globally, and released on disconnect and shutdown', async t => {
   const db = openDatabase(':memory:')
-  const app = createApp(db, { token: 'api', userId: 'u' })
+  const aliceToken = 'alice-api-token-123456'
+  const bobToken = 'bob-api-token-98765432'
+  const app = createApp(db, {
+    token: 'api-primary-token-001',
+    userId: 'u',
+    extraApiTokens: [
+      { userId: 'alice', token: aliceToken },
+      { userId: 'bob', token: bobToken },
+    ],
+  })
   t.after(() => { app.closeEventStreams(); db.close() })
-  const headers = { authorization: 'Bearer api' }
+  const ownerHeaders = { authorization: 'Bearer api-primary-token-001' }
+  const aliceHeaders = { authorization: `Bearer ${aliceToken}` }
+  const bobHeaders = { authorization: `Bearer ${bobToken}` }
   for (let i = 0; i < 16; i++) {
-    assert.equal((await app.request('/api/events', { method: 'HEAD', headers })).status, 200)
+    assert.equal((await app.request('/api/events', { method: 'HEAD', headers: ownerHeaders })).status, 200)
   }
 
   const streams = []
-  for (let i = 0; i < 15; i++) {
-    const response = await app.request('/api/events', { headers })
+  for (let i = 0; i < 5; i++) {
+    const response = await app.request('/api/events', { headers: ownerHeaders })
     assert.equal(response.status, 200)
     streams.push(response.body!)
   }
-  assert.equal((await app.request('/api/events', { headers })).status, 429)
+  // Per-user cap reached for owner, but other users remain unblocked
+  assert.equal((await app.request('/api/events', { headers: ownerHeaders })).status, 429)
+  for (const headers of [aliceHeaders, bobHeaders]) {
+    for (let i = 0; i < 5; i++) {
+      const response = await app.request('/api/events', { headers })
+      assert.equal(response.status, 200)
+      streams.push(response.body!)
+    }
+    assert.equal((await app.request('/api/events', { headers })).status, 429)
+  }
+  // Global cap (15) reached; freeing one bob slot allows a replacement for bob
   await streams.pop()!.cancel()
-  const replacement = await app.request('/api/events?transport=fetch', { headers })
+  assert.equal((await app.request('/api/events', { headers: ownerHeaders })).status, 429)
+  const replacement = await app.request('/api/events?transport=fetch', { headers: bobHeaders })
   assert.equal(replacement.status, 200)
   app.closeEventStreams()
   await Promise.all([...streams, replacement.body!].map(async body => {
@@ -101,5 +123,5 @@ test('event stream slots are bounded and released on disconnect and shutdown', a
     assert.equal((await reader.read()).done, false)
     assert.equal((await reader.read()).done, true)
   }))
-  assert.equal((await app.request('/api/events', { headers })).status, 503)
+  assert.equal((await app.request('/api/events', { headers: ownerHeaders })).status, 503)
 })

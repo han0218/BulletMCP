@@ -461,8 +461,8 @@ export class Entries {
             WHERE e.user_id = ? AND e.archived = 0 AND e.deleted_at IS NULL
         )
         UPDATE entries SET scope = ?, scope_key = ?, sort_order = CASE WHEN id = ? THEN ? ELSE sort_order END,
-          version = version + 1, updated_at = ? WHERE id IN descendants
-      `).run(id, user, entry.version, user, scope, key, id, nextOrder, now)
+          version = version + 1, updated_at = ? WHERE user_id = ? AND id IN descendants
+      `).run(id, user, entry.version, user, scope, key, id, nextOrder, now, user)
       const normalizeRows = (rows: Entry[], skipId?: string) => {
         for (const [index, row] of rows.entries()) {
           if (row.id === skipId || row.sort_order === index) continue
@@ -659,8 +659,8 @@ export class Entries {
               WHERE e.user_id = ? AND e.archived = 0 AND e.deleted_at IS NULL
           )
           UPDATE entries SET scope = ?, scope_key = ?, version = version + 1, updated_at = ?
-          WHERE id IN descendants
-        `).run(target.id, user, user, scope, key, now)
+          WHERE user_id = ? AND id IN descendants
+        `).run(target.id, user, user, scope, key, now, user)
         resultId = String(target.id)
       } else {
         const destination = randomUUID()

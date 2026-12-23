@@ -27,7 +27,9 @@ Connect to `/mcp` over Streamable HTTP with a separate `MCP_TOKEN`. All 12 tools
 
 Set `MCP_READ_ONLY=false` and recreate the service to allow writes. Retry the same operation with the same optional `idempotency_key` to replay its successful result. Tool calls leave an audit trail in `mcp_audit_logs`. See the [Codex, Antigravity and JSON client guide](docs/MCP_SETUP.md).
 
-## Using the journal · v1.4.0
+For multi-user deployments, configure optional `EXTRA_API_TOKENS` (REST API, SSE, and app updates) and `EXTRA_MCP_TOKENS` (`/mcp` only) using `user_id:token` pairs separated by commas. Each user’s journal data, event stream quota, and MCP tool calls are isolated by `user_id`; all tokens across primary, extra, and release-upload pools must be distinct.
+
+## Using the journal · v1.5.0
 
 - Swipe through **Day / Week / Month / Year**. Each page follows your finger and responds to a quick flick. The warm, near-black theme pairs a paper texture, concentric rounded surfaces and ink-like text. Desktop adds a mini calendar in a three-column layout.
 - Capture tasks, notes and events, and open the detail sheet with automatic saving on edit, blur or close. Collapse children under a parent. Swipe both top-level entries and sub-entries either way for single-tap shortcuts to complete, cancel, restore, delete or move forward.
@@ -58,7 +60,7 @@ Run `docker compose exec -T server node scripts/backup.mjs` for an online `VACUU
 
 [GitHub Actions](https://github.com/han0218/BulletMCP/actions/workflows/build-android-apk.yml) builds `bulletmcp-android-debug.apk` on pushes to `main` that change `app/`, on `v*` tags, or on manual dispatch (and builds a signed `bulletmcp-android-release.apk` if Android keystore secrets are configured). Download the APK from the run’s artifacts. For Android, set `CORS_ORIGINS=http://localhost,https://localhost,capacitor://localhost` and recreate the service. Enter a server URL reachable from your phone.
 
-Self-hosted in-app Android updates are also built in: configure `RELEASE_UPLOAD_TOKEN` on your server and optionally set `ANDROID_KEYSTORE_*`, `RELEASE_UPLOAD_URL`, and `RELEASE_UPLOAD_TOKEN` in your fork’s Actions secrets to publish signed APKs on `v*` tags. The Android app checks `/api/app/update`, verifies SHA-256 and signing certificates before installation, and prompts to update directly in the app.
+Self-hosted in-app Android updates are also built in: configure `RELEASE_UPLOAD_TOKEN` on your server and optionally set `ANDROID_KEYSTORE_*`, `RELEASE_UPLOAD_URL`, and `RELEASE_UPLOAD_TOKEN` in your fork’s Actions secrets to publish signed APKs on `v*` tags to the `stable` channel. The Android app checks `/api/app/update?channel=stable`, verifies SHA-256 and signing certificates before installation, and prompts to update directly in the app.
 
 [MIT](LICENSE) · [Upstream](UPSTREAM.md) · [Credits](app/CREDITS.md)
 
