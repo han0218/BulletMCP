@@ -25,7 +25,7 @@ Connect to `/mcp` over Streamable HTTP with a separate `MCP_TOKEN`. All 12 tools
 - **5 reads** list entries, inspect an entry and its history, read daily focus, list habits and fetch a habit heatmap.
 - **7 writes** create and update entries, change status, move or migrate entries, set daily focus and log habit counts.
 
-Set `MCP_READ_ONLY=false` and recreate the service to allow writes. Retry the same operation with the same optional `idempotency_key` to replay its successful result. Tool calls leave an audit trail in `mcp_audit_logs`. See the [Codex, Antigravity and JSON client guide](docs/MCP_SETUP.md).
+Set `MCP_READ_ONLY=false` and recreate the service to allow writes. Retry the same operation with the same optional `idempotency_key` to replay its successful result. Tool calls leave an audit trail in `mcp_audit_logs`. See the [AI Agent Onboarding & Usage Guide](docs/mcp-agent-guide.md) (also available in [简体中文](docs/mcp-agent-guide.zh-CN.md)) or the legacy [Codex, Antigravity and JSON client quick setup](docs/MCP_SETUP.md).
 
 For multi-user deployments, configure optional `EXTRA_API_TOKENS` (REST API, SSE, and app updates) and `EXTRA_MCP_TOKENS` (`/mcp` only) using `user_id:token` pairs separated by commas. Each user’s journal data, event stream quota, and MCP tool calls are isolated by `user_id`; all tokens across primary, extra, and release-upload pools must be distinct.
 

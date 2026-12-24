@@ -25,7 +25,7 @@
 - **5 个读取工具**可列出条目、查看条目详情与历史、读取每日重点、列出习惯、获取习惯热力图。
 - **7 个写入工具**可新建条目、更新条目、更改状态、移动条目、迁移条目、设置每日重点、记录习惯次数。
 
-需要写入时，将 `MCP_READ_ONLY` 设为 `false` 并重建服务。写入时可传入 `idempotency_key`，用相同参数和键重试即可复用首次成功的结果。工具调用的审计记录保存在 `mcp_audit_logs`。详见 [Codex、Antigravity 与通用 JSON 客户端接入指南](docs/MCP_SETUP.md)。
+需要写入时，将 `MCP_READ_ONLY` 设为 `false` 并重建服务。写入时可传入 `idempotency_key`，用相同参数和键重试即可复用首次成功的结果。工具调用的审计记录保存在 `mcp_audit_logs`。详见 [AI Agent 接入与使用指南](docs/mcp-agent-guide.zh-CN.md)（[English](docs/mcp-agent-guide.md)），亦可参考原版 [Codex、Antigravity 与通用 JSON 客户端速查](docs/MCP_SETUP.md)。
 
 多用户部署时，可选配置 `EXTRA_API_TOKENS`（仅限 REST API、SSE 与应用更新）和 `EXTRA_MCP_TOKENS`（仅限 `/mcp`），格式为逗号分隔的 `user_id:token`。各用户的手帐数据、事件流配额与 MCP 工具调用按 `user_id` 严格隔离，主令牌、扩展令牌及发布令牌之间必须互不重复。
 
