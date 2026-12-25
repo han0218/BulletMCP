@@ -1,3 +1,6 @@
+/// <reference types="node" />
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -629,16 +632,46 @@ it('preserves cross-day drag and drop in Week view', async () => {
   const send = (target: EventTarget, type: string, y: number) => target.dispatchEvent(
     new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1, isPrimary: true, button: 0, clientX: 80, clientY: y, pointerType: 'touch' }),
   )
+  const rawStyleCss = readFileSync(resolve(process.cwd(), 'src/style.css'), 'utf8')
+  const cssStart = rawStyleCss.indexOf('.swipe-viewport .gesture-row {')
+  const cssEnd = rawStyleCss.indexOf('.bottom-nav,', cssStart)
+  expect(cssStart).toBeGreaterThan(-1)
+  expect(cssEnd).toBeGreaterThan(cssStart)
+  const styleEl = document.createElement('style')
+  styleEl.textContent = rawStyleCss
+    .slice(cssStart, cssEnd)
+    .replaceAll('var(--page)', '#101110')
+    .replaceAll('var(--line)', '#2c2d29')
+  document.head.append(styleEl)
   try {
     const sourceRow = container.querySelector<HTMLElement>('[data-entry-id="a"] .gesture-row')!
+    const targetSwipeActions = targetZone.querySelector<HTMLElement>('.swipe-actions-right')!
+    // Before drag: row uses opaque --page background (#101110) to mask swipe actions
+    expect(getComputedStyle(targetRow).backgroundColor).toBe('rgb(16, 17, 16)')
+
     act(() => { send(sourceRow, 'pointerdown', 120); vi.advanceTimersByTime(240) })
     act(() => { send(document, 'pointermove', 340) })
     expect(targetZone.classList.contains('drop-hover')).toBe(true)
     expect(targetZone.querySelector<HTMLElement>('.drop-indicator')?.dataset.dropIndex).toBe('1')
+    // While hovered as drop target: inner rows become transparent and swipe actions stay hidden
+    expect(['transparent', 'rgba(0, 0, 0, 0)']).toContain(getComputedStyle(targetRow).backgroundColor)
+    expect(getComputedStyle(targetSwipeActions).visibility).toBe('hidden')
+
     await act(async () => { send(document, 'pointerup', 340) })
+    expect(targetZone.classList.contains('drop-hover')).toBe(false)
+    // After drag: opaque row background is restored and horizontal swipe still opens normally
+    expect(getComputedStyle(targetRow).backgroundColor).toBe('rgb(16, 17, 16)')
+    await act(async () => {
+      swipePointer(targetRow, 'pointerdown', 0, 0)
+      swipePointer(document as unknown as HTMLElement, 'pointermove', -80, 30)
+      swipePointer(document as unknown as HTMLElement, 'pointerup', -80, 40)
+    })
+    expect(targetRow.parentElement!.dataset.swipeOpen).toBe('right')
+    expect(getComputedStyle(targetSwipeActions).visibility).toBe('visible')
     expect(moves).toEqual([{ id: 'a', body: { scope: 'day', scope_key: nextDay, target_index: 1, base_version: 2 } }])
     expect(targetZone.querySelectorAll('.entry-list > .entry-container')).toHaveLength(2)
   } finally {
+    styleEl.remove()
     if (hitTest) Object.defineProperty(document, 'elementFromPoint', hitTest)
     else Reflect.deleteProperty(document, 'elementFromPoint')
   }
@@ -1848,4 +1881,339 @@ it('debounces rapid consecutive date navigation and reuses short-TTL view cache 
   const day12RequestsAfter = server.requests('/api/entries')
     .filter(([url]) => new URL(url).searchParams.get('scope_key') === '2026-12-12').length
   expect(day12RequestsAfter).toBe(1)
+})
+
+it('enables Today and origin date in MoveForwardModal for a forwarded entry, disables only the active target, and returns to origin on confirm', async () => {
+  const targetDay = '2026-12-15'
+  let list: Entry[] = [
+    { ...entry('open-today', 'Stay Today'), scope: 'day', scope_key: day, status: 'open' },
+    {
+      ...entry('moved-today', 'Moved Away'),
+      scope: 'day',
+      scope_key: day,
+      status: 'scheduled',
+      forwarded_to: { id: 'copy-1', scope: 'day', scope_key: targetDay, status: 'open' },
+    },
+    {
+      ...entry('moved-deleted', 'Deleted Copy'),
+      scope: 'day',
+      scope_key: day,
+      status: 'scheduled',
+      forwarded_to: { id: 'copy-del', scope: 'day', scope_key: '2026-12-16', status: 'deleted' },
+    },
+  ]
+  const calls: { path: string; body: Record<string, unknown> }[] = []
+  serve({
+    route: (url, request) => {
+      if (url.pathname === '/api/entries') return json(list)
+      if (url.pathname.endsWith('/migrate') && request.method === 'POST') {
+        const body = JSON.parse(String(request.body)) as Record<string, unknown>
+        calls.push({ path: url.pathname, body })
+        if (url.pathname === '/api/entries/moved-today/migrate' && body.scope_key === day && body.reassign === true) {
+          list = list.map(item => item.id === 'moved-today'
+            ? { ...item, status: 'open', forwarded_to: undefined, version: item.version + 1 }
+            : item)
+          return json(list.find(item => item.id === 'moved-today'), 201)
+        }
+        return json({ id: 'copy-new' }, 201)
+      }
+    },
+  })
+
+  await act(async () => root.render(<App />))
+
+  // 1. For a normal open entry on Today, Today quick button, Today row, and Choose date for Today are all blocked
+  await swipeMigrate('open-today')
+  expect(container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')[0].disabled).toBe(true)
+  const openTodayItem = container.querySelector<HTMLButtonElement>(`.migrate-item[data-target-key="${day}"]`)!
+  expect(openTodayItem.disabled).toBe(true)
+  expect(openTodayItem.querySelector('.migrate-tag')?.textContent).toBe('Current')
+  const openDateInput = query<HTMLInputElement>('.migrate-custom-date input[type="date"]')
+  await act(async () => { input(openDateInput, day) })
+  expect(calls).toHaveLength(0)
+  expect(query('.migrate-custom-hint').textContent).toContain('Already on this date')
+  await click('Close')
+
+  // 2. For a forwarded entry moved from Today (Dec 11) -> Dec 15:
+  //    - Dec 15 (active copy) is disabled with Current tag (and blocked in Choose date)
+  //    - Today quick button (Dec 11), Dec 11 row in week list, and Choose date for Dec 11 are ENABLED
+  const fold = query<HTMLDetailsElement>('.fold-moved')
+  fold.open = true
+  await swipeMigrate('moved-today')
+  const quickButtons = container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')
+  expect(quickButtons[0].dataset.targetKey).toBe(day)
+  expect(quickButtons[0].disabled).toBe(false)
+  expect(quickButtons[1].dataset.targetKey).toBe('2026-12-16')
+  expect(quickButtons[1].disabled).toBe(false)
+
+  // Current week shown in picker is 2026-W51 (Dec 14 - Dec 20) where Dec 15 is Current & disabled
+  const currentTargetItem = container.querySelector<HTMLButtonElement>(`.migrate-item[data-target-key="${targetDay}"]`)!
+  expect(currentTargetItem.disabled).toBe(true)
+  expect(currentTargetItem.querySelector('.migrate-tag')?.textContent).toBe('Current')
+
+  // Choose date blocks the active forwarded target (Dec 15) without opening confirm modal
+  const movedDateInput = query<HTMLInputElement>('.migrate-custom-date input[type="date"]')
+  await act(async () => { input(movedDateInput, targetDay) })
+  expect(container.querySelector('.reassign-modal')).toBeNull()
+  expect(query('.migrate-custom-hint').textContent).toContain('Already on this date')
+
+  // Choose date allows selecting origin (Dec 11), clears hint, and opens return-to-origin confirm modal
+  await act(async () => { input(movedDateInput, day) })
+  expect(container.querySelector('.migrate-custom-hint')).toBeNull()
+  expect(query('.reassign-modal h2').textContent).toBe('Move back to original date?')
+  await click('Cancel')
+
+  // Navigate to previous week (2026-W50) where origin Dec 11 lives -> enabled with Origin tag + is-today highlight
+  await click('Previous week')
+  const originDayItem = container.querySelector<HTMLButtonElement>(`.migrate-item[data-target-key="${day}"]`)!
+  expect(originDayItem.disabled).toBe(false)
+  expect(originDayItem.classList.contains('is-today')).toBe(true)
+  expect(originDayItem.classList.contains('is-current')).toBe(false)
+  expect(originDayItem.querySelector('.migrate-tag')?.textContent).toBe('Origin')
+
+  // Click Today quick button -> opens return-to-origin confirmation -> Confirm sends reassign: true to origin
+  await act(async () => { quickButtons[0].click() })
+  expect(query('.reassign-modal h2').textContent).toBe('Move back to original date?')
+  expect(query('.reassign-copy').textContent).toContain('Dec 15, 2026')
+  expect(query('.reassign-copy').textContent).toContain('Dec 11, 2026')
+  await click('Confirm')
+  expect(calls).toEqual([{ path: '/api/entries/moved-today/migrate', body: { scope: 'day', scope_key: day, reassign: true } }])
+  expect(container.querySelector('.migrate-modal')).toBeNull()
+  // Restored entry is now back in the active entry list
+  expect(Array.from(container.querySelectorAll('.entry-list > .entry-container .entry-text span')).map(el => el.textContent))
+    .toContain('Moved Away')
+
+  // 3. When forwarded target was deleted, both Today (origin) and the deleted date remain enabled
+  query<HTMLDetailsElement>('.fold-moved').open = true
+  await swipeMigrate('moved-deleted')
+  expect(container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')[0].disabled).toBe(false)
+  const originWhenDeleted = container.querySelector<HTMLButtonElement>(`.migrate-item[data-target-key="${day}"]`)!
+  expect(originWhenDeleted.disabled).toBe(false)
+  await click('Next week')
+  const deletedTargetItem = container.querySelector<HTMLButtonElement>('.migrate-item[data-target-key="2026-12-16"]')!
+  expect(deletedTargetItem.disabled).toBe(false)
+})
+
+it('decouples Detail silent background autosave from the Save button state across edits, manual confirm, re-edits and errors', async () => {
+  vi.useFakeTimers()
+  let current: Entry = { ...entry('decouple1', 'Original'), content_md: 'Start', version: 1 }
+  let failNextPatch = false
+  const patches: Record<string, unknown>[] = []
+  const resolvers: Array<(response: Response) => void> = []
+
+  serve({
+    route: (url, request) => {
+      if (url.pathname === '/api/entries') return json([current])
+      if (url.pathname === '/api/entries/decouple1') {
+        if (!request.method || request.method === 'GET') return json(current)
+        if (request.method === 'PATCH') {
+          const body = JSON.parse(String(request.body)) as Record<string, unknown>
+          patches.push(body)
+          if (failNextPatch) {
+            failNextPatch = false
+            return json({ error: 'Network down' }, 503)
+          }
+          return new Promise<Response>(resolve => {
+            resolvers.push(resolve)
+          })
+        }
+      }
+    },
+  })
+
+  await act(async () => root.render(<App />))
+  await click('Original')
+
+  const saveBtn = () => container.querySelector<HTMLButtonElement>('.modal button.primary')!
+
+  // 1. Freshly opened with no edits -> Save button is dimmed (disabled)
+  expect(saveBtn().textContent).toBe('Save')
+  expect(saveBtn().disabled).toBe(true)
+
+  // 2. Edit title -> Save immediately lights up
+  await act(async () => input(query<HTMLInputElement>('.detail-title'), 'Edited silently'))
+  expect(saveBtn().textContent).toBe('Save')
+  expect(saveBtn().disabled).toBe(false)
+
+  // 3. Background autosave triggers at 600ms -> while in-flight, Save does NOT flash Saving… and stays lit
+  await act(async () => { vi.advanceTimersByTime(600) })
+  expect(patches).toEqual([{ title: 'Edited silently', content_md: 'Start', base_version: 1 }])
+  expect(resolvers).toHaveLength(1)
+  expect(saveBtn().textContent).toBe('Save')
+  expect(saveBtn().disabled).toBe(false)
+
+  // 4. Background autosave completes silently -> draft cleared, but Save does NOT flash Saved and stays lit!
+  current = { ...current, title: 'Edited silently', version: 2 }
+  await act(async () => { resolvers[0](json(current)) })
+  expect(drafts('entry')).toHaveLength(0)
+  expect(saveBtn().textContent).toBe('Save')
+  expect(saveBtn().disabled).toBe(false)
+
+  // 5. Blur autosave also runs silently without altering Save button state or label
+  const editor = query<HTMLTextAreaElement>('.body-editor')
+  await act(async () => {
+    editor.focus()
+    input(editor, 'Body updated on blur')
+    editor.blur()
+  })
+  expect(patches).toHaveLength(2)
+  expect(saveBtn().textContent).toBe('Save')
+  expect(saveBtn().disabled).toBe(false)
+  current = { ...current, content_md: 'Body updated on blur', version: 3 }
+  await act(async () => { resolvers[1](json(current)) })
+  expect(saveBtn().textContent).toBe('Save')
+  expect(saveBtn().disabled).toBe(false)
+
+  // 6. User manually clicks Save -> no redundant PATCH, gives Saved feedback, dims button
+  await act(async () => { saveBtn().click() })
+  expect(patches).toHaveLength(2)
+  expect(saveBtn().textContent).toBe('Saved')
+  expect(saveBtn().disabled).toBe(true)
+
+  await act(async () => { vi.advanceTimersByTime(1800) })
+  expect(saveBtn().textContent).toBe('Save')
+  expect(saveBtn().disabled).toBe(true)
+
+  // 7. Continuing to edit after manual Save lights up Save again
+  await act(async () => input(editor, 'Second wave'))
+  expect(saveBtn().textContent).toBe('Save')
+  expect(saveBtn().disabled).toBe(false)
+
+  // 8. If background autosave fails, Save stays lit and error alert remains visible
+  failNextPatch = true
+  await act(async () => { vi.advanceTimersByTime(600) })
+  expect(patches).toHaveLength(3)
+  expect(query('.modal [role=alert]').textContent).toContain('Unable to save entry')
+  expect(saveBtn().textContent).toBe('Save')
+  expect(saveBtn().disabled).toBe(false)
+
+  // Reverting back to the exact server value when no request is in flight clears the stale error alert
+  await act(async () => input(editor, 'Body updated on blur'))
+  expect(container.querySelector('.modal [role=alert]')).toBeNull()
+  expect(drafts('entry')).toHaveLength(0)
+
+  // Re-edit and trigger another failure to verify manual Save retry clears error and confirms
+  await act(async () => input(editor, 'Second wave'))
+  failNextPatch = true
+  await act(async () => { vi.advanceTimersByTime(600) })
+  expect(patches).toHaveLength(4)
+  expect(query('.modal [role=alert]').textContent).toContain('Unable to save entry')
+  expect(saveBtn().disabled).toBe(false)
+
+  // 9. Clicking Save manually retries the failed save, shows Saving… while in-flight, then dims with Saved
+  await act(async () => { saveBtn().click() })
+  expect(patches).toHaveLength(5)
+  expect(saveBtn().textContent).toBe('Saving…')
+  expect(saveBtn().disabled).toBe(true)
+  current = { ...current, content_md: 'Second wave', version: 4 }
+  await act(async () => { resolvers[2](json(current)) })
+  expect(container.querySelector('.modal [role=alert]')).toBeNull()
+  expect(saveBtn().textContent).toBe('Saved')
+  expect(saveBtn().disabled).toBe(true)
+
+  // 10. Clicking Save while a background autosave is STILL in flight shows Saving…, awaits it without duplicate PATCH, then dims with Saved
+  await act(async () => input(editor, 'In-flight confirm'))
+  expect(saveBtn().textContent).toBe('Save')
+  expect(saveBtn().disabled).toBe(false)
+  await act(async () => { vi.advanceTimersByTime(600) })
+  expect(patches).toHaveLength(6)
+  expect(saveBtn().textContent).toBe('Save')
+  expect(saveBtn().disabled).toBe(false)
+  await act(async () => { saveBtn().click() })
+  expect(patches).toHaveLength(6)
+  expect(saveBtn().textContent).toBe('Saving…')
+  expect(saveBtn().disabled).toBe(true)
+  current = { ...current, content_md: 'In-flight confirm', version: 5 }
+  await act(async () => { resolvers[3](json(current)) })
+  expect(patches).toHaveLength(6)
+  expect(saveBtn().textContent).toBe('Saved')
+  expect(saveBtn().disabled).toBe(true)
+})
+
+it('preserves reverting back to server baseline while an earlier autosave PATCH is still in flight (including blur and manual Save)', async () => {
+  vi.useFakeTimers()
+  let current: Entry = { ...entry('revert1', 'Original'), content_md: '', version: 1 }
+  const patches: Record<string, unknown>[] = []
+  const resolvers: Array<(response: Response) => void> = []
+
+  serve({
+    route: (url, request) => {
+      if (url.pathname === '/api/entries') return json([current])
+      if (url.pathname === '/api/entries/revert1') {
+        if (!request.method || request.method === 'GET') return json(current)
+        if (request.method === 'PATCH') {
+          const body = JSON.parse(String(request.body)) as Record<string, unknown>
+          patches.push(body)
+          return new Promise<Response>(resolve => {
+            resolvers.push(resolve)
+          })
+        }
+      }
+    },
+  })
+
+  await act(async () => root.render(<App />))
+  await click('Original')
+
+  const titleInput = () => query<HTMLInputElement>('.detail-title')
+  const saveBtn = () => container.querySelector<HTMLButtonElement>('.modal button.primary')!
+
+  // 1. User types 'Edited' -> at 600ms PATCH #1 ('Edited', base_version: 1) is in flight
+  await act(async () => {
+    titleInput().focus()
+    input(titleInput(), 'Edited')
+  })
+  await act(async () => { vi.advanceTimersByTime(600) })
+  expect(patches).toEqual([{ title: 'Edited', content_md: '', base_version: 1 }])
+  expect(resolvers).toHaveLength(1)
+
+  // 2. While PATCH #1 is still in flight, user reverts input back to 'Original' (same as old server baseline!)
+  await act(async () => input(titleInput(), 'Original'))
+  // Save must stay lit (cannot prematurely dim) and draft must stay alive
+  expect(saveBtn().disabled).toBe(false)
+  expect(titleInput().value).toBe('Original')
+
+  // 3. Even if user blurs while PATCH #1 is still in flight, the reverted 'Original' draft is NOT dropped
+  await act(async () => { titleInput().blur() })
+  expect(titleInput().value).toBe('Original')
+
+  // 4. PATCH #1 ('Edited', v1) resolves with server v2 -> UI MUST stay 'Original' and immediately drain PATCH #2 ('Original', v2)
+  current = { ...current, title: 'Edited', version: 2 }
+  await act(async () => { resolvers[0](json(current)) })
+  expect(titleInput().value).toBe('Original')
+  expect(patches).toEqual([
+    { title: 'Edited', content_md: '', base_version: 1 },
+    { title: 'Original', content_md: '', base_version: 2 },
+  ])
+  expect(resolvers).toHaveLength(2)
+
+  // 5. PATCH #2 resolves -> server and UI both hold 'Original' at v3, Save remains lit until manual click
+  current = { ...current, title: 'Original', version: 3 }
+  await act(async () => { resolvers[1](json(current)) })
+  expect(titleInput().value).toBe('Original')
+  expect(drafts('entry')).toHaveLength(0)
+  expect(saveBtn().textContent).toBe('Save')
+  expect(saveBtn().disabled).toBe(false)
+
+  // 6. Without blur: revert to baseline while PATCH #3 is in flight -> resolves -> 600ms debounce submits PATCH #4
+  await act(async () => input(titleInput(), 'Temp change'))
+  await act(async () => { vi.advanceTimersByTime(600) })
+  expect(patches).toHaveLength(3)
+  await act(async () => input(titleInput(), 'Original'))
+  current = { ...current, title: 'Temp change', version: 4 }
+  await act(async () => { resolvers[2](json(current)) })
+  expect(titleInput().value).toBe('Original')
+  expect(patches).toHaveLength(3)
+  await act(async () => { vi.advanceTimersByTime(600) })
+  expect(patches).toHaveLength(4)
+  expect(patches[3]).toEqual({ title: 'Original', content_md: '', base_version: 4 })
+  current = { ...current, title: 'Original', version: 5 }
+  await act(async () => { resolvers[3](json(current)) })
+  expect(drafts('entry')).toHaveLength(0)
+
+  // 7. Manual Save confirms cleanly without extra PATCH
+  await act(async () => { saveBtn().click() })
+  expect(patches).toHaveLength(4)
+  expect(saveBtn().textContent).toBe('Saved')
+  expect(saveBtn().disabled).toBe(true)
 })

@@ -29,9 +29,10 @@ export function MoveForwardModal({
 }) {
   const realToday = parseDate(todayKey)
   const isForwarded = entry.status === 'migrated' || entry.status === 'scheduled'
-  const baseAnchor = isForwarded && entry.forwarded_to && entry.forwarded_to.status !== 'deleted'
+  const activeForward = isForwarded && entry.forwarded_to && entry.forwarded_to.status !== 'deleted'
     ? entry.forwarded_to
-    : entry
+    : null
+  const baseAnchor = activeForward ?? entry
   const baseDate = entryBaseDate(baseAnchor, todayKey)
   const nextDayDate = addDays(baseDate, 1)
   const nextDayKey = dateKey(nextDayDate)
@@ -46,18 +47,18 @@ export function MoveForwardModal({
   }))
   const [yearCursor, setYearCursor] = useState(() => baseDate.getFullYear())
   const [yearMonthDrill, setYearMonthDrill] = useState<number | null>(null)
+  const [customDate, setCustomDate] = useState('')
+  const [customDateBlocked, setCustomDateBlocked] = useState(false)
 
   const isDisabledTarget = (targetScope: Scope, targetKey: string) => {
-    if (entry.scope === targetScope && entry.scope_key === targetKey) return true
-    if (isForwarded && entry.forwarded_to && entry.forwarded_to.status !== 'deleted') {
-      return entry.forwarded_to.scope === targetScope && entry.forwarded_to.scope_key === targetKey
+    if (!isForwarded) {
+      return entry.scope === targetScope && entry.scope_key === targetKey
     }
-    return false
+    return !!activeForward && activeForward.scope === targetScope && activeForward.scope_key === targetKey
   }
 
   const targetTag = (targetScope: Scope, targetKey: string) => {
-    if (isForwarded && entry.forwarded_to && entry.forwarded_to.status !== 'deleted'
-      && entry.forwarded_to.scope === targetScope && entry.forwarded_to.scope_key === targetKey) {
+    if (activeForward && activeForward.scope === targetScope && activeForward.scope_key === targetKey) {
       return 'Current'
     }
     if (entry.scope === targetScope && entry.scope_key === targetKey) {
@@ -94,7 +95,7 @@ export function MoveForwardModal({
           <button
             type="button"
             key={key}
-            className={`migrate-item${tag === 'Today' ? ' is-today' : ''}${disabled ? ' is-current' : ''}`}
+            className={`migrate-item${key === todayKey && !disabled ? ' is-today' : ''}${disabled ? ' is-current' : ''}`}
             disabled={disabled}
             data-target-scope="day"
             data-target-key={key}
@@ -382,10 +383,28 @@ export function MoveForwardModal({
           Choose date
           <input
             type="date"
+            value={customDate}
+            aria-invalid={customDateBlocked || undefined}
             onChange={event => {
-              if (event.target.value) onSelect('day', event.target.value)
+              const value = event.target.value
+              setCustomDate(value)
+              if (!value) {
+                setCustomDateBlocked(false)
+                return
+              }
+              if (isDisabledTarget('day', value)) {
+                setCustomDateBlocked(true)
+                return
+              }
+              setCustomDateBlocked(false)
+              onSelect('day', value)
             }}
           />
+          {customDateBlocked && (
+            <small className="migrate-custom-hint" role="status">
+              Already on this date. Choose a different date.
+            </small>
+          )}
         </label>
       </div>
     </div>
@@ -415,17 +434,30 @@ export function ReassignConfirmModal({
   const isCancelled = forwarded?.status === 'cancelled'
   const isDeleted = forwarded?.status === 'deleted'
   const isOpen = forwarded?.status === 'open'
+  const isReturnToOrigin = targetScope === entry.scope && targetKey === entry.scope_key
 
-  const heading = isOpen ? 'Move to a new date?' : 'Schedule as a new task?'
-  const description = isOpen && currentLabel
-    ? `“${entry.title}” is currently moved to ${currentLabel}. Move it to ${nextLabel} instead?`
-    : isCompleted && currentLabel
-      ? `“${entry.title}” was already completed on ${currentLabel}. Confirm to schedule it as a new open task on ${nextLabel}.`
-      : isCancelled && currentLabel
-        ? `“${entry.title}” was cancelled on ${currentLabel}. Confirm to schedule it as a new open task on ${nextLabel}.`
-        : isDeleted && currentLabel
-          ? `The forwarded copy of “${entry.title}” on ${currentLabel} was deleted. Confirm to schedule it as a new open task on ${nextLabel}.`
-          : `The previous copy of “${entry.title}” is no longer active. Confirm to schedule it as a new open task on ${nextLabel}.`
+  const heading = isReturnToOrigin
+    ? (isOpen ? 'Move back to original date?' : 'Restore original task?')
+    : (isOpen ? 'Move to a new date?' : 'Schedule as a new task?')
+  const description = isReturnToOrigin
+    ? (isOpen && currentLabel
+      ? `“${entry.title}” is currently moved to ${currentLabel}. Move it back to ${nextLabel} and undo the forward?`
+      : isCompleted && currentLabel
+        ? `“${entry.title}” was already completed on ${currentLabel}. Confirm to reopen it on ${nextLabel}.`
+        : isCancelled && currentLabel
+          ? `“${entry.title}” was cancelled on ${currentLabel}. Confirm to reopen it on ${nextLabel}.`
+          : isDeleted && currentLabel
+            ? `The forwarded copy of “${entry.title}” on ${currentLabel} was deleted. Confirm to restore it as an open task on ${nextLabel}.`
+            : `The previous copy of “${entry.title}” is no longer active. Confirm to restore it as an open task on ${nextLabel}.`)
+    : (isOpen && currentLabel
+      ? `“${entry.title}” is currently moved to ${currentLabel}. Move it to ${nextLabel} instead?`
+      : isCompleted && currentLabel
+        ? `“${entry.title}” was already completed on ${currentLabel}. Confirm to schedule it as a new open task on ${nextLabel}.`
+        : isCancelled && currentLabel
+          ? `“${entry.title}” was cancelled on ${currentLabel}. Confirm to schedule it as a new open task on ${nextLabel}.`
+          : isDeleted && currentLabel
+            ? `The forwarded copy of “${entry.title}” on ${currentLabel} was deleted. Confirm to schedule it as a new open task on ${nextLabel}.`
+            : `The previous copy of “${entry.title}” is no longer active. Confirm to schedule it as a new open task on ${nextLabel}.`)
 
   return (
     <div className="overlay modal-overlay" onClick={busy ? undefined : onCancel}>

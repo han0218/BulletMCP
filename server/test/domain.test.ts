@@ -656,3 +656,551 @@ test('reassign applies unified past/current/future status rule across all scopes
   // Soft-deleted sub-entry remains soft-deleted
   assert.equal((await request(`/api/entries/${subDeleted.id}`)).status, 404)
 })
+
+test('migrate with reassign back to origin undoes migration, pulls back target edits and sub-entries without duplicates, and broadcasts SSE', async t => {
+  const { db, app, create, request } = journal(t)
+  const originDay = '2026-12-24'
+  const futureDay = '2026-12-31'
+
+  const origin = await create({ title: 'Original task', content_md: 'v1', scope: 'day', scope_key: originDay })
+  const childOpen = await create({ title: 'Sub open', content_md: 'sub v1', scope: 'day', scope_key: originDay, parent_id: origin.id })
+  const childDone = await create({ title: 'Sub done', scope: 'day', scope_key: originDay, parent_id: origin.id })
+  assert.equal((await request(`/api/entries/${childDone.id}`, 'PATCH', { status: 'completed' })).status, 200)
+
+  // Move forward from Dec 24 -> Dec 31
+  const target = await (await request(`/api/entries/${origin.id}/migrate`, 'POST', { scope: 'day', scope_key: futureDay })).json() as { id: string; version: number }
+  const targetDetail = await (await request(`/api/entries/${target.id}`)).json() as { version: number; children: { id: string; version: number }[] }
+  assert.equal(targetDetail.children.length, 1)
+  const copiedSub = targetDetail.children[0]
+
+  // Edit target, edit its migrated sub-entry (including status), and add a new sub-entry on Dec 31
+  assert.equal((await request(`/api/entries/${target.id}`, 'PATCH', {
+    title: 'Edited on Dec 31', content_md: 'Updated note body', type: 'note', base_version: targetDetail.version,
+  })).status, 200)
+  assert.equal((await request(`/api/entries/${copiedSub.id}`, 'PATCH', {
+    title: 'Edited sub on Dec 31', content_md: 'sub v2', status: 'completed', base_version: copiedSub.version,
+  })).status, 200)
+  const addedSub = await create({ title: 'Added on Dec 31', scope: 'day', scope_key: futureDay, parent_id: target.id })
+
+  // Subscribe to SSE to confirm return-to-origin broadcasts entries change
+  const controller = new AbortController()
+  const stream = await app.request('/api/events', { headers: { authorization: 'Bearer api' }, signal: controller.signal })
+  const reader = stream.body!.getReader()
+  await reader.read()
+  await reader.read()
+  const nextEvent = reader.read()
+
+  const originBefore = await (await request(`/api/entries/${origin.id}`)).json() as { version: number; status: string }
+  assert.equal(originBefore.status, 'scheduled')
+
+  // Move back to origin (Dec 24) with reassign: true -> undoes migration in-place
+  const backRes = await request(`/api/entries/${origin.id}/migrate`, 'POST', {
+    scope: 'day', scope_key: originDay, reassign: true,
+  })
+  assert.equal(backRes.status, 201)
+  const restored = await backRes.json() as {
+    id: string; status: string; title: string; content_md: string; type: string
+    scope: string; scope_key: string; version: number; forwarded_to?: unknown
+  }
+  assert.equal(restored.id, origin.id)
+  assert.equal(restored.status, 'open')
+  assert.equal(restored.title, 'Edited on Dec 31')
+  assert.equal(restored.content_md, 'Updated note body')
+  assert.equal(restored.type, 'note')
+  assert.equal(restored.scope, 'day')
+  assert.equal(restored.scope_key, originDay)
+  assert.equal(restored.version, originBefore.version + 1)
+  assert.equal(restored.forwarded_to, undefined)
+  assert.match(new TextDecoder().decode((await nextEvent).value), /entries/)
+  controller.abort()
+  await reader.cancel().catch(() => {})
+
+  // Remote Dec 31 copy is removed (no duplicates)
+  assert.equal((await request(`/api/entries/${target.id}`)).status, 404)
+  assert.deepEqual(await (await request(`/api/entries?scope=day&scope_key=${futureDay}`)).json(), [])
+
+  // Dec 24 contains exactly one active entry with all reconciled sub-entries
+  const day24List = await (await request(`/api/entries?scope=day&scope_key=${originDay}`)).json() as { id: string; status: string }[]
+  assert.deepEqual(day24List.map(row => [row.id, row.status]), [[origin.id, 'open']])
+  const restoredDetail = await (await request(`/api/entries/${origin.id}`)).json() as {
+    children: { id: string; title: string; content_md: string; status: string; scope_key: string }[]
+  }
+  const byId = new Map(restoredDetail.children.map(child => [child.id, child]))
+  assert.equal(restoredDetail.children.length, 3)
+  assert.equal(byId.get(childOpen.id)?.title, 'Edited sub on Dec 31')
+  assert.equal(byId.get(childOpen.id)?.content_md, 'sub v2')
+  assert.equal(byId.get(childOpen.id)?.status, 'completed')
+  assert.equal(byId.get(childDone.id)?.status, 'completed')
+  assert.equal(byId.get(addedSub.id)?.title, 'Added on Dec 31')
+  assert.equal(byId.get(addedSub.id)?.scope_key, originDay)
+  assert.equal((await request(`/api/entries/${copiedSub.id}`)).status, 404)
+
+  // Moving the restored entry forward again later works cleanly with fresh forwarded_to
+  const movedAgain = await (await request(`/api/entries/${origin.id}/migrate`, 'POST', {
+    scope: 'day', scope_key: '2027-01-05',
+  })).json() as { id: string }
+  const originAfterAgain = await (await request(`/api/entries/${origin.id}`)).json() as { forwarded_to: any }
+  assert.deepEqual(originAfterAgain.forwarded_to, { id: movedAgain.id, scope: 'day', scope_key: '2027-01-05', status: 'open' })
+
+  // Multi-hop chain (A -> B -> C): returning A to origin removes active leaf C AND intermediate placeholder B, and restores A with C's edits
+  const hopA = await create({ title: 'Hop A', scope: 'day', scope_key: '2027-02-01' })
+  const hopB = await (await request(`/api/entries/${hopA.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-02-05' })).json() as { id: string }
+  const hopC = await (await request(`/api/entries/${hopB.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-02-10' })).json() as { id: string; version: number }
+  assert.equal((await request(`/api/entries/${hopC.id}`, 'PATCH', { title: 'Hop C edited', base_version: hopC.version })).status, 200)
+  const hopBack = await request(`/api/entries/${hopA.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-02-01', reassign: true })
+  assert.equal(hopBack.status, 201)
+  const hopRestored = await hopBack.json() as { id: string; status: string; title: string }
+  assert.equal(hopRestored.id, hopA.id)
+  assert.equal(hopRestored.status, 'open')
+  assert.equal(hopRestored.title, 'Hop C edited')
+  assert.equal((await request(`/api/entries/${hopC.id}`)).status, 404)
+  assert.equal((await request(`/api/entries/${hopB.id}`)).status, 404)
+  assert.deepEqual(await (await request('/api/entries?scope=day&scope_key=2027-02-05')).json(), [])
+  assert.deepEqual(await (await request('/api/entries?scope=day&scope_key=2027-02-10')).json(), [])
+
+  // Multi-hop chain (X -> Y -> Z): returning intermediate Y to its own date keeps ancestor X pointing to live Y (no broken pointer to deleted Z)
+  const midX = await create({ title: 'Mid X', scope: 'day', scope_key: '2027-02-15' })
+  const midY = await (await request(`/api/entries/${midX.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-02-18' })).json() as { id: string }
+  const midZ = await (await request(`/api/entries/${midY.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-02-22' })).json() as { id: string; version: number }
+  assert.equal((await request(`/api/entries/${midZ.id}`, 'PATCH', { title: 'Mid Z edited', base_version: midZ.version })).status, 200)
+  const midYBack = await request(`/api/entries/${midY.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-02-18', reassign: true })
+  assert.equal(midYBack.status, 201)
+  assert.equal((await midYBack.json() as { id: string; status: string; title: string }).title, 'Mid Z edited')
+  assert.equal((await request(`/api/entries/${midZ.id}`)).status, 404)
+  const midXDetail = await (await request(`/api/entries/${midX.id}`)).json() as { status: string; forwarded_to: any }
+  assert.equal(midXDetail.status, 'scheduled')
+  assert.deepEqual(midXDetail.forwarded_to, { id: midY.id, scope: 'day', scope_key: '2027-02-18', status: 'open' })
+  // Subsequently returning X to its origin cleanly pulls Y's latest content and removes Y
+  const midXBack = await request(`/api/entries/${midX.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-02-15', reassign: true })
+  assert.equal(midXBack.status, 201)
+  assert.equal((await midXBack.json() as { id: string; status: string; title: string }).title, 'Mid Z edited')
+  assert.equal((await request(`/api/entries/${midY.id}`)).status, 404)
+  assert.deepEqual(await (await request('/api/entries?scope=day&scope_key=2027-02-18')).json(), [])
+
+  // Returning to origin when target was completed/cancelled reconciles edited and added sub-entries while keeping historical target subtree intact
+  for (const terminalStatus of ['completed', 'cancelled'] as const) {
+    const baseDay = terminalStatus === 'completed' ? '2027-03-10' : '2027-03-12'
+    const remoteDay = terminalStatus === 'completed' ? '2027-03-15' : '2027-03-17'
+    const termOrigin = await create({ title: `Root ${terminalStatus}`, content_md: 'root v1', scope: 'day', scope_key: baseDay })
+    const termOrigChild = await create({ title: 'Child old', content_md: 'child v1', scope: 'day', scope_key: baseDay, parent_id: termOrigin.id })
+    const termTarget = await (await request(`/api/entries/${termOrigin.id}/migrate`, 'POST', { scope: 'day', scope_key: remoteDay })).json() as { id: string }
+    const termTargetDetail = await (await request(`/api/entries/${termTarget.id}`)).json() as { version: number; children: { id: string; version: number }[] }
+    const termCopiedChild = termTargetDetail.children[0]
+    assert.equal((await request(`/api/entries/${termTarget.id}`, 'PATCH', {
+      title: `Root edited ${terminalStatus}`, content_md: 'root v2', type: 'note', base_version: termTargetDetail.version,
+    })).status, 200)
+    assert.equal((await request(`/api/entries/${termCopiedChild.id}`, 'PATCH', {
+      title: 'Child edited', content_md: 'child v2', status: 'completed', base_version: termCopiedChild.version,
+    })).status, 200)
+    const termAddedChild = await create({ title: 'Child added', content_md: 'added body', scope: 'day', scope_key: remoteDay, parent_id: termTarget.id })
+    assert.equal((await request(`/api/entries/${termTarget.id}`, 'PATCH', { status: terminalStatus })).status, 200)
+
+    const reopenRes = await request(`/api/entries/${termOrigin.id}/migrate`, 'POST', { scope: 'day', scope_key: baseDay, reassign: true })
+    assert.equal(reopenRes.status, 201)
+    const reopened = await reopenRes.json() as { id: string; status: string; title: string; content_md: string; type: string }
+    assert.equal(reopened.id, termOrigin.id)
+    assert.equal(reopened.status, 'open')
+    assert.equal(reopened.title, `Root edited ${terminalStatus}`)
+    assert.equal(reopened.content_md, 'root v2')
+    assert.equal(reopened.type, 'note')
+
+    const reopenedDetail = await (await request(`/api/entries/${termOrigin.id}`)).json() as {
+      children: { id: string; title: string; content_md: string; status: string; scope_key: string }[]
+    }
+    assert.equal(reopenedDetail.children.length, 2)
+    const restoredChild = reopenedDetail.children.find(c => c.id === termOrigChild.id)!
+    assert.equal(restoredChild.title, 'Child edited')
+    assert.equal(restoredChild.content_md, 'child v2')
+    assert.equal(restoredChild.status, 'completed')
+    const copiedNewChild = reopenedDetail.children.find(c => c.id !== termOrigChild.id)!
+    assert.equal(copiedNewChild.title, 'Child added')
+    assert.equal(copiedNewChild.content_md, 'added body')
+    assert.equal(copiedNewChild.scope_key, baseDay)
+    assert.notEqual(copiedNewChild.id, termAddedChild.id)
+
+    // Historical completed/cancelled target and its subtree remain completely intact
+    const remoteAfter = await (await request(`/api/entries/${termTarget.id}`)).json() as { status: string; children: { id: string; title: string }[] }
+    assert.equal(remoteAfter.status, terminalStatus)
+    assert.deepEqual(remoteAfter.children.map(c => c.id), [termCopiedChild.id, termAddedChild.id])
+    assert.equal(((await (await request(`/api/entries?scope=day&scope_key=${baseDay}`)).json()) as any[]).length, 1)
+  }
+
+  // Returning to origin when target was deleted restores origin directly without duplicate
+  const delOrigin = await create({ title: 'Deleted target flow', scope: 'day', scope_key: '2027-03-20' })
+  const delTarget = await (await request(`/api/entries/${delOrigin.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-03-25' })).json() as { id: string }
+  assert.equal((await request(`/api/entries/${delTarget.id}`, 'DELETE')).status, 200)
+  const restoreFromDel = await request(`/api/entries/${delOrigin.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-03-20', reassign: true })
+  assert.equal(restoreFromDel.status, 201)
+  assert.equal((await restoreFromDel.json() as { id: string; status: string }).status, 'open')
+  assert.equal(((await (await request('/api/entries?scope=day&scope_key=2027-03-20')).json()) as any[]).length, 1)
+
+  // Repointing a further-migrated sub-entry increments the dependent entry's version inside the transaction
+  const repointRoot = await create({ title: 'Repoint root', scope: 'day', scope_key: '2027-03-26' })
+  const repointOrigChild = await create({ title: 'Repoint child', scope: 'day', scope_key: '2027-03-26', parent_id: repointRoot.id })
+  const repointTarget = await (await request(`/api/entries/${repointRoot.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-03-28' })).json() as { id: string }
+  const repointTargetChild = ((await (await request(`/api/entries/${repointTarget.id}`)).json()) as { children: { id: string }[] }).children[0]
+  const repointDep = await (await request(`/api/entries/${repointTargetChild.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-03-30' })).json() as { id: string; version: number }
+  assert.equal((await request(`/api/entries/${repointRoot.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-03-26', reassign: true })).status, 201)
+  const depAfter = await (await request(`/api/entries/${repointDep.id}`)).json() as { version: number; migrated_from: string }
+  assert.equal(depAfter.migrated_from, repointOrigChild.id)
+  assert.equal(depAfter.version, repointDep.version + 1)
+
+  // Returning a forwarded sub-entry to origin promotes any children added to its top-level copy (preserving 2-level nesting)
+  const parentRow = await create({ title: 'Parent host', scope: 'day', scope_key: '2027-04-01' })
+  const subOrigin = await create({ title: 'Sub origin', scope: 'day', scope_key: '2027-04-01', parent_id: parentRow.id })
+  const subTarget = await (await request(`/api/entries/${subOrigin.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-04-05' })).json() as { id: string }
+  const grandChild = await create({ title: 'Nested under moved sub', scope: 'day', scope_key: '2027-04-05', parent_id: subTarget.id })
+  const subBack = await request(`/api/entries/${subOrigin.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-04-01', reassign: true })
+  assert.equal(subBack.status, 201)
+  const promotedGrand = await (await request(`/api/entries/${grandChild.id}`)).json() as { parent_id: string | null; scope_key: string }
+  assert.equal(promotedGrand.parent_id, null)
+  assert.equal(promotedGrand.scope_key, '2027-04-01')
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM entries WHERE parent_id = ? AND deleted_at IS NULL').get(subOrigin.id)!.n, 0)
+})
+
+test('return-to-origin reconciles intermediate sub-entries, deleted targets, and independently forwarded children while upholding all DB invariants', async t => {
+  const { db, create, request } = journal(t)
+
+  const assertGraphInvariants = (label: string) => {
+    const orphans = db.prepare(`
+      SELECT c.id, c.parent_id FROM entries c
+      JOIN entries p ON c.parent_id = p.id
+      WHERE c.deleted_at IS NULL AND p.deleted_at IS NOT NULL
+    `).all()
+    assert.deepEqual(orphans, [], `${label}: live children must not point to soft-deleted parents`)
+
+    const danglingMigratedFrom = db.prepare(`
+      SELECT c.id, c.migrated_from FROM entries c
+      JOIN entries src ON c.migrated_from = src.id
+      WHERE c.deleted_at IS NULL AND src.deleted_at IS NOT NULL
+    `).all()
+    assert.deepEqual(danglingMigratedFrom, [], `${label}: live entries must not have migrated_from pointing to deleted entries`)
+
+    const liveForwarded = db.prepare(`
+      SELECT id, archived FROM entries WHERE deleted_at IS NULL AND status IN ('migrated', 'scheduled')
+    `).all() as { id: string; archived: number }[]
+    for (const row of liveForwarded) {
+      const hasOutbound = db.prepare('SELECT 1 FROM entries WHERE migrated_from = ? LIMIT 1').get(row.id)
+      assert.ok(hasOutbound, `${label}: non-deleted forwarded entry ${row.id} must not be a dead placeholder`)
+      if (row.archived === 0) {
+        // Walk forward chain to leaf: an active visible forwarded entry must not terminate at an archived copy
+        let cursor = row.id
+        const seen = new Set([cursor])
+        let leaf: { id: string; status: string; archived: number; deleted_at: number | null; parent_id: string | null } | undefined
+        while (true) {
+          const next = db.prepare(`
+            SELECT id, status, archived, deleted_at, parent_id FROM entries
+            WHERE migrated_from = ? ORDER BY created_at DESC, rowid DESC LIMIT 1
+          `).get(cursor) as typeof leaf
+          if (!next || seen.has(next.id)) break
+          seen.add(next.id)
+          leaf = next
+          if (next.deleted_at === null && next.status !== 'migrated' && next.status !== 'scheduled') break
+          cursor = next.id
+        }
+        assert.ok(leaf, `${label}: active forwarded entry ${row.id} must resolve to a leaf`)
+        if (leaf.deleted_at === null) {
+          assert.equal(leaf.archived, 0, `${label}: active forwarded entry ${row.id} must not terminate at archived row ${leaf.id}`)
+          if (leaf.parent_id) {
+            const parent = db.prepare('SELECT archived, deleted_at FROM entries WHERE id = ?').get(leaf.parent_id) as { archived: number; deleted_at: number | null }
+            assert.equal(parent.deleted_at, null, `${label}: leaf ${leaf.id} parent must not be deleted`)
+            assert.equal(parent.archived, 0, `${label}: leaf ${leaf.id} parent must not be archived`)
+          }
+        }
+      }
+    }
+  }
+
+  // 1. Multi-hop A -> B -> C with:
+  //    (a) intermediate-only completed child on B ("Done only on B")
+  //    (b) open child created on B and copied to C ("Open on B") -> no dangling migrated_from
+  //    (c) origin child copied to B and independently migrated to D -> repointed to origin child with version bump
+  //    (d) new child created on B and independently migrated to E -> reparented onto A keeping live link to E
+  const a = await create({ title: 'Multi root', scope: 'day', scope_key: '2027-05-01' })
+  const aOrigChild = await create({ title: 'A orig child', scope: 'day', scope_key: '2027-05-01', parent_id: a.id })
+  const b = await (await request(`/api/entries/${a.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-05-05' })).json() as { id: string }
+  const bOrigChild = ((await (await request(`/api/entries/${b.id}`)).json()) as { children: { id: string }[] }).children[0]
+  const doneOnlyOnB = await create({ title: 'Done only on B', scope: 'day', scope_key: '2027-05-05', parent_id: b.id })
+  assert.equal((await request(`/api/entries/${doneOnlyOnB.id}`, 'PATCH', { status: 'completed' })).status, 200)
+  const openOnB = await create({ title: 'Open on B', scope: 'day', scope_key: '2027-05-05', parent_id: b.id })
+  const d = await (await request(`/api/entries/${bOrigChild.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-05-20' })).json() as { id: string; version: number }
+  const bNewFwd = await create({ title: 'B new forwarded', scope: 'day', scope_key: '2027-05-05', parent_id: b.id })
+  const e = await (await request(`/api/entries/${bNewFwd.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-05-22' })).json() as { id: string }
+  const c = await (await request(`/api/entries/${b.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-05-10' })).json() as { id: string }
+  const openOnC = ((await (await request(`/api/entries/${c.id}`)).json()) as { children: { id: string }[] }).children[0]
+  assert.ok(openOnC)
+
+  assert.equal((await request(`/api/entries/${a.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-05-01', reassign: true })).status, 201)
+  assertGraphInvariants('multi-hop intermediate subtree')
+
+  const aDetail = await (await request(`/api/entries/${a.id}`)).json() as {
+    status: string
+    children: { id: string; title: string; status: string; scope_key: string; migrated_from: string | null; forwarded_to?: any }[]
+  }
+  assert.equal(aDetail.status, 'open')
+  const aChildrenByTitle = new Map(aDetail.children.map(child => [child.title, child]))
+  assert.equal(aChildrenByTitle.get('Done only on B')?.status, 'completed')
+  assert.equal(aChildrenByTitle.get('Done only on B')?.scope_key, '2027-05-01')
+  assert.equal(aChildrenByTitle.get('Done only on B')?.migrated_from, null)
+  assert.equal(aChildrenByTitle.get('Open on B')?.status, 'open')
+  assert.equal(aChildrenByTitle.get('Open on B')?.migrated_from, null)
+  assert.equal(aChildrenByTitle.get('A orig child')?.id, aOrigChild.id)
+  assert.deepEqual(aChildrenByTitle.get('A orig child')?.forwarded_to, { id: d.id, scope: 'day', scope_key: '2027-05-20', status: 'open' })
+  assert.deepEqual(aChildrenByTitle.get('B new forwarded')?.forwarded_to, { id: e.id, scope: 'day', scope_key: '2027-05-22', status: 'open' })
+  const dAfter = await (await request(`/api/entries/${d.id}`)).json() as { migrated_from: string; version: number }
+  assert.equal(dAfter.migrated_from, aOrigChild.id)
+  assert.equal(dAfter.version, d.version + 1)
+  assert.equal((await request(`/api/entries/${openOnB.id}`)).status, 404)
+  assert.equal((await request(`/api/entries/${b.id}`)).status, 404)
+  assert.equal((await request(`/api/entries/${c.id}`)).status, 404)
+
+  // 2. Deleted remote target with open, completed, added, and independently-forwarded sub-entries
+  const delRoot = await create({ title: 'Del root', scope: 'day', scope_key: '2027-06-01' })
+  const delOrigOpen = await create({ title: 'Origin open child', scope: 'day', scope_key: '2027-06-01', parent_id: delRoot.id })
+  const delOrigExt = await create({ title: 'Origin ext child', scope: 'day', scope_key: '2027-06-01', parent_id: delRoot.id })
+  const delOrigDone = await create({ title: 'Origin done child', scope: 'day', scope_key: '2027-06-01', parent_id: delRoot.id })
+  assert.equal((await request(`/api/entries/${delOrigDone.id}`, 'PATCH', { status: 'completed' })).status, 200)
+  const delTarget = await (await request(`/api/entries/${delRoot.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-06-05' })).json() as { id: string }
+  const delTargetChildren = ((await (await request(`/api/entries/${delTarget.id}`)).json()) as { children: { id: string; title: string }[] }).children
+  const delTargetExt = delTargetChildren.find(child => child.title === 'Origin ext child')!
+  const extTarget = await (await request(`/api/entries/${delTargetExt.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-06-20' })).json() as { id: string; version: number }
+  const delTargetAdded = await create({ title: 'Added before delete', scope: 'day', scope_key: '2027-06-05', parent_id: delTarget.id })
+  const delTargetDone = await create({ title: 'Done before delete', scope: 'day', scope_key: '2027-06-05', parent_id: delTarget.id })
+  assert.equal((await request(`/api/entries/${delTargetDone.id}`, 'PATCH', { status: 'completed' })).status, 200)
+  assert.equal((await request(`/api/entries/${delTarget.id}`, 'DELETE')).status, 200)
+
+  assert.equal((await request(`/api/entries/${delRoot.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-06-01', reassign: true })).status, 201)
+  assertGraphInvariants('deleted remote target')
+
+  const delRestored = await (await request(`/api/entries/${delRoot.id}`)).json() as {
+    status: string
+    children: { id: string; status: string; forwarded_to?: any }[]
+  }
+  assert.equal(delRestored.status, 'open')
+  const delChildrenById = new Map(delRestored.children.map(child => [child.id, child]))
+  assert.equal(delChildrenById.get(delOrigOpen.id)?.status, 'open')
+  assert.equal(delChildrenById.get(delOrigOpen.id)?.forwarded_to, undefined)
+  assert.equal(delChildrenById.get(delOrigDone.id)?.status, 'completed')
+  assert.equal(delChildrenById.get(delOrigExt.id)?.status, 'scheduled')
+  assert.deepEqual(delChildrenById.get(delOrigExt.id)?.forwarded_to, { id: extTarget.id, scope: 'day', scope_key: '2027-06-20', status: 'open' })
+  const extAfter = await (await request(`/api/entries/${extTarget.id}`)).json() as { migrated_from: string; version: number }
+  assert.equal(extAfter.migrated_from, delOrigExt.id)
+  assert.equal(extAfter.version, extTarget.version + 1)
+  assert.equal((await request(`/api/entries/${delTargetAdded.id}`)).status, 404)
+  assert.equal((await request(`/api/entries/${delTargetDone.id}`)).status, 404)
+
+  // 3. Completed/cancelled target with a newly added child that was independently migrated -> no dead scheduled placeholder copied onto restored origin
+  for (const terminalStatus of ['completed', 'cancelled'] as const) {
+    const dayOrigin = terminalStatus === 'completed' ? '2027-07-01' : '2027-07-02'
+    const dayRemote = terminalStatus === 'completed' ? '2027-07-05' : '2027-07-06'
+    const dayLater = terminalStatus === 'completed' ? '2027-07-15' : '2027-07-16'
+    const root = await create({ title: `Hist ${terminalStatus}`, scope: 'day', scope_key: dayOrigin })
+    const remote = await (await request(`/api/entries/${root.id}/migrate`, 'POST', { scope: 'day', scope_key: dayRemote })).json() as { id: string }
+    const normalAdded = await create({ title: 'Normal added', scope: 'day', scope_key: dayRemote, parent_id: remote.id })
+    const fwdAdded = await create({ title: 'Forwarded added', scope: 'day', scope_key: dayRemote, parent_id: remote.id })
+    const laterCopy = await (await request(`/api/entries/${fwdAdded.id}/migrate`, 'POST', { scope: 'day', scope_key: dayLater })).json() as { id: string }
+    assert.equal((await request(`/api/entries/${remote.id}`, 'PATCH', { status: terminalStatus })).status, 200)
+
+    assert.equal((await request(`/api/entries/${root.id}/migrate`, 'POST', { scope: 'day', scope_key: dayOrigin, reassign: true })).status, 201)
+    assertGraphInvariants(`historical ${terminalStatus} target with forwarded child`)
+
+    const restoredRoot = await (await request(`/api/entries/${root.id}`)).json() as {
+      status: string
+      children: { id: string; title: string; status: string }[]
+    }
+    assert.equal(restoredRoot.status, 'open')
+    assert.deepEqual(restoredRoot.children.map(child => [child.title, child.status]), [['Normal added', 'open']])
+
+    // Historical target keeps its own children intact, and the independently migrated copy still points to live fwdAdded
+    const remoteAfter = await (await request(`/api/entries/${remote.id}`)).json() as {
+      status: string
+      children: { id: string; title: string; status: string; forwarded_to?: any }[]
+    }
+    assert.equal(remoteAfter.status, terminalStatus)
+    assert.deepEqual(remoteAfter.children.map(child => child.id), [normalAdded.id, fwdAdded.id])
+    assert.deepEqual(remoteAfter.children[1].forwarded_to, { id: laterCopy.id, scope: 'day', scope_key: dayLater, status: 'open' })
+    const laterAfter = await (await request(`/api/entries/${laterCopy.id}`)).json() as { migrated_from: string }
+    assert.equal(laterAfter.migrated_from, fwdAdded.id)
+  }
+
+  // 4. Archived open target with open, completed, independently-forwarded, and archived children:
+  //    returning origin removes the archived open target so unarchiving it fails (404) and never creates duplicate open copies
+  const archRoot = await create({ title: 'Arch root', scope: 'day', scope_key: '2027-08-01' })
+  const archOrigOpen = await create({ title: 'Arch orig open', scope: 'day', scope_key: '2027-08-01', parent_id: archRoot.id })
+  const archOrigExt = await create({ title: 'Arch orig ext', scope: 'day', scope_key: '2027-08-01', parent_id: archRoot.id })
+  const archOrigSubArch = await create({ title: 'Arch orig sub', scope: 'day', scope_key: '2027-08-01', parent_id: archRoot.id })
+  const archTarget = await (await request(`/api/entries/${archRoot.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-08-05' })).json() as { id: string; version: number }
+  const archTargetChildren = ((await (await request(`/api/entries/${archTarget.id}`)).json()) as { children: { id: string; title: string; version: number }[] }).children
+  const archCopyOpen = archTargetChildren.find(child => child.title === 'Arch orig open')!
+  const archCopyExt = archTargetChildren.find(child => child.title === 'Arch orig ext')!
+  const archCopySubArch = archTargetChildren.find(child => child.title === 'Arch orig sub')!
+  assert.equal((await request(`/api/entries/${archCopyOpen.id}`, 'PATCH', { title: 'Edited before archive', base_version: archCopyOpen.version })).status, 200)
+  const archDoneOnB = await create({ title: 'Completed on archived B', scope: 'day', scope_key: '2027-08-05', parent_id: archTarget.id })
+  assert.equal((await request(`/api/entries/${archDoneOnB.id}`, 'PATCH', { status: 'completed' })).status, 200)
+  const archExtLeaf = await (await request(`/api/entries/${archCopyExt.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-08-20' })).json() as { id: string; version: number }
+  assert.equal((await request(`/api/entries/${archCopySubArch.id}`, 'PATCH', { archived: 1 })).status, 200)
+  const archAddedHidden = await create({ title: 'Archived added on B', scope: 'day', scope_key: '2027-08-05', parent_id: archTarget.id })
+  assert.equal((await request(`/api/entries/${archAddedHidden.id}`, 'PATCH', { archived: 1 })).status, 200)
+  assert.equal((await request(`/api/entries/${archTarget.id}`, 'PATCH', { title: 'Arch target edited', archived: 1, base_version: archTarget.version })).status, 200)
+
+  assert.equal((await request(`/api/entries/${archRoot.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-08-01', reassign: true })).status, 201)
+  assertGraphInvariants('archived open target')
+
+  // Unarchiving the old archived target must fail (soft-deleted) so duplicate open tasks can never appear
+  assert.equal((await request(`/api/entries/${archTarget.id}`, 'PATCH', { archived: 0 })).status, 404)
+  const openCountForArchLineage = db.prepare(`
+    SELECT COUNT(*) AS n FROM entries WHERE id IN (?, ?) AND status = 'open' AND deleted_at IS NULL
+  `).get(archRoot.id, archTarget.id) as { n: number }
+  assert.equal(openCountForArchLineage.n, 1)
+
+  const archRestored = await (await request(`/api/entries/${archRoot.id}`)).json() as {
+    status: string; title: string
+    children: { id: string; title: string; status: string; scope_key: string; migrated_from: string | null; forwarded_to?: any }[]
+  }
+  assert.equal(archRestored.status, 'open')
+  assert.equal(archRestored.title, 'Arch target edited')
+  const archRestoredById = new Map(archRestored.children.map(child => [child.id, child]))
+  assert.equal(archRestoredById.get(archOrigOpen.id)?.status, 'open')
+  assert.equal(archRestoredById.get(archOrigOpen.id)?.title, 'Edited before archive')
+  assert.equal(archRestoredById.get(archDoneOnB.id)?.status, 'completed')
+  assert.equal(archRestoredById.get(archDoneOnB.id)?.scope_key, '2027-08-01')
+  assert.equal(archRestoredById.get(archDoneOnB.id)?.migrated_from, null)
+  assert.equal(archRestoredById.get(archOrigSubArch.id)?.status, 'open')
+  assert.deepEqual(archRestoredById.get(archOrigExt.id)?.forwarded_to, { id: archExtLeaf.id, scope: 'day', scope_key: '2027-08-20', status: 'open' })
+  assert.equal(((await (await request(`/api/entries/${archExtLeaf.id}`)).json()) as { migrated_from: string }).migrated_from, archOrigExt.id)
+  assert.equal((await request(`/api/entries/${archAddedHidden.id}`)).status, 404)
+
+  // 5. Archived completed target: returning origin restores origin + children while keeping completed target;
+  //    unarchiving the completed target later leaves only one open task (origin)
+  const archDoneRoot = await create({ title: 'Arch completed root', scope: 'day', scope_key: '2027-08-10' })
+  const archDoneOrigChild = await create({ title: 'Arch done orig child', scope: 'day', scope_key: '2027-08-10', parent_id: archDoneRoot.id })
+  const archDoneTarget = await (await request(`/api/entries/${archDoneRoot.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-08-12' })).json() as { id: string }
+  assert.equal((await request(`/api/entries/${archDoneTarget.id}`, 'PATCH', { status: 'completed', archived: 1 })).status, 200)
+  assert.equal((await request(`/api/entries/${archDoneRoot.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-08-10', reassign: true })).status, 201)
+  assertGraphInvariants('archived completed target')
+  assert.equal((await request(`/api/entries/${archDoneTarget.id}`, 'PATCH', { archived: 0 })).status, 200)
+  const openCountAfterUnarchiveCompleted = db.prepare(`
+    SELECT COUNT(*) AS n FROM entries WHERE id IN (?, ?) AND status = 'open' AND deleted_at IS NULL AND archived = 0
+  `).get(archDoneRoot.id, archDoneTarget.id) as { n: number }
+  assert.equal(openCountAfterUnarchiveCompleted.n, 1)
+  const archDoneRestored = await (await request(`/api/entries/${archDoneRoot.id}`)).json() as { children: { id: string; status: string }[] }
+  assert.equal(archDoneRestored.children.find(child => child.id === archDoneOrigChild.id)?.status, 'open')
+
+  // 6. Archived intermediate hop (A -> B [archived=1] -> C [open]) with archived and non-archived children on B
+  const midArchA = await create({ title: 'Mid arch A', scope: 'day', scope_key: '2027-09-01' })
+  const midArchOrigChild = await create({ title: 'Mid arch orig child', scope: 'day', scope_key: '2027-09-01', parent_id: midArchA.id })
+  const midArchB = await (await request(`/api/entries/${midArchA.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-09-05' })).json() as { id: string }
+  const midArchBDone = await create({ title: 'Mid arch B done', scope: 'day', scope_key: '2027-09-05', parent_id: midArchB.id })
+  assert.equal((await request(`/api/entries/${midArchBDone.id}`, 'PATCH', { status: 'completed' })).status, 200)
+  const midArchBHidden = await create({ title: 'Mid arch B hidden', scope: 'day', scope_key: '2027-09-05', parent_id: midArchB.id })
+  assert.equal((await request(`/api/entries/${midArchBHidden.id}`, 'PATCH', { archived: 1 })).status, 200)
+  const midArchC = await (await request(`/api/entries/${midArchB.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-09-10' })).json() as { id: string }
+  assert.equal((await request(`/api/entries/${midArchB.id}`, 'PATCH', { archived: 1 })).status, 200)
+
+  assert.equal((await request(`/api/entries/${midArchA.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-09-01', reassign: true })).status, 201)
+  assertGraphInvariants('archived intermediate hop')
+
+  // Archived intermediate B and its archived child are soft-deleted (unarchive returns 404); B's completed child is preserved on A
+  assert.equal((await request(`/api/entries/${midArchB.id}`, 'PATCH', { archived: 0 })).status, 404)
+  assert.equal((await request(`/api/entries/${midArchBHidden.id}`, 'PATCH', { archived: 0 })).status, 404)
+  assert.equal((await request(`/api/entries/${midArchC.id}`)).status, 404)
+  const midArchARestored = await (await request(`/api/entries/${midArchA.id}`)).json() as {
+    status: string
+    children: { id: string; title: string; status: string; scope_key: string; migrated_from: string | null }[]
+  }
+  assert.equal(midArchARestored.status, 'open')
+  assert.equal(midArchARestored.children.find(child => child.id === midArchOrigChild.id)?.status, 'open')
+  assert.equal(midArchARestored.children.find(child => child.id === midArchBDone.id)?.status, 'completed')
+  assert.equal(midArchARestored.children.find(child => child.id === midArchBDone.id)?.scope_key, '2027-09-01')
+  assert.equal(midArchARestored.children.find(child => child.id === midArchBDone.id)?.migrated_from, null)
+
+  // 7. Archived original sub-entry on a live open target: edits (title, content_md, status, completed_at) made before archiving must be preserved on return-to-origin
+  const subArchRoot = await create({ title: 'Live B root', scope: 'day', scope_key: '2027-09-12' })
+  const subArchOrig = await create({ title: 'Old child', content_md: 'old body', scope: 'day', scope_key: '2027-09-12', parent_id: subArchRoot.id })
+  const subArchB = await (await request(`/api/entries/${subArchRoot.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-09-15' })).json() as { id: string }
+  const subArchBCopy = ((await (await request(`/api/entries/${subArchB.id}`)).json()) as { children: { id: string; version: number }[] }).children[0]
+  const editedCopyRes = await request(`/api/entries/${subArchBCopy.id}`, 'PATCH', {
+    title: 'Edited child',
+    content_md: 'edited body',
+    status: 'completed',
+    type: 'note',
+    base_version: subArchBCopy.version,
+  })
+  assert.equal(editedCopyRes.status, 200)
+  const editedCopy = await editedCopyRes.json() as { version: number; completed_at: number | null }
+  assert.equal(typeof editedCopy.completed_at, 'number')
+  assert.equal((await request(`/api/entries/${subArchBCopy.id}`, 'PATCH', { archived: 1, base_version: editedCopy.version })).status, 200)
+
+  assert.equal((await request(`/api/entries/${subArchRoot.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-09-12', reassign: true })).status, 201)
+  assertGraphInvariants('archived original sub-entry on live target')
+
+  const subArchRestored = await (await request(`/api/entries/${subArchRoot.id}`)).json() as {
+    status: string
+    children: { id: string; title: string; content_md: string; type: string; status: string; completed_at: number | null }[]
+  }
+  assert.equal(subArchRestored.status, 'open')
+  const restoredEditedChild = subArchRestored.children.find(child => child.id === subArchOrig.id)!
+  assert.equal(restoredEditedChild.title, 'Edited child')
+  assert.equal(restoredEditedChild.content_md, 'edited body')
+  assert.equal(restoredEditedChild.type, 'note')
+  assert.equal(restoredEditedChild.status, 'completed')
+  assert.equal(restoredEditedChild.completed_at, editedCopy.completed_at)
+  assert.equal((await request(`/api/entries/${subArchBCopy.id}`, 'PATCH', { archived: 0 })).status, 404)
+
+  // 8. Archived intermediate sub-entries:
+  //    (a) edited & completed on intermediate B then archived (not copied to C) -> preserved on A
+  //    (b) edited on intermediate B, copied to C and edited further on C, then B's copy archived -> newer leaf C wins, old B must not overwrite C
+  const midEditA = await create({ title: 'Mid edit A', scope: 'day', scope_key: '2027-09-20' })
+  const midEditOrigOnlyB = await create({ title: 'Orig only B', content_md: 'orig b body', scope: 'day', scope_key: '2027-09-20', parent_id: midEditA.id })
+  const midEditOrigToC = await create({ title: 'Orig to C', content_md: 'orig c body', scope: 'day', scope_key: '2027-09-20', parent_id: midEditA.id })
+  const midEditB = await (await request(`/api/entries/${midEditA.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-09-22' })).json() as { id: string }
+  const midEditBChildren = ((await (await request(`/api/entries/${midEditB.id}`)).json()) as { children: { id: string; title: string; version: number }[] }).children
+  const midEditBOnlyB = midEditBChildren.find(child => child.title === 'Orig only B')!
+  const midEditBToC = midEditBChildren.find(child => child.title === 'Orig to C')!
+
+  // Edit & complete only-B child on B, then archive it BEFORE B -> C
+  const bOnlyBUpdated = await (await request(`/api/entries/${midEditBOnlyB.id}`, 'PATCH', {
+    title: 'Edited on B then archived',
+    content_md: 'b archived body',
+    status: 'completed',
+    base_version: midEditBOnlyB.version,
+  })).json() as { version: number; completed_at: number | null }
+  assert.equal(typeof bOnlyBUpdated.completed_at, 'number')
+  assert.equal((await request(`/api/entries/${midEditBOnlyB.id}`, 'PATCH', { archived: 1, base_version: bOnlyBUpdated.version })).status, 200)
+
+  // Edit to-C child on B, migrate B -> C, edit newer copy on C, then archive B's older copy
+  const bToCUpdated = await (await request(`/api/entries/${midEditBToC.id}`, 'PATCH', {
+    title: 'Stale B title',
+    content_md: 'stale b body',
+    base_version: midEditBToC.version,
+  })).json() as { version: number }
+  const midEditC = await (await request(`/api/entries/${midEditB.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-09-25' })).json() as { id: string }
+  const midEditCCopy = ((await (await request(`/api/entries/${midEditC.id}`)).json()) as { children: { id: string; version: number }[] }).children[0]
+  assert.equal((await request(`/api/entries/${midEditCCopy.id}`, 'PATCH', {
+    title: 'Newer C title',
+    content_md: 'newer c body',
+    base_version: midEditCCopy.version,
+  })).status, 200)
+  // Archive intermediate B's forwarded copy (note: version bumped during B -> C migration)
+  const bToCLatest = await (await request(`/api/entries/${midEditBToC.id}`)).json() as { version: number }
+  assert.equal((await request(`/api/entries/${midEditBToC.id}`, 'PATCH', { archived: 1, base_version: bToCLatest.version })).status, 200)
+  assert.equal(bToCUpdated.version < bToCLatest.version, true)
+
+  assert.equal((await request(`/api/entries/${midEditA.id}/migrate`, 'POST', { scope: 'day', scope_key: '2027-09-20', reassign: true })).status, 201)
+  assertGraphInvariants('archived intermediate sub-entries edit preservation and leaf precedence')
+
+  const midEditRestored = await (await request(`/api/entries/${midEditA.id}`)).json() as {
+    status: string
+    children: { id: string; title: string; content_md: string; status: string; completed_at: number | null }[]
+  }
+  assert.equal(midEditRestored.status, 'open')
+  const restoredOnlyB = midEditRestored.children.find(child => child.id === midEditOrigOnlyB.id)!
+  assert.equal(restoredOnlyB.title, 'Edited on B then archived')
+  assert.equal(restoredOnlyB.content_md, 'b archived body')
+  assert.equal(restoredOnlyB.status, 'completed')
+  assert.equal(restoredOnlyB.completed_at, bOnlyBUpdated.completed_at)
+  const restoredToC = midEditRestored.children.find(child => child.id === midEditOrigToC.id)!
+  assert.equal(restoredToC.title, 'Newer C title')
+  assert.equal(restoredToC.content_md, 'newer c body')
+  assert.equal(restoredToC.status, 'open')
+})

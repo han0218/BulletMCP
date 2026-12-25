@@ -68,9 +68,9 @@ export class Entries {
     return byFrom
   }
 
-  private resolveForwarded(startId: string, byFrom: Map<string, Entry[]>, seen = new Set<string>([startId])): ForwardedTo | undefined {
+  private resolveForwardedChain(startId: string, byFrom: Map<string, Entry[]>, seen = new Set<string>([startId])): Entry[] {
+    const chain: Entry[] = []
     let currentId = startId
-    let latest: Entry | undefined
     while (true) {
       const nexts = byFrom.get(currentId)
       if (!nexts) break
@@ -78,9 +78,17 @@ export class Entries {
       if (!next) break
       const nextId = String(next.id)
       seen.add(nextId)
-      latest = next
+      chain.push(next)
+      if (next.deleted_at === null && next.status !== 'migrated' && next.status !== 'scheduled') {
+        break
+      }
       currentId = nextId
     }
+    return chain
+  }
+
+  private resolveForwarded(startId: string, byFrom: Map<string, Entry[]>, seen = new Set<string>([startId])): ForwardedTo | undefined {
+    const latest = this.resolveForwardedChain(startId, byFrom, seen).at(-1)
     if (!latest) return undefined
     return {
       id: String(latest.id),
@@ -602,10 +610,10 @@ export class Entries {
     if (source.status !== 'open' && !(reassign && isForwarded)) {
       throw new DomainError(400, 'Only open entries can be migrated')
     }
-    if (source.scope === scope && source.scope_key === key) throw new DomainError(400, 'Migration requires a different time scope')
-    const now = Date.now()
-    const nextSourceStatus = key > scopeKeys(today(this.zone))[scope] ? 'scheduled' : 'migrated'
     if (source.status === 'open') {
+      if (source.scope === scope && source.scope_key === key) throw new DomainError(400, 'Migration requires a different time scope')
+      const now = Date.now()
+      const nextSourceStatus = key > scopeKeys(today(this.zone))[scope] ? 'scheduled' : 'migrated'
       const destination = randomUUID()
       this.db.exec('SAVEPOINT migrate_entry')
       try {
@@ -627,59 +635,405 @@ export class Entries {
       return this.get(user, destination)
     }
 
+    const now = Date.now()
+    const nextSourceStatus = key > scopeKeys(today(this.zone))[scope] ? 'scheduled' : 'migrated'
     let resultId: string
     this.db.exec('SAVEPOINT migrate_entry')
     try {
-      const latestForward = this.resolveForwarded(id, this.forwardMap(user))
+      const byFrom = this.forwardMap(user)
+      const forwardChain = this.resolveForwardedChain(id, byFrom)
+      const latestEntry = forwardChain.at(-1)
+      const latestForward: ForwardedTo | undefined = latestEntry
+        ? {
+          id: String(latestEntry.id),
+          scope: latestEntry.scope as Scope,
+          scope_key: String(latestEntry.scope_key),
+          status: latestEntry.deleted_at !== null ? 'deleted' : String(latestEntry.status),
+        }
+        : undefined
       if (latestForward && latestForward.status !== 'deleted' && latestForward.scope === scope && latestForward.scope_key === key) {
         throw new DomainError(400, 'Entry is already forwarded to that time scope')
       }
       const target = latestForward ? this.getRaw(user, latestForward.id) : undefined
-      const updateSource = this.db.prepare(`
-        UPDATE entries SET status = ?, version = version + 1, updated_at = ?
-        WHERE id = ? AND user_id = ? AND version = ? AND status IN ('migrated', 'scheduled') AND archived = 0 AND deleted_at IS NULL
-      `)
-      if (updateSource.run(nextSourceStatus, now, id, user, source.version).changes !== 1) {
-        throw new DomainError(409, 'Entry changed before it was migrated')
-      }
-      if (target && target.deleted_at === null && target.archived === 0 && target.status === 'open') {
-        const nextOrder = this.nextSortOrder(user, scope, key, null)
-        const moveTarget = this.db.prepare(`
-          UPDATE entries SET parent_id = NULL, scope = ?, scope_key = ?, sort_order = ?, version = version + 1, updated_at = ?
-          WHERE id = ? AND user_id = ? AND version = ? AND status = 'open' AND archived = 0 AND deleted_at IS NULL
+      if (source.scope === scope && source.scope_key === key) {
+        const hasNonDeletedTarget = !!target && target.deleted_at === null
+        const removeRemoteTarget = hasNonDeletedTarget && target.status === 'open'
+        const allChainHopIds = new Set<string>(forwardChain.map(hop => String(hop.id)))
+        const nextType = hasNonDeletedTarget ? target.type : source.type
+        const nextTitle = hasNonDeletedTarget ? target.title : source.title
+        const nextContent = hasNonDeletedTarget ? target.content_md : source.content_md
+        const restoreSource = this.db.prepare(`
+          UPDATE entries
+          SET type = ?, title = ?, content_md = ?, status = 'open', completed_at = NULL,
+              version = version + 1, updated_at = ?
+          WHERE id = ? AND user_id = ? AND version = ?
+            AND status IN ('migrated', 'scheduled') AND archived = 0 AND deleted_at IS NULL
         `)
-        if (moveTarget.run(scope, key, nextOrder, now, target.id, user, target.version).changes !== 1) {
-          throw new DomainError(409, 'Forwarded entry changed before it was reassigned')
+        if (restoreSource.run(nextType, nextTitle, nextContent, now, id, user, source.version).changes !== 1) {
+          throw new DomainError(409, 'Entry changed before it was migrated')
         }
-        this.db.prepare(`
-          WITH RECURSIVE descendants(id) AS (
-            SELECT id FROM entries WHERE parent_id = ? AND user_id = ? AND archived = 0 AND deleted_at IS NULL
-            UNION
-            SELECT e.id FROM entries e JOIN descendants d ON e.parent_id = d.id
-              WHERE e.user_id = ? AND e.archived = 0 AND e.deleted_at IS NULL
-          )
-          UPDATE entries SET scope = ?, scope_key = ?, version = version + 1, updated_at = ?
-          WHERE user_id = ? AND id IN descendants
-        `).run(target.id, user, user, scope, key, now, user)
-        resultId = String(target.id)
-      } else {
-        const destination = randomUUID()
-        const nextOrder = this.nextSortOrder(user, scope, key, null)
-        const insert = this.db.prepare(`
-          INSERT INTO entries (id,user_id,type,status,title,content_md,scope,scope_key,parent_id,sort_order,migrated_from,created_at,updated_at)
-          VALUES (?,?,?,'open',?,?,?,?,?,?,?,?,?)
+
+        const sourceChildren = source.parent_id === null
+          ? this.db.prepare(`
+            SELECT * FROM entries
+            WHERE user_id = ? AND parent_id = ? AND archived = 0 AND deleted_at IS NULL
+          `).all(user, id) as Entry[]
+          : []
+        const sourceChildById = new Map(sourceChildren.map(child => [String(child.id), child]))
+        const claimedSourceChildIds = new Set<string>()
+        let nextChildOrder = source.parent_id === null ? this.nextSortOrder(user, scope, key, id) : 0
+        let nextTopOrder = source.parent_id !== null ? this.nextSortOrder(user, scope, key, null) : 0
+
+        const findOriginChild = (child: Entry): Entry | undefined => {
+          if (source.parent_id !== null) return undefined
+          const seen = new Set<string>([String(child.id)])
+          let cursor: string | null = child.migrated_from ? String(child.migrated_from) : null
+          while (cursor && !seen.has(cursor)) {
+            seen.add(cursor)
+            const match = sourceChildById.get(cursor)
+            if (match) return match
+            const ancestor = this.getRaw(user, cursor)
+            cursor = ancestor?.migrated_from ? String(ancestor.migrated_from) : null
+          }
+          return undefined
+        }
+
+        const insertChildCopy = this.db.prepare(`
+          INSERT INTO entries (id,user_id,type,status,title,content_md,scope,scope_key,parent_id,sort_order,migrated_from,created_at,updated_at,completed_at)
+          VALUES (?,?,?,?,?,?,?,?,?,?,NULL,?,?,?)
         `)
-        insert.run(destination, user, source.type, source.title, source.content_md, scope, key, null, nextOrder, id, now, now)
-        const openChildren = this.db.prepare("SELECT * FROM entries WHERE parent_id = ? AND user_id = ? AND status = 'open' AND archived = 0 AND deleted_at IS NULL").all(id, user) as Entry[]
-        const markChild = this.db.prepare(`UPDATE entries SET status = ?, version = version + 1, updated_at = ?
-          WHERE id = ? AND user_id = ? AND version = ? AND status = 'open' AND archived = 0 AND deleted_at IS NULL`)
-        for (const child of openChildren) {
-          insert.run(randomUUID(), user, child.type, child.title, child.content_md, scope, key, destination, child.sort_order, child.id, now, now)
-          if (markChild.run(nextSourceStatus, now, child.id, user, child.version).changes !== 1) {
-            throw new DomainError(409, 'Sub-entry changed before it was migrated')
+        const restoreChild = this.db.prepare(`
+          UPDATE entries
+          SET type = ?, status = ?, title = ?, content_md = ?, completed_at = ?,
+              version = version + 1, updated_at = ?
+          WHERE id = ? AND user_id = ? AND version = ? AND archived = 0 AND deleted_at IS NULL
+        `)
+        const reopenOriginChild = this.db.prepare(`
+          UPDATE entries
+          SET status = 'open', completed_at = NULL, version = version + 1, updated_at = ?
+          WHERE id = ? AND user_id = ? AND version = ? AND status IN ('migrated', 'scheduled') AND archived = 0 AND deleted_at IS NULL
+        `)
+        const reparentChild = this.db.prepare(`
+          UPDATE entries
+          SET parent_id = ?, scope = ?, scope_key = ?, sort_order = ?, migrated_from = NULL,
+              version = version + 1, updated_at = ?
+          WHERE id = ? AND user_id = ? AND version = ? AND archived = 0 AND deleted_at IS NULL
+        `)
+        const repointMigratedFrom = this.db.prepare(`
+          UPDATE entries
+          SET migrated_from = ?, version = version + 1, updated_at = ?
+          WHERE id = ? AND user_id = ? AND version = ?
+        `)
+        const softDeleteChild = this.db.prepare(`
+          UPDATE entries SET deleted_at = ?, migrated_from = NULL, version = version + 1, updated_at = ?
+          WHERE id = ? AND user_id = ? AND version = ? AND deleted_at IS NULL
+        `)
+        const listHopChildren = (parentId: string) => this.db.prepare(`
+          SELECT * FROM entries
+          WHERE user_id = ? AND parent_id = ? AND deleted_at IS NULL
+          ORDER BY sort_order, created_at, id
+        `).all(user, parentId) as Entry[]
+        const listLiveDependents = (entryId: string) => this.db.prepare(`
+          SELECT id, version, parent_id FROM entries
+          WHERE user_id = ? AND migrated_from = ? AND deleted_at IS NULL
+        `).all(user, entryId) as { id: string; version: number; parent_id: string | null }[]
+        const repointDependents = (fromId: string, toId: string | null) => {
+          const dependents = this.db.prepare(
+            'SELECT id, version FROM entries WHERE user_id = ? AND migrated_from = ?',
+          ).all(user, fromId) as { id: string; version: number }[]
+          for (const dep of dependents) {
+            if (repointMigratedFrom.run(toId, now, dep.id, user, dep.version).changes !== 1) {
+              throw new DomainError(409, 'Linked sub-entry changed before it was updated')
+            }
           }
         }
-        resultId = destination
+        const attachOrPromoteLiveChild = (child: Entry) => {
+          const destParentId = source.parent_id === null ? id : null
+          const destOrder = source.parent_id === null ? nextChildOrder++ : nextTopOrder++
+          if (reparentChild.run(destParentId, scope, key, destOrder, now, child.id, user, child.version).changes !== 1) {
+            throw new DomainError(409, 'Forwarded sub-entry changed before it was moved')
+          }
+        }
+
+        // 1. Reconcile the leaf target (live, archived, or already soft-deleted).
+        if (hasNonDeletedTarget) {
+          const targetChildren = listHopChildren(String(target.id))
+          for (const tc of targetChildren) {
+            const originChild = findOriginChild(tc)
+            const isForwardedChild = tc.status === 'migrated' || tc.status === 'scheduled'
+            if (tc.archived !== 0) {
+              if (removeRemoteTarget) {
+                const liveDeps = listLiveDependents(String(tc.id))
+                const hasExternalDep = liveDeps.some(dep => dep.parent_id === null || !allChainHopIds.has(String(dep.parent_id)))
+                if (originChild) {
+                  if (
+                    (!isForwardedChild || hasExternalDep)
+                    && !claimedSourceChildIds.has(String(originChild.id))
+                    && (originChild.status === 'migrated' || originChild.status === 'scheduled')
+                  ) {
+                    claimedSourceChildIds.add(String(originChild.id))
+                    if (restoreChild.run(
+                      tc.type, tc.status, tc.title, tc.content_md, tc.completed_at,
+                      now, originChild.id, user, originChild.version,
+                    ).changes !== 1) {
+                      throw new DomainError(409, 'Sub-entry changed before it was restored')
+                    }
+                  }
+                  repointDependents(String(tc.id), String(originChild.id))
+                } else {
+                  repointDependents(String(tc.id), null)
+                }
+                if (softDeleteChild.run(now, now, tc.id, user, tc.version).changes !== 1) {
+                  throw new DomainError(409, 'Archived sub-entry changed before it was removed')
+                }
+              } else if (
+                originChild
+                && !claimedSourceChildIds.has(String(originChild.id))
+                && (originChild.status === 'migrated' || originChild.status === 'scheduled')
+              ) {
+                if (!isForwardedChild) {
+                  claimedSourceChildIds.add(String(originChild.id))
+                  if (restoreChild.run(
+                    tc.type, tc.status, tc.title, tc.content_md, tc.completed_at,
+                    now, originChild.id, user, originChild.version,
+                  ).changes !== 1) {
+                    throw new DomainError(409, 'Sub-entry changed before it was restored')
+                  }
+                }
+              }
+              continue
+            }
+            if (
+              originChild
+              && !claimedSourceChildIds.has(String(originChild.id))
+              && (originChild.status === 'migrated' || originChild.status === 'scheduled')
+            ) {
+              claimedSourceChildIds.add(String(originChild.id))
+              if (restoreChild.run(
+                tc.type, tc.status, tc.title, tc.content_md, tc.completed_at,
+                now, originChild.id, user, originChild.version,
+              ).changes !== 1) {
+                throw new DomainError(409, 'Sub-entry changed before it was restored')
+              }
+              if (removeRemoteTarget) {
+                if (isForwardedChild) {
+                  repointDependents(String(tc.id), String(originChild.id))
+                }
+                if (softDeleteChild.run(now, now, tc.id, user, tc.version).changes !== 1) {
+                  throw new DomainError(409, 'Forwarded sub-entry changed before it was removed')
+                }
+              }
+            } else if (removeRemoteTarget) {
+              attachOrPromoteLiveChild(tc)
+            } else if (!isForwardedChild) {
+              const destParentId = source.parent_id === null ? id : null
+              const destOrder = source.parent_id === null ? nextChildOrder++ : nextTopOrder++
+              insertChildCopy.run(
+                randomUUID(), user, tc.type, tc.status, tc.title, tc.content_md,
+                scope, key, destParentId, destOrder, now, now, tc.completed_at ?? null,
+              )
+            }
+          }
+          if (removeRemoteTarget) {
+            const removeTarget = this.db.prepare(`
+              UPDATE entries SET deleted_at = ?, migrated_from = NULL, version = version + 1, updated_at = ?
+              WHERE id = ? AND user_id = ? AND version = ? AND status = 'open' AND deleted_at IS NULL
+            `)
+            if (removeTarget.run(now, now, target.id, user, target.version).changes !== 1) {
+              throw new DomainError(409, 'Forwarded entry changed before it was removed')
+            }
+          }
+        } else if (target && target.deleted_at !== null) {
+          // Clean up any leftover non-deleted children trapped under the already soft-deleted target.
+          const leftoverChildren = listHopChildren(String(target.id))
+          for (const tc of leftoverChildren) {
+            const originChild = findOriginChild(tc)
+            const liveDeps = listLiveDependents(String(tc.id))
+            const hasExternalDep = liveDeps.some(dep => dep.parent_id === null || !allChainHopIds.has(String(dep.parent_id)))
+            if (hasExternalDep && originChild) {
+              if (
+                !claimedSourceChildIds.has(String(originChild.id))
+                && (originChild.status === 'migrated' || originChild.status === 'scheduled')
+              ) {
+                claimedSourceChildIds.add(String(originChild.id))
+                if (restoreChild.run(
+                  tc.type, tc.status, tc.title, tc.content_md, tc.completed_at,
+                  now, originChild.id, user, originChild.version,
+                ).changes !== 1) {
+                  throw new DomainError(409, 'Sub-entry changed before it was restored')
+                }
+              }
+              repointDependents(String(tc.id), String(originChild.id))
+            } else {
+              repointDependents(String(tc.id), null)
+            }
+            if (softDeleteChild.run(now, now, tc.id, user, tc.version).changes !== 1) {
+              throw new DomainError(409, 'Forwarded sub-entry changed before it was removed')
+            }
+          }
+          if (repointMigratedFrom.run(null, now, target.id, user, target.version).changes !== 1) {
+            throw new DomainError(409, 'Deleted forwarded entry changed before it was updated')
+          }
+        }
+
+        // 2. Reconcile all intermediate hops (both live and archived) from latest to earliest before soft-deleting them.
+        const intermediates = forwardChain.slice(0, -1).reverse()
+        const removeIntermediate = this.db.prepare(`
+          UPDATE entries SET deleted_at = ?, migrated_from = NULL, version = version + 1, updated_at = ?
+          WHERE id = ? AND user_id = ? AND version = ? AND status IN ('migrated', 'scheduled') AND deleted_at IS NULL
+        `)
+        for (const hop of intermediates) {
+          const hopChildren = listHopChildren(String(hop.id))
+          for (const hc of hopChildren) {
+            const originChild = findOriginChild(hc)
+            const isForwardedChild = hc.status === 'migrated' || hc.status === 'scheduled'
+            if (hc.archived !== 0) {
+              const liveDeps = listLiveDependents(String(hc.id))
+              const hasExternalDep = liveDeps.some(dep => dep.parent_id === null || !allChainHopIds.has(String(dep.parent_id)))
+              if (originChild) {
+                if (
+                  (!isForwardedChild || hasExternalDep)
+                  && !claimedSourceChildIds.has(String(originChild.id))
+                  && (originChild.status === 'migrated' || originChild.status === 'scheduled')
+                ) {
+                  claimedSourceChildIds.add(String(originChild.id))
+                  if (restoreChild.run(
+                    hc.type, hc.status, hc.title, hc.content_md, hc.completed_at,
+                    now, originChild.id, user, originChild.version,
+                  ).changes !== 1) {
+                    throw new DomainError(409, 'Sub-entry changed before it was restored')
+                  }
+                }
+                repointDependents(String(hc.id), String(originChild.id))
+              } else {
+                repointDependents(String(hc.id), null)
+              }
+              if (softDeleteChild.run(now, now, hc.id, user, hc.version).changes !== 1) {
+                throw new DomainError(409, 'Archived intermediate sub-entry changed before it was removed')
+              }
+              continue
+            }
+            if (!isForwardedChild) {
+              if (
+                originChild
+                && !claimedSourceChildIds.has(String(originChild.id))
+                && (originChild.status === 'migrated' || originChild.status === 'scheduled')
+              ) {
+                claimedSourceChildIds.add(String(originChild.id))
+                if (restoreChild.run(
+                  hc.type, hc.status, hc.title, hc.content_md, hc.completed_at,
+                  now, originChild.id, user, originChild.version,
+                ).changes !== 1) {
+                  throw new DomainError(409, 'Sub-entry changed before it was restored')
+                }
+                repointDependents(String(hc.id), String(originChild.id))
+                if (softDeleteChild.run(now, now, hc.id, user, hc.version).changes !== 1) {
+                  throw new DomainError(409, 'Intermediate sub-entry changed before it was removed')
+                }
+              } else {
+                attachOrPromoteLiveChild(hc)
+              }
+            } else {
+              const liveDeps = listLiveDependents(String(hc.id))
+              const hasExternalDep = liveDeps.some(dep => dep.parent_id === null || !allChainHopIds.has(String(dep.parent_id)))
+              if (originChild) {
+                if (
+                  hasExternalDep
+                  && !claimedSourceChildIds.has(String(originChild.id))
+                  && (originChild.status === 'migrated' || originChild.status === 'scheduled')
+                ) {
+                  claimedSourceChildIds.add(String(originChild.id))
+                  if (restoreChild.run(
+                    hc.type, hc.status, hc.title, hc.content_md, hc.completed_at,
+                    now, originChild.id, user, originChild.version,
+                  ).changes !== 1) {
+                    throw new DomainError(409, 'Sub-entry changed before it was restored')
+                  }
+                }
+                repointDependents(String(hc.id), String(originChild.id))
+                if (softDeleteChild.run(now, now, hc.id, user, hc.version).changes !== 1) {
+                  throw new DomainError(409, 'Intermediate sub-entry changed before it was removed')
+                }
+              } else if (hasExternalDep) {
+                attachOrPromoteLiveChild(hc)
+              } else {
+                repointDependents(String(hc.id), null)
+                if (softDeleteChild.run(now, now, hc.id, user, hc.version).changes !== 1) {
+                  throw new DomainError(409, 'Intermediate sub-entry changed before it was removed')
+                }
+              }
+            }
+          }
+          const liveHop = this.getRaw(user, String(hop.id))
+          if (!liveHop || liveHop.deleted_at !== null) continue
+          if (liveHop.status !== 'migrated' && liveHop.status !== 'scheduled') continue
+          if (removeIntermediate.run(now, now, liveHop.id, user, liveHop.version).changes !== 1) {
+            throw new DomainError(409, 'Intermediate forwarded entry changed before it was removed')
+          }
+        }
+
+        // 3. Reopen any remaining forwarded origin sub-entries whose forwarded target was removed/deleted.
+        if (sourceChildren.length > 0) {
+          const freshByFrom = this.forwardMap(user)
+          for (const origChild of sourceChildren) {
+            if (claimedSourceChildIds.has(String(origChild.id))) continue
+            if (origChild.status !== 'migrated' && origChild.status !== 'scheduled') continue
+            const leaf = this.resolveForwardedChain(String(origChild.id), freshByFrom).at(-1)
+            if (!leaf) {
+              if (reopenOriginChild.run(now, origChild.id, user, origChild.version).changes !== 1) {
+                throw new DomainError(409, 'Sub-entry changed before it was restored')
+              }
+            }
+          }
+        }
+        resultId = id
+      } else {
+        const updateSource = this.db.prepare(`
+          UPDATE entries SET status = ?, version = version + 1, updated_at = ?
+          WHERE id = ? AND user_id = ? AND version = ? AND status IN ('migrated', 'scheduled') AND archived = 0 AND deleted_at IS NULL
+        `)
+        if (updateSource.run(nextSourceStatus, now, id, user, source.version).changes !== 1) {
+          throw new DomainError(409, 'Entry changed before it was migrated')
+        }
+        if (target && target.deleted_at === null && target.archived === 0 && target.status === 'open') {
+          const nextOrder = this.nextSortOrder(user, scope, key, null)
+          const moveTarget = this.db.prepare(`
+            UPDATE entries SET parent_id = NULL, scope = ?, scope_key = ?, sort_order = ?, version = version + 1, updated_at = ?
+            WHERE id = ? AND user_id = ? AND version = ? AND status = 'open' AND archived = 0 AND deleted_at IS NULL
+          `)
+          if (moveTarget.run(scope, key, nextOrder, now, target.id, user, target.version).changes !== 1) {
+            throw new DomainError(409, 'Forwarded entry changed before it was reassigned')
+          }
+          this.db.prepare(`
+            WITH RECURSIVE descendants(id) AS (
+              SELECT id FROM entries WHERE parent_id = ? AND user_id = ? AND archived = 0 AND deleted_at IS NULL
+              UNION
+              SELECT e.id FROM entries e JOIN descendants d ON e.parent_id = d.id
+                WHERE e.user_id = ? AND e.archived = 0 AND e.deleted_at IS NULL
+            )
+            UPDATE entries SET scope = ?, scope_key = ?, version = version + 1, updated_at = ?
+            WHERE user_id = ? AND id IN descendants
+          `).run(target.id, user, user, scope, key, now, user)
+          resultId = String(target.id)
+        } else {
+          const destination = randomUUID()
+          const nextOrder = this.nextSortOrder(user, scope, key, null)
+          const insert = this.db.prepare(`
+            INSERT INTO entries (id,user_id,type,status,title,content_md,scope,scope_key,parent_id,sort_order,migrated_from,created_at,updated_at)
+            VALUES (?,?,?,'open',?,?,?,?,?,?,?,?,?)
+          `)
+          insert.run(destination, user, source.type, source.title, source.content_md, scope, key, null, nextOrder, id, now, now)
+          const openChildren = this.db.prepare("SELECT * FROM entries WHERE parent_id = ? AND user_id = ? AND status = 'open' AND archived = 0 AND deleted_at IS NULL").all(id, user) as Entry[]
+          const markChild = this.db.prepare(`UPDATE entries SET status = ?, version = version + 1, updated_at = ?
+            WHERE id = ? AND user_id = ? AND version = ? AND status = 'open' AND archived = 0 AND deleted_at IS NULL`)
+          for (const child of openChildren) {
+            insert.run(randomUUID(), user, child.type, child.title, child.content_md, scope, key, destination, child.sort_order, child.id, now, now)
+            if (markChild.run(nextSourceStatus, now, child.id, user, child.version).changes !== 1) {
+              throw new DomainError(409, 'Sub-entry changed before it was migrated')
+            }
+          }
+          resultId = destination
+        }
       }
       this.db.exec('RELEASE migrate_entry')
     } catch (error) {

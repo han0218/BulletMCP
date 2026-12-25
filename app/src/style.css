@@ -869,6 +869,15 @@ textarea,
   opacity: 0.3;
   pointer-events: none;
 }
+.drop-zone.drop-hover .swipe-viewport .swipe-actions {
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transition: none;
+}
+.drop-zone.drop-hover .swipe-viewport .gesture-row {
+  background: transparent;
+}
 .swipe-actions[inert] {
   pointer-events: none;
 }
@@ -2050,6 +2059,12 @@ h1 {
 }
 .migrate-custom-date {
   margin: 14px 0 0;
+}
+.migrate-custom-hint {
+  display: block;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--soft);
 }
 .reassign-modal .reassign-copy {
   line-height: 1.6;

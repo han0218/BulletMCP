@@ -705,11 +705,16 @@ function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onRe
   const [conflict,setConflict] = useState<Entry|null>(null)
   const conflictRef = useRef<Entry|null>(null)
   const [busy,setBusy] = useState('')
+  const [manualSaving,setManualSaving] = useState(false)
+  const [needsManualSave,setNeedsManualSave] = useState(false)
   const [justSaved,setJustSaved] = useState(false)
   const inFlight = useRef(false)
+  const actionInFlightRef = useRef(false)
+  const manualSavingRef = useRef(false)
+  const everAutosavedRef = useRef(false)
+  const editSeqRef = useRef(0)
   const flushPromiseRef = useRef<Promise<boolean> | null>(null)
-  const flushOptionsRef = useRef<{ showFeedback: boolean, drainAll: boolean, overrideVersion?: number }>({
-    showFeedback: false,
+  const flushOptionsRef = useRef<{ drainAll: boolean, overrideVersion?: number }>({
     drainAll: false,
   })
   const autosaveTimerRef = useRef<number | undefined>(undefined)
@@ -722,6 +727,8 @@ function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onRe
   const child = useDraft(`${draftKey}:child`,isText)
   const {title:heading,content} = draft.draft?.value ?? {title:data.title,content:data.content_md}
   const hasTextChanges = !!draft.draft && !isSameEntryText(draft.draft.value, data)
+  const controlsBusy = !!busy || manualSaving
+  const canSave = !controlsBusy && !conflict && (needsManualSave || hasTextChanges)
   const path = `/api/entries/${entry.id}`
   const load = () => api.request<Entry>(path)
   const setLatest = (next: Entry) => {
@@ -767,15 +774,21 @@ function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onRe
     return () => { loadSequence.current++ }
   }, [api,entry.id,entry.version])
   const perform = async (action: string, work: () => Promise<void>) => {
-    if (inFlight.current) return
+    if (actionInFlightRef.current) return
+    if (flushPromiseRef.current) {
+      await flushPromiseRef.current
+    }
+    if (inFlight.current || actionInFlightRef.current || !mountedRef.current) return
+    actionInFlightRef.current = true
     inFlight.current = true
     setBusy('action')
     setError('')
     try { await work(); onChanged() }
     catch (err) {
-      setError(message(err,action))
+      if (mountedRef.current) setError(message(err,action))
     } finally {
       inFlight.current = false
+      actionInFlightRef.current = false
       if (mountedRef.current) setBusy('')
     }
   }
@@ -787,11 +800,7 @@ function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onRe
     if (conflictRef.current && version === undefined) return false
     if (inFlight.current) return false
     inFlight.current = true
-    clearSavedFeedback()
-    if (mountedRef.current) {
-      setBusy('save')
-      setError('')
-    }
+    if (mountedRef.current) setError('')
     try {
       const result = await api.request<Entry>(path,'PATCH',{
         title:pending.value.title,
@@ -800,6 +809,7 @@ function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onRe
       })
       if (mountedRef.current) setLatest(result)
       else if (result.version >= dataRef.current.version) dataRef.current = {...dataRef.current,...result}
+      everAutosavedRef.current = true
       draft.saved(pending,result.version)
       if (mountedRef.current) updateConflict(null)
       closeFailedForDraftRef.current = null
@@ -814,30 +824,26 @@ function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onRe
       return false
     } finally {
       inFlight.current = false
-      if (mountedRef.current) setBusy('')
     }
   }
   const flushTextSave = (
     version?: number,
-    { showFeedback = false, drainAll = true }: { showFeedback?: boolean, drainAll?: boolean } = {},
+    { drainAll = true }: { drainAll?: boolean } = {},
   ): Promise<boolean> => {
     clearAutosaveTimer()
     if (flushPromiseRef.current) {
-      if (showFeedback) flushOptionsRef.current.showFeedback = true
       if (drainAll) flushOptionsRef.current.drainAll = true
       if (version !== undefined) flushOptionsRef.current.overrideVersion = version
       return flushPromiseRef.current
     }
-    flushOptionsRef.current = { showFeedback, drainAll, overrideVersion: version }
+    flushOptionsRef.current = { drainAll, overrideVersion: version }
     const task = (async () => {
-      let savedAny = false
       try {
         while (true) {
           if (!flushOptionsRef.current.drainAll && autosaveTimerRef.current !== undefined) return true
           const pending = draft.latest()
           if (!pending || isSameEntryText(pending.value, dataRef.current)) {
             if (pending) draft.clear()
-            if (savedAny && flushOptionsRef.current.showFeedback && !closingRef.current) showSavedFeedback()
             return true
           }
           if (inFlight.current) return false
@@ -845,11 +851,10 @@ function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onRe
           flushOptionsRef.current.overrideVersion = undefined
           const ok = await runTextSave(pending, overrideVersion)
           if (!ok) return false
-          savedAny = true
         }
       } finally {
         flushPromiseRef.current = null
-        flushOptionsRef.current = { showFeedback: false, drainAll: false }
+        flushOptionsRef.current = { drainAll: false }
       }
     })()
     flushPromiseRef.current = task
@@ -861,17 +866,25 @@ function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onRe
     autosaveTimerRef.current = window.setTimeout(() => {
       autosaveTimerRef.current = undefined
       if (!mountedRef.current || closingRef.current) return
-      void flushTextSave(undefined, { showFeedback: true, drainAll: false })
+      if (actionInFlightRef.current) {
+        scheduleAutosave()
+        return
+      }
+      void flushTextSave(undefined, { drainAll: false })
     }, DETAIL_AUTOSAVE_DELAY_MS)
   }
   const editText = (next: EntryText) => {
+    editSeqRef.current++
     clearSavedFeedback()
     closeFailedForDraftRef.current = null
-    if (isSameEntryText(next, dataRef.current)) {
+    if (!flushPromiseRef.current && isSameEntryText(next, dataRef.current)) {
       clearAutosaveTimer()
       draft.clear()
+      setError('')
+      if (!everAutosavedRef.current) setNeedsManualSave(false)
       return
     }
+    setNeedsManualSave(true)
     draft.edit(next, dataRef.current.version)
     scheduleAutosave()
   }
@@ -879,20 +892,39 @@ function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onRe
     if (event.relatedTarget instanceof HTMLElement && event.relatedTarget.closest('[data-skip-blur-save]')) return
     if (closingRef.current || conflictRef.current) return
     clearAutosaveTimer()
-    if (!hasPendingTextChanges()) {
+    if (!flushPromiseRef.current && !hasPendingTextChanges()) {
       if (draft.latest()) draft.clear()
       return
     }
-    void flushTextSave(undefined, { showFeedback: true })
+    void flushTextSave(undefined, { drainAll: false })
   }
   const save = (version?: number) => {
+    if (manualSavingRef.current) return
     clearAutosaveTimer()
     closeFailedForDraftRef.current = null
     if (version === undefined && !hasPendingTextChanges() && !flushPromiseRef.current) {
       if (draft.latest()) draft.clear()
+      if (!conflictRef.current) {
+        setError('')
+        setNeedsManualSave(false)
+        everAutosavedRef.current = false
+        showSavedFeedback()
+      }
       return
     }
-    void flushTextSave(version, { showFeedback: true })
+    const seqAtStart = editSeqRef.current
+    manualSavingRef.current = true
+    setManualSaving(true)
+    void flushTextSave(version, { drainAll: true }).then(ok => {
+      manualSavingRef.current = false
+      if (!mountedRef.current) return
+      setManualSaving(false)
+      if (ok && !closingRef.current && !hasPendingTextChanges() && editSeqRef.current === seqAtStart) {
+        setNeedsManualSave(false)
+        everAutosavedRef.current = false
+        showSavedFeedback()
+      }
+    })
   }
   const closeAndRun = (action: () => void) => {
     if (closingRef.current) return
@@ -913,7 +945,7 @@ function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onRe
     }
     if (inFlight.current && !flushPromiseRef.current) return
     closingRef.current = true
-    void flushTextSave(undefined, { showFeedback: false, drainAll: true }).then(ok => {
+    void flushTextSave(undefined, { drainAll: true }).then(ok => {
       closingRef.current = false
       if (ok) {
         action()
@@ -938,19 +970,25 @@ function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onRe
     })()
   }
   const handleDelete = () => {
-    if (inFlight.current || closingRef.current) return
+    if (actionInFlightRef.current || closingRef.current) return
     clearAutosaveTimer()
-    const current = dataRef.current
-    if ((current.status === 'migrated' || current.status === 'scheduled') && current.forwarded_to && current.forwarded_to.status !== 'deleted') {
-      onRequestCascadeDelete(current)
-      return
-    }
-    void perform('Unable to delete entry', async () => {
-      await api.request(path,'DELETE')
-      draft.clear()
-      onDeleted(current)
-      onClose()
-    })
+    void (async () => {
+      if (flushPromiseRef.current) {
+        await flushPromiseRef.current
+      }
+      if (!mountedRef.current || closingRef.current) return
+      const current = dataRef.current
+      if ((current.status === 'migrated' || current.status === 'scheduled') && current.forwarded_to && current.forwarded_to.status !== 'deleted') {
+        onRequestCascadeDelete(current)
+        return
+      }
+      await perform('Unable to delete entry', async () => {
+        await api.request(path,'DELETE')
+        draft.clear()
+        onDeleted(current)
+        onClose()
+      })
+    })()
   }
   const toggleChild = (item: Entry) => void perform('Unable to update sub-entry', async () => {
     const updated = await api.request<Entry>(`/api/entries/${item.id}`,'PATCH',{status:item.status==='completed'?'open':'completed'})
@@ -970,20 +1008,20 @@ function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onRe
   return <Modal onClose={() => closeAndRun(onClose)}><p className="eyebrow">{title(data.scope)} · {data.scope_key}</p>
     <input className="detail-title" value={heading} disabled={busy === 'action'} onChange={event => editText({title:event.target.value,content})} onBlur={handleFieldBlur} aria-label="Title"/>
     <textarea className="body-editor" placeholder="Write a note…" value={content} disabled={busy === 'action'} onChange={event => editText({title:heading,content:event.target.value})} onBlur={handleFieldBlur} />
-    <button type="button" className="primary" data-skip-blur-save disabled={!!busy || !!conflict || !hasTextChanges} onClick={() => save()}>{busy === 'save' ? 'Saving…' : justSaved ? 'Saved' : 'Save'}</button>
+    <button type="button" className="primary" data-skip-blur-save disabled={!canSave} onClick={() => save()}>{manualSaving ? 'Saving…' : justSaved ? 'Saved' : 'Save'}</button>
     {error && <p className="error" role="alert">{error}</p>}
     {(draft.storageError || child.storageError) && <p className="error" role="alert">Local draft storage is unavailable. Keep this entry open until you save.</p>}
-    {conflict && <div className="conflict"><strong>This entry changed on another device.</strong><p>Choose which version to keep.</p><button type="button" data-skip-blur-save disabled={!!busy} onClick={() => save(conflict.version)}>Overwrite</button><button type="button" data-skip-blur-save disabled={!!busy} onClick={() => {setLatest(conflict);draft.clear();updateConflict(null);closeFailedForDraftRef.current = null}}>Load latest</button></div>}
+    {conflict && <div className="conflict"><strong>This entry changed on another device.</strong><p>Choose which version to keep.</p><button type="button" data-skip-blur-save disabled={controlsBusy} onClick={() => save(conflict.version)}>Overwrite</button><button type="button" data-skip-blur-save disabled={controlsBusy} onClick={() => {setLatest(conflict);draft.clear();updateConflict(null);closeFailedForDraftRef.current = null;setNeedsManualSave(false);everAutosavedRef.current = false}}>Load latest</button></div>}
     <div className="section-label detail-section">SUB-ENTRIES</div>
     {data.children?.map(item => <div className="entry-row" key={item.id}>
-      <button type="button" className="entry-mark" data-skip-blur-save aria-label={item.status==='completed'?'Reopen sub-entry':'Complete sub-entry'} disabled={!!busy} onClick={() => toggleChild(item)}><Mark entry={item} /></button>
+      <button type="button" className="entry-mark" data-skip-blur-save aria-label={item.status==='completed'?'Reopen sub-entry':'Complete sub-entry'} disabled={controlsBusy} onClick={() => toggleChild(item)}><Mark entry={item} /></button>
       <button type="button" className="entry-text" data-skip-blur-save onClick={() => closeAndRun(() => onOpenChild(item))}>{item.title}</button>
     </div>)}
-    <div className="inline-form"><input placeholder="Add a sub-entry" value={child.draft?.value ?? ''} disabled={busy === 'action'} onChange={event => child.edit(event.target.value,0)} /><button type="button" data-skip-blur-save disabled={!!busy || !child.draft?.value.trim()} onClick={addChild}>Add</button></div>
+    <div className="inline-form"><input placeholder="Add a sub-entry" value={child.draft?.value ?? ''} disabled={busy === 'action'} onChange={event => child.edit(event.target.value,0)} /><button type="button" data-skip-blur-save disabled={controlsBusy || !child.draft?.value.trim()} onClick={addChild}>Add</button></div>
     <div className="section-label detail-section">TYPE</div>
-    <div className="segmented">{(['task','note','event'] as EntryType[]).map(item => <button type="button" key={item} data-skip-blur-save disabled={!!busy} className={data.type===item?'active':''} onClick={() => changeType(item)}>{title(item)}</button>)}</div>
+    <div className="segmented">{(['task','note','event'] as EntryType[]).map(item => <button type="button" key={item} data-skip-blur-save disabled={controlsBusy} className={data.type===item?'active':''} onClick={() => changeType(item)}>{title(item)}</button>)}</div>
     <div className="detail-actions">
-      <button type="button" className="danger" data-skip-blur-save disabled={!!busy} onClick={handleDelete}>Delete</button>
+      <button type="button" className="danger" data-skip-blur-save disabled={controlsBusy} onClick={handleDelete}>Delete</button>
     </div>
   </Modal>
 }
