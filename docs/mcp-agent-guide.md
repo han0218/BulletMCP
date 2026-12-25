@@ -95,6 +95,25 @@ Merge into your user-level `~/.cursor/mcp.json` (prefer user-level over project 
 }
 ```
 
+### Antigravity
+
+Merge into the global config file `~/.gemini/config/mcp_config.json` (on Windows, `%USERPROFILE%\.gemini\config\mcp_config.json` — **not** `~/.gemini/antigravity/`). Both `serverUrl` and `url` are supported, and no `type` field is needed:
+
+```json
+{
+  "mcpServers": {
+    "bulletmcp": {
+      "serverUrl": "<YOUR_SERVER_URL>/mcp",
+      "headers": {
+        "Authorization": "Bearer <YOUR_MCP_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+After saving, open `Plugins` (or `Customizations` in older versions) > `Installed` > `MCP Servers` in the Antigravity App left sidebar and click `Refresh`, or fully quit from the system tray and restart the client. If you run both test and production environments, avoid mounting two backends under the same name in the same client at once to prevent writing to the wrong environment.
+
 ### Generic Streamable HTTP Client
 
 Most JSON-based MCP clients accept `url` and `headers` (some clients use `type: "streamable-http"` or `type: "http"`, and some such as Antigravity use `serverUrl` instead of `url` — adjust field names to match your client schema while keeping `/mcp` and the `Authorization` header):
@@ -122,6 +141,8 @@ curl -sS -X POST "<YOUR_SERVER_URL>/mcp" \
   -H "Accept: application/json, text/event-stream" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
+
+> **Global Rules Tip**: For Antigravity, Claude Code, and Cursor, consider placing the core rules from Section 1 into your client's global rules file (such as `~/.gemini/config/GEMINI.md`, `CLAUDE.md`, or Cursor Rules) so new conversations follow them automatically without re-pasting this guide.
 
 ---
 
@@ -178,6 +199,7 @@ All tools below match [`server/src/mcp/tools.ts`](../server/src/mcp/tools.ts) an
 - Do not confuse the two boolean flags on `list_entries`:
   - `include_subentries: true` nests direct **sub-entries** (`parent_id = entry.id`) inside each item's `children` array.
   - `include_children: true` expands **child time scopes** (`year` -> `month`, `month` -> `day`, `week` -> `day`).
+- When checking recent schedules or verifying duplicates, prefer querying by `day` or `week` (or setting an explicit `limit`) rather than querying a busy `month` with `include_children: true`, which can produce oversized responses truncated by the client.
 - Nesting is strictly **2 levels** (top-level entry -> sub-entry). Never pass a sub-entry's `id` as `parent_id` in `create_entry`.
 
 ### 4.2 `idempotency_key` Deduplication & Optimistic Concurrency
@@ -226,3 +248,14 @@ When the server configures `EXTRA_MCP_TOKENS` (`user_id:token` pairs alongside t
   - Use HTTPS via a reverse proxy for any public or untrusted network; plain HTTP transmits Bearer tokens in cleartext.
   - Never place `<YOUR_MCP_TOKEN>` inside tool arguments, entry content, prompt history shared with others, or Git-tracked config files.
   - Always ask the user for confirmation before bulk status changes, migrations, or deletions.
+
+---
+
+## 5. Quick Non-Destructive Verification Checklist
+
+After configuring your client, run these 4 steps to verify connectivity and end-to-end behavior without touching real journal data:
+
+1. **Confirm 12 tools are visible**: Verify your client discovers all 12 BulletMCP tools.
+2. **Run read-only checks for today**: Call `list_entries` and `list_habits` (and optionally `get_daily_focus`) for today.
+3. **Create, update, and read back a temp task**: Create a temporary task prefixed with `[MCP-TEST]` for today, edit it or mark it `completed`, and read it back via `get_entry_detail` to confirm the updated status and version (if the server has `MCP_READ_ONLY=true`, expect `"MCP is read only"` here).
+4. **Delete and re-verify**: Soft-delete the `[MCP-TEST]` task with `set_entry_status({ id, deleted: true })` and re-query today's `list_entries` to confirm today's list is clean again.

@@ -95,6 +95,25 @@ claude mcp add --transport http --scope user bulletmcp "<YOUR_SERVER_URL>/mcp" \
 }
 ```
 
+### Antigravity
+
+合并到全局配置文件 `~/.gemini/config/mcp_config.json`（Windows 为 `%USERPROFILE%\.gemini\config\mcp_config.json`，注意**不是** `~/.gemini/antigravity/`）。地址字段支持 `serverUrl` 或 `url`，无需填写 `type` 字段：
+
+```json
+{
+  "mcpServers": {
+    "bulletmcp": {
+      "serverUrl": "<YOUR_SERVER_URL>/mcp",
+      "headers": {
+        "Authorization": "Bearer <YOUR_MCP_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+保存后在 Antigravity App 左侧边栏进入 `Plugins`（旧版为 `Customizations`）> `Installed` > `MCP Servers` 点击 `Refresh`，或从系统托盘彻底退出并重启客户端生效。如同时有测试环境与正式环境，避免在同一客户端同时挂载两个同名后端以免写串。
+
 ### 通用 Streamable HTTP 客户端
 
 大多数基于 JSON 配置的 MCP 客户端使用 `url` 与 `headers`（部分客户端使用 `type: "streamable-http"` 或 `type: "http"`，部分客户端如 Antigravity 使用 `serverUrl` 替代 `url`；按客户端 schema 调整键名，保持 `/mcp` 路径与 `Authorization` 请求头不变）：
@@ -122,6 +141,8 @@ curl -sS -X POST "<YOUR_SERVER_URL>/mcp" \
   -H "Accept: application/json, text/event-stream" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
+
+> **全局规则建议**：建议 Antigravity、Claude Code、Cursor 用户将第 1 节的核心使用规则写入客户端全局规则文件（如 `~/.gemini/config/GEMINI.md`、`CLAUDE.md` 或 Cursor Rules），这样新开任意对话无需重复粘贴文档也能自动遵守规范。
 
 ---
 
@@ -178,6 +199,7 @@ curl -sS -X POST "<YOUR_SERVER_URL>/mcp" \
 - 注意区分 `list_entries` 的两个布尔开关：
   - `include_subentries: true`：在返回条目中附带直属**子条目**（`children` 数组）。
   - `include_children: true`：向下扩展**时间范围**（`year` 包含 `month`，`month` 包含 `day`，`week` 包含 `day`）。
+- 查近期日程或防重时，优先按 `day` 或 `week` 查询（或显式设置 `limit`），避免对条目较多的整月直接开启 `include_children: true` 导致返回过长被客户端截断。
 - 嵌套深度严格限定为 **2 层**（顶层条目 -> 子条目），不要把子条目的 `id` 作为 `create_entry` 的 `parent_id`。
 
 ### 4.2 `idempotency_key` 防重与乐观锁并发控制
@@ -226,3 +248,14 @@ curl -sS -X POST "<YOUR_SERVER_URL>/mcp" \
   - 公网或不可信网络务必通过 HTTPS 反向代理访问，避免明文 HTTP 泄露 Bearer Token。
   - 严禁把 `<YOUR_MCP_TOKEN>` 写入工具参数、手帐正文、可共享的提示词或 Git 跟踪的配置文件中。
   - 批量修改状态、批量迁移或删除前，先向用户列出清单并获得明确确认。
+
+---
+
+## 5. 极简非破坏性验收清单
+
+完成客户端配置后，可按以下 4 步快速验收连通性与读写闭环（不改动现有真实手帐）：
+
+1. **确认可见 12 个工具**：检查客户端已加载全部 12 个 BulletMCP 工具。
+2. **只读查询今日数据**：调用今日的 `list_entries` 与 `list_habits`（可选 `get_daily_focus`），确认读取正常。
+3. **临时写入并回读确认**：在今日新建一条标题带 `[MCP-TEST]` 的临时任务，修改或标记为 `completed` 后通过 `get_entry_detail` 回读确认状态与版本号已更新（若服务端为默认 `MCP_READ_ONLY=true`，此处应返回 `"MCP is read only"`）。
+4. **删除清理并复查**：通过 `set_entry_status({ id, deleted: true })` 软删除该临时任务，再查一次今日 `list_entries` 确认列表已恢复干净。
