@@ -21,7 +21,38 @@ test('MCP tools enforce authentication, replay, versioning and emit changes', as
     return tool.isError ? { error:tool.content[0].text } : JSON.parse(tool.content[0].text)
   }
   assert.equal((await rpc('tools/list',{},'wrong')).status,401)
-  assert.equal((await rpc('tools/list',{})).result.tools.length,12)
+  const listedTools = (await rpc('tools/list',{})).result.tools as Array<{
+    name: string
+    description?: string
+    inputSchema?: { properties?: Record<string, { description?: string }> }
+  }>
+  assert.equal(listedTools.length,12)
+  assert.deepEqual(
+    listedTools.map(tool => tool.name),
+    [
+      'list_entries',
+      'get_entry_detail',
+      'get_daily_focus',
+      'list_habits',
+      'get_habit_heatmap',
+      'create_entry',
+      'update_entry',
+      'set_entry_status',
+      'move_entry',
+      'migrate_entry',
+      'set_daily_focus',
+      'log_habit',
+    ],
+  )
+  for (const tool of listedTools) {
+    assert.equal(typeof tool.description, 'string', `Tool ${tool.name} must define a string description`)
+    assert.ok(tool.description!.trim().length > 0, `Tool ${tool.name} description must not be empty`)
+    const props = tool.inputSchema?.properties ?? {}
+    for (const [paramName, schema] of Object.entries(props)) {
+      assert.equal(typeof schema.description, 'string', `Tool ${tool.name} parameter ${paramName} must define a string description`)
+      assert.ok(schema.description!.trim().length > 0, `Tool ${tool.name} parameter ${paramName} description must not be empty`)
+    }
+  }
   const stream = await app.request('/api/events',{headers:{authorization:'Bearer api'}})
   const reader = stream.body!.getReader()
   await reader.read()
