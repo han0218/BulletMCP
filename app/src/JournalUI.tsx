@@ -1,6 +1,9 @@
 import { Check, Circle, Minus, Square, SquareCheck, X } from 'lucide-react'
+import { HABIT_ICONS, HabitIcon, resolveMineralColor } from './habits/constants'
 import { addDays, dateKey, weekDays } from './lib/date'
 import type { Entry, Habit } from './lib/types'
+
+const KNOWN_HABIT_ICONS = new Set(HABIT_ICONS.map(item => item.id))
 
 export function Mark({ entry }: { entry: Pick<Entry, 'type' | 'status' | 'forwarded_to'> }) {
   const isForwarded = entry.status === 'migrated' || entry.status === 'scheduled'
@@ -23,20 +26,30 @@ export function Ring({ habit }: { habit: Habit }) {
     1,
     (habit.count ?? 0) / Math.max(1, habit.daily_goal),
   )
+  const color = resolveMineralColor(habit.color)
+  const iconId = habit.icon.trim().toLowerCase()
   return (
-    <span className="ring" style={{ color: habit.color }}>
+    <span className="ring" style={{ color }}>
       <svg viewBox="0 0 36 36" aria-hidden>
         <circle cx="18" cy="18" r="16" opacity=".26" />
-        <circle
-          cx="18"
-          cy="18"
-          r="16"
-          pathLength="1"
-          strokeDasharray={progress + ' 1'}
-          transform="rotate(-90 18 18)"
-        />
+        {progress > 0 && (
+          <circle
+            cx="18"
+            cy="18"
+            r="16"
+            pathLength="1"
+            strokeDasharray={progress + ' 1'}
+            transform="rotate(-90 18 18)"
+          />
+        )}
       </svg>
-      {progress === 1 ? <Check /> : habit.icon === 'check' ? null : habit.icon}
+      {progress === 1
+        ? <Check />
+        : iconId === 'check'
+          ? null
+          : KNOWN_HABIT_ICONS.has(iconId)
+            ? <HabitIcon name={iconId} size={14} color="currentColor" strokeWidth={1.6} />
+            : habit.icon}
     </span>
   )
 }

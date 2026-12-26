@@ -98,20 +98,24 @@ it('pauses a habit without losing it and restores it to Day', async () => {
     }
     if (url.pathname === '/api/habits/h/heatmap') return json({logs:[],streak:0})
     if (url.pathname === '/api/habits') return json(archived && !url.searchParams.has('includePaused') ? [] : [{
-      id:'h',name:'Read',archived,color:'#abcdef',daily_goal:2,count:1,repeat_days:'[1]',icon:'check',
+      id:'h',name:'Read',archived,color:'#c9a86a',daily_goal:2,count:1,repeat_days:'[1]',icon:'book-open',
     }])
   }})
   await act(async () => root.render(<App/>))
   for (const action of ['Pause habit','Resume habit']) {
     await click('Open menu')
     await click('Habits')
+    await click(action === 'Pause habit' ? 'Read' : 'ReadPaused')
     await click('Edit habit')
     await click(action)
-    expect(button('Read').disabled).toBe(action === 'Pause habit')
+    await click('Back')
     if (action === 'Pause habit') {
-      expect(query('.paused-divider').textContent).toBe('PAUSED · 1')
-      expect(query('.paused-divider + .is-paused .lucide-pause')).toBeTruthy()
-    } else expect(query('.paused-divider')).toBeNull()
+      expect(query('.hl-paused-divider').textContent).toBe('Paused · 1')
+      expect(query('.hl-paused-list .hl-paused-tag')?.textContent).toBe('Paused')
+    } else {
+      expect(query('.hl-paused-divider')).toBeNull()
+      expect(button('Check in Read').disabled).toBe(false)
+    }
     await click('Open menu')
     await click('Timeline')
     if (action === 'Pause habit') expect(query('.habits-strip')).toBeNull()
@@ -120,10 +124,11 @@ it('pauses a habit without losing it and restores it to Day', async () => {
 })
 
 it('edits habits, cancels deletion and removes confirmed habits from both views', async () => {
+  vi.useFakeTimers()
   let name = 'Walk'
   const server = serve({route:(url,request) => {
     if (url.pathname === '/api/habits') return json(name ? [{
-      id:'h',name,color:'#abcdef',daily_goal:1,repeat_days:'[1,2]',icon:'check',
+      id:'h',name,color:'#749982',daily_goal:1,repeat_days:'[1,2]',icon:'footprints',
     }] : [])
     if (url.pathname === '/api/habits/h/heatmap') return json({logs:[],streak:0})
     if (url.pathname === '/api/habits/h') {
@@ -141,26 +146,33 @@ it('edits habits, cancels deletion and removes confirmed habits from both views'
   expect(query('.habits-strip').textContent).toContain('Walk')
   await click('Open menu')
   await click('Habits')
+  await click('Walk')
   await click('Edit habit')
-  await act(async () => input(query<HTMLInputElement>('.modal input'),'Run'))
-  await click('Delete')
+  await act(async () => input(query<HTMLInputElement>('.hm-name-input'),'Run'))
+  await click('Delete habit')
   await click('Cancel')
   expect(server.requests('/api/habits/h')).toHaveLength(0)
-  await click('Save habit')
-  expect(query('.habit-card h3').textContent).toBe('Run')
+  await click('Save')
+  expect(query('.hd-nav-title').textContent).toBe('Run')
   await click('Edit habit')
+  await click('Delete habit')
   await click('Delete')
-  await click('Delete permanently')
-  expect(query('.habit-card')).toBeNull()
+  expect(query('.hl-row')).toBeNull()
   await click('Open menu')
   await click('Timeline')
   expect(query('.habits-strip')).toBeNull()
+  // Self-echo from local edits/DELETE is suppressed; after the short echo window, a remote 'habits' event refreshes Timeline
+  const habitsCallsBeforeEcho = server.requests('/api/habits').length
+  await server.emit('habits')
+  expect(server.requests('/api/habits')).toHaveLength(habitsCallsBeforeEcho)
+  await act(async () => { vi.advanceTimersByTime(2500) })
   name = 'Remote'
   await server.emit('habits')
   expect(query('.habits-strip').textContent).toContain('Remote')
 })
 
 it('shares the stream across dates, scopes and Habits and resyncs today on foreground events', async () => {
+  vi.useFakeTimers()
   const server = serve()
   await act(async () => root.render(<App/>))
   expect(shownDate()).toBe('December 11')
@@ -180,6 +192,8 @@ it('shares the stream across dates, scopes and Habits and resyncs today on foreg
   expect(shownDate()).toBe('December 10')
   await click('Today')
   expect(shownDate()).toBe('December 12')
+  // Advance past the 1.8s foreground wake coalescing window before testing independent window.focus sync
+  await act(async () => { vi.advanceTimersByTime(2000) })
   server.setToday('2026-12-13')
   await act(async () => window.dispatchEvent(new Event('focus')))
   expect(shownDate()).toBe('December 13')
@@ -349,7 +363,8 @@ it('handles Android back one layer at a time before minimizing', async () => {
   await click('Open menu')
   await back()
   expect(query('.menu-open')).toBeNull()
-  expect(query('.topbar strong').textContent).toBe('Habits')
+  expect(query('.topbar')).toBeNull()
+  expect(query('.hl-title').textContent).toBe('Habits')
   await back()
   expect(shownDate()).toBe('December 11')
   await click('New entry')
@@ -934,7 +949,7 @@ it('cancels an active drag on Android back instead of minimizing', async () => {
   android.platform.mockReturnValueOnce('android')
   const server = serve({ initialEntries: [entry('one', 'One'), entry('two', 'Two')] })
   await act(async () => root.render(<App />))
-  const back = () => act(async () => android.listen.mock.calls.at(-1)![1]())
+  const back = () => act(async () => android.listen.mock.calls.findLast(([name]) => name === 'backButton')![1]())
   const dayZone = query('.day-entries.drop-zone')
   const hitTest = Object.getOwnPropertyDescriptor(document, 'elementFromPoint')
   Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => dayZone })
@@ -1362,7 +1377,7 @@ it('flushes unsaved Detail changes when closing via X, backdrop, Escape, or Andr
   })
 
   await act(async () => root.render(<App />))
-  const back = () => act(async () => android.listen.mock.calls.at(-1)![1]())
+  const back = () => act(async () => android.listen.mock.calls.findLast(([name]) => name === 'backButton')![1]())
 
   // 1. Close via top-right X button
   await click('Initial')
@@ -2216,4 +2231,90 @@ it('preserves reverting back to server baseline while an earlier autosave PATCH 
   expect(patches).toHaveLength(4)
   expect(saveBtn().textContent).toBe('Saved')
   expect(saveBtn().disabled).toBe(true)
+})
+
+it('does not refetch entry detail after local autosave bumps version, syncs concurrent child changes, and suppresses self entries SSE echo', async () => {
+  vi.useFakeTimers()
+  let current: Entry = { ...entry('auto1', 'Initial'), content_md: 'body', version: 1, children: [] }
+  let detailGets = 0
+  let habitsGets = 0
+  let focusGets = 0
+  let entriesGets = 0
+  const server = serve({
+    initialEntries: [current],
+    route: (url, request) => {
+      if (url.pathname === '/api/entries') {
+        entriesGets++
+        return json([current])
+      }
+      if (url.pathname === '/api/habits') {
+        habitsGets++
+        return json([])
+      }
+      if (url.pathname.startsWith('/api/focus/')) {
+        focusGets++
+        return json(null)
+      }
+      if (url.pathname === '/api/entries/auto1') {
+        if ((request.method ?? 'GET') === 'GET') {
+          detailGets++
+          return json(current)
+        }
+        if (request.method === 'PATCH') {
+          const body = JSON.parse(String(request.body)) as { title?: string; content_md?: string }
+          const remoteChild: Entry = { ...entry('child-remote', 'Added from MCP'), parent_id: 'auto1', version: 1 }
+          current = {
+            ...current,
+            title: body.title ?? current.title,
+            content_md: body.content_md ?? current.content_md,
+            version: current.version + 1,
+            children: [remoteChild],
+          }
+          // Server PATCH returns parent row WITHOUT children (matching server/src/app.ts)
+          const { children: _omitted, ...patchResponse } = current
+          return json(patchResponse)
+        }
+      }
+    },
+  })
+
+  await act(async () => root.render(<App />))
+  await click('Initial')
+  expect(detailGets).toBe(1)
+
+  const habitsBeforeEdit = habitsGets
+  const focusBeforeEdit = focusGets
+  const entriesBeforeEdit = entriesGets
+
+  await act(async () => input(query<HTMLInputElement>('.detail-title'), 'Updated title'))
+  await act(async () => { vi.advanceTimersByTime(600) })
+
+  // Local autosave refreshes ONLY entries + badges, NOT habits/focus, does NOT re-GET /api/entries/auto1,
+  // AND still picks up the concurrent remote child from the authoritative list snapshot!
+  expect(detailGets).toBe(1)
+  expect(entriesGets).toBe(entriesBeforeEdit + 1)
+  expect(habitsGets).toBe(habitsBeforeEdit)
+  expect(focusGets).toBe(focusBeforeEdit)
+  expect(query('.modal')?.textContent).toContain('Added from MCP')
+
+  // Self-produced SSE 'entries' echo is suppressed (no second entries refresh)
+  await server.emit('entries')
+  expect(entriesGets).toBe(entriesBeforeEdit + 1)
+  expect(detailGets).toBe(1)
+
+  // A remote child-only change (parent version unchanged) updates Detail children on SSE refresh
+  current = {
+    ...current,
+    children: [{ ...current.children![0], title: 'Updated from MCP', status: 'completed', version: 2 }],
+  }
+  await server.emit('entries')
+  expect(entriesGets).toBe(entriesBeforeEdit + 2)
+  expect(query('.modal')?.textContent).toContain('Updated from MCP')
+  expect(detailGets).toBe(1)
+
+  // A subsequent genuine remote parent update with higher version DOES refresh entries and detail
+  current = { ...current, title: 'Remote edit', version: current.version + 1 }
+  await server.emit('entries')
+  expect(entriesGets).toBe(entriesBeforeEdit + 3)
+  expect(detailGets).toBe(2)
 })

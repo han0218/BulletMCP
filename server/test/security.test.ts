@@ -68,11 +68,67 @@ test('rate limiting tracks IPs, repeated authentication failures and request vol
   assert.equal((await app.request('/healthz')).status, 200)
   const proxied = createApp(db, { token: 'api', userId: 'u', trustProxy: true })
   const auth = { authorization: 'Bearer api', 'X-Real-IP': '192.0.2.1' }
-  for (let i = 0; i < 180; i++) {
+  for (let i = 0; i < 600; i++) {
     assert.equal((await proxied.request('/api/context', { headers: auth })).status, 200)
   }
   assert.equal((await proxied.request('/api/context', { headers: auth })).status, 429)
   assert.equal((await proxied.request('/api/context', { headers: { ...auth, 'X-Real-IP': '192.0.2.2' } })).status, 200)
+})
+
+test('closes backpressured zombie SSE streams after 3 consecutive stalled heartbeats while keeping active readers open', async t => {
+  const db = openDatabase(':memory:')
+  const app = createApp(db, {
+    token: 'api-zombie-test-token',
+    userId: 'u',
+    eventStreamHeartbeatMs: 25,
+  })
+  t.after(() => { app.closeEventStreams(); db.close() })
+  const headers = { authorization: 'Bearer api-zombie-test-token' }
+
+  // Open 1 active stream that drains frames + 4 stalled zombie streams that never read (filling all 5 per-user slots)
+  const activeRes = await app.request('/api/events', { headers })
+  assert.equal(activeRes.status, 200)
+  const activeReader = activeRes.body!.getReader()
+  let activeClosed = false
+  const drainActive = (async () => {
+    try {
+      while (true) {
+        const chunk = await activeReader.read()
+        if (chunk.done) { activeClosed = true; break }
+      }
+    } catch {
+      activeClosed = true
+    }
+  })()
+
+  const zombieStreams: ReadableStream<Uint8Array>[] = []
+  for (let i = 0; i < 4; i++) {
+    const res = await app.request('/api/events', { headers })
+    assert.equal(res.status, 200)
+    zombieStreams.push(res.body!)
+  }
+  // 6th stream is immediately rejected with 429 Too many event streams
+  const rejected = await app.request('/api/events', { headers })
+  assert.equal(rejected.status, 429)
+  assert.deepEqual(await rejected.json(), { error: 'Too many event streams' })
+
+  // Wait for >= 3 stalled heartbeat ticks (~130ms > 3 * 25ms) so zombie slots are reclaimed
+  await new Promise(resolve => setTimeout(resolve, 160))
+
+  // Active reader must still be alive, while zombie slots are freed so 4 new streams can open immediately
+  assert.equal(activeClosed, false)
+  const replacements: ReadableStream<Uint8Array>[] = []
+  for (let i = 0; i < 4; i++) {
+    const res = await app.request('/api/events', { headers })
+    assert.equal(res.status, 200)
+    replacements.push(res.body!)
+  }
+  assert.equal((await app.request('/api/events', { headers })).status, 429)
+
+  // Clean up
+  await activeReader.cancel()
+  await drainActive
+  await Promise.all([...zombieStreams, ...replacements].map(stream => stream.cancel().catch(() => {})))
 })
 
 test('event stream slots are bounded per user and globally, and released on disconnect and shutdown', async t => {

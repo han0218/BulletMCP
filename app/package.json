@@ -1,6 +1,6 @@
 {
   "name": "bulletmcp-app",
-  "version": "1.5.1",
+  "version": "1.5.4",
   "private": true,
   "type": "module",
   "scripts": {
@@ -15,6 +15,7 @@
     "@capacitor/app": "8.1.2",
     "@capacitor/core": "8.6.3",
     "@fontsource-variable/instrument-sans": "^5.3.0",
+    "@fontsource-variable/newsreader": "^6.0.0",
     "lucide-react": "^1.90.0",
     "react": "^19.2.6",
     "react-dom": "^19.2.6"

@@ -32,10 +32,12 @@ type AppConfig = {
   releaseUploadToken?: string
   maxApkBytes?: number
   releaseWriteStreamFactory?: WriteStreamFactory
+  eventStreamHeartbeatMs?: number
 }
 type IpWindow = { expires: number, requests: number, failures: Record<Surface, number> }
 
 const EXTRA_USER_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/
+const CLIENT_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/
 const MIN_EXTRA_TOKEN_LENGTH = 16
 const WHITESPACE_PATTERN = /\s/
 
@@ -145,11 +147,13 @@ export function parseExtraApiTokens(
 }
 
 const windowMs = 60_000
-const requestsPerWindow = 180
+const requestsPerWindow = 600
 const failuresPerWindow = 10
 const maxTrackedIps = 10_000
 const maxEventStreams = 15
 const maxEventStreamsPerUser = 5
+const defaultEventStreamHeartbeatMs = 15_000
+const maxStalledHeartbeats = 3
 
 async function jsonObject(c: Context<Env>): Promise<Record<string, unknown>> {
   let value: unknown
@@ -199,7 +203,7 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
   let stopping = false
   const activeStreams = new Set<() => void>()
   const activeStreamsByUser = new Map<string, Set<() => void>>()
-  const listenersByUser = new Map<string, Set<(resource: string) => void>>()
+  const listenersByUser = new Map<string, Set<(resource: string, origin?: string) => void>>()
   const canOpenStream = (targetUserId: string) =>
     !stopping
     && activeStreams.size < maxEventStreams
@@ -222,10 +226,15 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
     }
     return removed
   }
-  const notify = (targetUserId: string, resource: string) => {
+  // Advisory client-reported echo attribution hint only (never a security identity or credential).
+  const readClientId = (c: Context<Env>): string | undefined => {
+    const raw = c.req.header('X-Client-Id')?.trim()
+    return raw && CLIENT_ID_PATTERN.test(raw) ? raw : undefined
+  }
+  const notify = (targetUserId: string, resource: string, origin?: string) => {
     const userListeners = listenersByUser.get(targetUserId)
     if (!userListeners) return
-    for (const listener of userListeners) listener(resource)
+    for (const listener of userListeners) listener(resource, origin)
   }
   const closeEventStreams = () => {
     stopping = true
@@ -256,7 +265,7 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
   const apiCors = cors({
     origin: origin => origin !== '*' && origin !== 'null' && origins.has(origin) ? origin : undefined,
     allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowHeaders: ['Authorization', 'Content-Type'],
+    allowHeaders: ['Authorization', 'Content-Type', 'X-Client-Id'],
     exposeHeaders: ['X-APK-SHA256'],
   })
   // Known paths handle their preflights separately so unknown OPTIONS still return 404.
@@ -369,21 +378,48 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
     if (c.req.method === 'HEAD') return c.newResponse(null, 200, headers)
     if (!canOpenStream(userId)) return streamUnavailable(c)
     const encoder = new TextEncoder()
-    const pending = new Set<string>()
+    const pending = new Map<string, string | null>()
     let controller: ReadableStreamDefaultController<Uint8Array>
     const signal = c.req.raw.signal
-    const write = (frame: string) => controller.enqueue(encoder.encode(frame))
-    const flush = () => {
-      for (const resource of pending) {
-        if ((controller.desiredSize ?? 0) <= 0) break
-        pending.delete(resource)
-        write(`event: change\ndata: ${JSON.stringify({ resource })}\n\n`)
+    const heartbeatMs = Math.max(5, config.eventStreamHeartbeatMs ?? defaultEventStreamHeartbeatMs)
+    let stalledHeartbeats = 0
+    const write = (frame: string) => {
+      try {
+        controller.enqueue(encoder.encode(frame))
+      } catch {
+        close()
       }
     }
-    const send = (resource: string) => { pending.add(resource); flush() }
+    const flush = () => {
+      if ((controller.desiredSize ?? 0) > 0) stalledHeartbeats = 0
+      for (const [resource, origin] of pending) {
+        if ((controller.desiredSize ?? 0) <= 0) break
+        pending.delete(resource)
+        const payload = origin ? { resource, origin } : { resource }
+        write(`event: change\ndata: ${JSON.stringify(payload)}\n\n`)
+      }
+    }
+    const send = (resource: string, origin?: string) => {
+      const normalizedOrigin = origin ?? null
+      if (!pending.has(resource)) {
+        pending.set(resource, normalizedOrigin)
+      } else if (pending.get(resource) !== normalizedOrigin) {
+        // Coalesced notifications from distinct clients or MCP drop origin so no client suppresses them.
+        pending.set(resource, null)
+      }
+      flush()
+    }
     const heartbeat = setInterval(() => {
-      if ((controller.desiredSize ?? 0) > 0) write(': heartbeat\n\n')
-    }, 15_000)
+      if ((controller.desiredSize ?? 0) > 0) {
+        stalledHeartbeats = 0
+        write(': heartbeat\n\n')
+      } else {
+        stalledHeartbeats++
+        if (stalledHeartbeats >= maxStalledHeartbeats) {
+          close()
+        }
+      }
+    }, heartbeatMs)
     const cleanup = () => {
       unregisterStream(userId, close)
       const userListeners = listenersByUser.get(userId)
@@ -403,9 +439,12 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
       start(stream) {
         controller = stream
         write(': connected\n\n')
-        write('event: ready\ndata: {}\n\n')
+        write('event: ready\ndata: {"origin":true}\n\n')
       },
-      pull: flush,
+      pull: () => {
+        stalledHeartbeats = 0
+        flush()
+      },
       cancel: cleanup,
     }, { highWaterMark: 2 })
     let userListeners = listenersByUser.get(userId)
@@ -441,13 +480,13 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
   api('POST', '/api/entries', async c => {
     const userId = c.get('userId')
     const item = entries.create(userId, await jsonObject(c))
-    notify(userId, 'entries')
+    notify(userId, 'entries', readClientId(c))
     return c.json(item, 201)
   })
   api('PATCH', '/api/entries/:id', async c => {
     const userId = c.get('userId')
     const item = entries.update(userId, c.req.param('id'), await jsonObject(c))
-    notify(userId, 'entries')
+    notify(userId, 'entries', readClientId(c))
     return c.json(item)
   })
   api('DELETE', '/api/entries/:id', c => {
@@ -457,14 +496,14 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
       throw new DomainError(400, 'Invalid cascade flag')
     }
     const item = entries.deleteEntry(userId, c.req.param('id'), cascadeParam === 'true')
-    notify(userId, 'entries')
+    notify(userId, 'entries', readClientId(c))
     return c.json(item)
   })
   api('POST', '/api/entries/:id/move', async c => {
     const userId = c.get('userId')
     const body = await jsonObject(c)
     const { item, changed } = entries.moveEntry(userId, c.req.param('id'), body)
-    if (changed) notify(userId, 'entries')
+    if (changed) notify(userId, 'entries', readClientId(c))
     return c.json(item)
   })
   api('POST', '/api/entries/:id/migrate', async c => {
@@ -474,7 +513,7 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
       throw new DomainError(400, 'Invalid reassign flag')
     }
     const item = entries.migrate(userId, c.req.param('id'), body.scope, body.scope_key, body.reassign ?? false)
-    notify(userId, 'entries')
+    notify(userId, 'entries', readClientId(c))
     return c.json(item, 201)
   })
   api('GET', '/api/focus/:date', c => c.json(focus.get(c.get('userId'), c.req.param('date'))))
@@ -482,33 +521,33 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
     const userId = c.get('userId')
     const body = await jsonObject(c)
     const result = focus.set(userId, c.req.param('date'), body.content, body.base_version)
-    notify(userId, 'daily_focus')
+    notify(userId, 'daily_focus', readClientId(c))
     return c.json(result)
   })
   api('GET', '/api/habits', c => c.json(habits.list(c.get('userId'), c.req.query('date'), c.req.query('includePaused') === '1')))
   api('POST', '/api/habits', async c => {
     const userId = c.get('userId')
     const habit = habits.create(userId, await jsonObject(c))
-    notify(userId, 'habits')
+    notify(userId, 'habits', readClientId(c))
     return c.json(habit, 201)
   })
   api('PATCH', '/api/habits/:id', async c => {
     const userId = c.get('userId')
     const habit = habits.update(userId, c.req.param('id'), await jsonObject(c))
-    notify(userId, 'habits')
+    notify(userId, 'habits', readClientId(c))
     return c.json(habit)
   })
   api('DELETE', '/api/habits/:id', c => {
     const userId = c.get('userId')
     habits.delete(userId, c.req.param('id'))
-    notify(userId, 'habits')
+    notify(userId, 'habits', readClientId(c))
     return c.body(null, 204)
   })
   api('PUT', '/api/habits/:id/logs/:date', async c => {
     const userId = c.get('userId')
     const body = await jsonObject(c)
     const log = habits.log(userId, c.req.param('id'), c.req.param('date'), body.count)
-    notify(userId, 'habit_logs')
+    notify(userId, 'habit_logs', readClientId(c))
     return c.json(log)
   })
   api('GET', '/api/habits/:id/heatmap', c => c.json(habits.heatmap(c.get('userId'), c.req.param('id'), Number(c.req.query('days') ?? 365))))

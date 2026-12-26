@@ -148,3 +148,57 @@ test('SSE broadcasts a successful write to an authenticated listener', async () 
   await fetchReader.cancel()
   db.close()
 })
+
+test('SSE attributes origin for single-client writes and drops origin when coalesced across different clients or MCP', async () => {
+  const db = openDatabase(':memory:')
+  const app = createApp(db, { token: 'secret', userId: 'u' })
+  const decoder = new TextDecoder()
+  const parseData = (chunk: Uint8Array) => {
+    const text = decoder.decode(chunk)
+    const dataLine = text.split('\n').find(line => line.startsWith('data:'))
+    return dataLine ? JSON.parse(dataLine.slice(5)) as Record<string, unknown> : null
+  }
+
+  // 1. Open stream; highWaterMark=2 is immediately full with ': connected' + 'event: ready' (backpressured until read)
+  const res = await app.request('/api/events', { headers: { authorization: 'Bearer secret' } })
+  assert.equal(res.status, 200)
+  const reader = res.body!.getReader()
+
+  // Two writes from the SAME client while backpressured coalesce into ONE frame preserving origin
+  for (const title of ['A1', 'A2']) {
+    const created = await app.request('/api/entries', {
+      method: 'POST',
+      headers: { authorization: 'Bearer secret', 'content-type': 'application/json', 'x-client-id': 'client_a' },
+      body: JSON.stringify({ type: 'task', title, scope: 'day', scope_key: '2026-12-11' }),
+    })
+    assert.equal(created.status, 201)
+  }
+
+  assert.match(decoder.decode((await reader.read()).value), /: connected/)
+  const readyPayload = parseData((await reader.read()).value!)
+  assert.deepEqual(readyPayload, { origin: true })
+  const sameClientPayload = parseData((await reader.read()).value!)
+  assert.deepEqual(sameClientPayload, { resource: 'entries', origin: 'client_a' })
+
+  // 2. Fill highWaterMark=2 again on a fresh stream, then coalesce client_a + client_b -> origin MUST be dropped!
+  await reader.cancel()
+  const res2 = await app.request('/api/events', { headers: { authorization: 'Bearer secret' } })
+  const reader2 = res2.body!.getReader()
+  await app.request('/api/entries', {
+    method: 'POST',
+    headers: { authorization: 'Bearer secret', 'content-type': 'application/json', 'x-client-id': 'client_a' },
+    body: JSON.stringify({ type: 'task', title: 'From A', scope: 'day', scope_key: '2026-12-11' }),
+  })
+  await app.request('/api/entries', {
+    method: 'POST',
+    headers: { authorization: 'Bearer secret', 'content-type': 'application/json', 'x-client-id': 'client_b' },
+    body: JSON.stringify({ type: 'task', title: 'From B', scope: 'day', scope_key: '2026-12-11' }),
+  })
+  await reader2.read() // : connected
+  await reader2.read() // event: ready
+  const mixedPayload = parseData((await reader2.read()).value!)
+  assert.deepEqual(mixedPayload, { resource: 'entries' })
+
+  await reader2.cancel()
+  db.close()
+})

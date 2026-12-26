@@ -1,7 +1,9 @@
 @import '@fontsource-variable/instrument-sans';
+@import '@fontsource-variable/newsreader';
 :root {
-  font-family:
-    'Instrument Sans Variable', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --font-serif: 'Newsreader Variable', 'Newsreader', Georgia, serif;
+  --font-sans: 'Instrument Sans Variable', -apple-system, BlinkMacSystemFont, sans-serif;
+  font-family: var(--font-sans);
   color: var(--ink);
   background: var(--page);
   font-synthesis: none;
@@ -267,6 +269,7 @@ h2 {
   font-size: 13px;
   color: var(--soft);
   padding: 11px 0;
+  font-variant-numeric: tabular-nums;
 }
 .is-today .group-label {
   color: var(--gold);
@@ -301,6 +304,7 @@ h2 {
 .bottom-nav span {
   font-size: 9px;
   margin-left: 5px;
+  font-variant-numeric: tabular-nums;
 }
 .add-button {
   position: fixed;
@@ -318,7 +322,7 @@ h2 {
   position: fixed;
   inset: 0;
   background: #000b;
-  z-index: 10;
+  z-index: 20;
 }
 .modal-overlay {
   display: flex;
@@ -447,7 +451,7 @@ h2 {
 .notice,
 .toast {
   position: fixed;
-  z-index: 20;
+  z-index: 9;
   background: #343434;
   border: 1px solid #555;
   border-radius: var(--radius-toast);
@@ -902,7 +906,7 @@ textarea,
   bottom: calc(95px + env(safe-area-inset-bottom, 0px));
 }
 .notice {
-  top: calc(82px + env(safe-area-inset-top, 0px));
+  top: calc(84px + env(safe-area-inset-top, 0px));
 }
 .focus-card .outlined {
   margin-top: 12px;
@@ -1010,7 +1014,6 @@ textarea,
   --gold: #ceb58b;
   --wash: #302c24;
   --rail: 216px;
-  --serif: Georgia, 'Times New Roman', serif;
   /* Concentric border-radius system (R_outer = R_inner + padding) */
   --nav-pad: 5px;
   --radius-nav-item: 20px;
@@ -1068,9 +1071,12 @@ textarea {
 .brand,
 .mini h3,
 .page-heading h1 {
-  font-family: var(--serif);
+  font-family: var(--font-serif);
   font-weight: 400;
   letter-spacing: -0.035em;
+}
+.date-nav h1 {
+  font-variant-numeric: tabular-nums;
 }
 h1 {
   font-size: clamp(34px, 4vw, 55px);
@@ -1131,7 +1137,7 @@ h1 {
 }
 .menu-open .rail {
   display: flex;
-  z-index: 11;
+  z-index: 21;
   width: min(310px, 86vw);
 }
 .brand,
@@ -1278,7 +1284,7 @@ h1 {
   margin-top: 28px;
 }
 .focus-card label {
-  font: 20px/1.3 var(--serif);
+  font: 20px/1.3 var(--font-serif);
   color: var(--ink);
 }
 .focus-card textarea {
@@ -1347,6 +1353,7 @@ h1 {
 }
 .streak {
   gap: 6px;
+  font-variant-numeric: tabular-nums;
 }
 .habit-card,
 .focus-card {
@@ -1361,7 +1368,7 @@ h1 {
 }
 .modal h2 {
   padding-right: 32px;
-  font: 30px var(--serif);
+  font: 30px var(--font-serif);
 }
 .overlay {
   background: #050604aa;

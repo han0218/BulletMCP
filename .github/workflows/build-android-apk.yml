@@ -10,7 +10,7 @@ on:
       - 'v*'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -86,30 +86,18 @@ jobs:
           archive: false
           if-no-files-found: error
 
-      - name: Publish signed APK to update server (optional)
+      - name: Publish signed APK to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
-          RELEASE_UPLOAD_URL: ${{ secrets.RELEASE_UPLOAD_URL }}
-          RELEASE_UPLOAD_TOKEN: ${{ secrets.RELEASE_UPLOAD_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           APK_PATH: ${{ steps.build-apk.outputs.apk_path }}
           APK_TYPE: ${{ steps.build-apk.outputs.apk_type }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           if [ "$APK_TYPE" != "release" ]; then
-            echo "Skipping update server publish for $TAG_NAME: signed release APK was not built (apk_type=$APK_TYPE)."
-            exit 0
-          fi
-
-          missing_publish=()
-          for var in RELEASE_UPLOAD_URL RELEASE_UPLOAD_TOKEN; do
-            if [ -z "${!var:-}" ]; then
-              missing_publish+=("$var")
-            fi
-          done
-          if [ "${#missing_publish[@]}" -gt 0 ]; then
-            echo "Skipping update server publish for $TAG_NAME: optional publish secrets not configured (${missing_publish[*]})."
-            exit 0
+            echo "Expected signed release APK for tag publish ($TAG_NAME), got apk_type=$APK_TYPE" >&2
+            exit 1
           fi
 
           VERSION_NAME="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]+"([^"]+)".*/\1/p' app/android/app/build.gradle | head -n 1)"
@@ -123,22 +111,18 @@ jobs:
             exit 1
           fi
 
-          BASE_URL="${RELEASE_UPLOAD_URL%/}"
-          case "$BASE_URL" in
-            */api/app/update/publish) PUBLISH_URL="$BASE_URL" ;;
-            *) PUBLISH_URL="$BASE_URL/api/app/update/publish" ;;
-          esac
+          SHA_PATH="${APK_PATH}.sha256"
+          (cd "$(dirname "$APK_PATH")" && sha256sum "$(basename "$APK_PATH")") > "$SHA_PATH"
 
-          curl --fail-with-body -sS \
-            --connect-timeout 15 \
-            --max-time 180 \
-            --retry 2 \
-            --retry-delay 3 \
-            -X POST "$PUBLISH_URL" \
-            -H "Authorization: Bearer $RELEASE_UPLOAD_TOKEN" \
-            -H "Content-Type: application/vnd.android.package-archive" \
-            -H "X-App-Version: $VERSION_NAME" \
-            -H "X-App-Version-Code: $VERSION_CODE" \
-            -H "X-App-Channel: stable" \
-            -H "X-App-Notes: Release $TAG_NAME" \
-            --data-binary "@$APK_PATH"
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "$APK_PATH" "$SHA_PATH" --clobber
+          else
+            prerelease_args=()
+            case "$TAG_NAME" in
+              *-*) prerelease_args+=(--prerelease) ;;
+            esac
+            gh release create "$TAG_NAME" "$APK_PATH" "$SHA_PATH" \
+              --title "$TAG_NAME" \
+              --notes "Signed APK $TAG_NAME (versionCode $VERSION_CODE)" \
+              "${prerelease_args[@]}"
+          fi

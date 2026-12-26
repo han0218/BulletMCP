@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Api, ApiError, loadConnection, saveConnection } from './lib/storage'
+import { Api, ApiError, loadConnection, saveConnection, type SseChangeMeta } from './lib/storage'
 import type { Connection, DailyFocus, Entry, Habit, Scope } from './lib/types'
-import { dateKey, keyFor, parseDate } from './lib/date'
+import { dateKey, dateKeyInTimeZone, keyFor, msSinceMidnightInTimeZone, msUntilNextMidnightInTimeZone, parseDate } from './lib/date'
 import type { MoveTarget } from './useEntryDrag'
 
 const isActiveEntry = (item: Entry) => !['completed', 'cancelled', 'migrated', 'scheduled'].includes(item.status)
@@ -9,6 +9,16 @@ const VIEW_CACHE_TTL_MS = 15_000
 const VIEW_CACHE_MAX_ENTRIES = 32
 const NAV_BURST_WINDOW_MS = 250
 const NAV_DEBOUNCE_MS = 180
+const CONTEXT_REUSE_TTL_MS = 30_000
+const MIDNIGHT_CONFIRM_MARGIN_MS = 120_000
+const HABIT_SSE_SUPPRESS_TTL_MS = 1500
+const RESOURCE_SSE_SUPPRESS_TTL_MS = 2000
+const WAKE_SYNC_COALESCE_MS = 1800
+
+export type RefreshResource = 'entries' | 'habits' | 'focus' | 'badges'
+export type SseResource = 'entries' | 'habits' | 'habit_logs' | 'daily_focus'
+
+const ALL_REFRESH_RESOURCES: readonly RefreshResource[] = ['entries', 'habits', 'focus', 'badges']
 
 type CachedView = {
   entries: Entry[]
@@ -22,7 +32,15 @@ type CacheStore = {
   api: Api | null
   views: Map<string, CachedView>
   habits: Map<string, { value: Habit[]; fetchedAt: number }>
+  focus: Map<string, { value: DailyFocus | null; fetchedAt: number }>
   badges: Map<string, { value: Record<Scope, number>; fetchedAt: number }>
+}
+
+type InFlightRefresh = {
+  key: string
+  resources: Set<RefreshResource>
+  force: boolean
+  promise: Promise<void>
 }
 
 function setBoundedCache<T>(map: Map<string, T>, key: string, value: T) {
@@ -201,6 +219,10 @@ export function useJournal() {
   const [scope, setScope] = useState<Scope>('day')
   const [date, setDate] = useState(new Date())
   const [today, setToday] = useState(() => dateKey(new Date()))
+  const [timeZone, setTimeZone] = useState<string | null>(null)
+  const [contextReady, setContextReady] = useState(false)
+  const contextReadyRef = useRef(contextReady)
+  contextReadyRef.current = contextReady
   const [entries, setEntries] = useState<Entry[]>([])
   const [habits, setHabits] = useState<Habit[]>([])
   const [focus, setFocus] = useState<{api: Api, date: string, value: DailyFocus | null}>()
@@ -209,7 +231,31 @@ export function useJournal() {
   const [error, setError] = useState('')
   const [authError, setAuthError] = useState(false)
   const [habitRevision, setHabitRevision] = useState(0)
-  const requestSequence = useRef(0)
+  const [habitForegroundSyncSeq, setHabitForegroundSyncSeq] = useState(0)
+  const resourceSeqRef = useRef<Record<RefreshResource, number>>({ entries: 0, habits: 0, focus: 0, badges: 0 })
+  const bumpResourceSeqs = useCallback((resources: readonly RefreshResource[] = ALL_REFRESH_RESOURCES) => {
+    for (const resource of resources) {
+      resourceSeqRef.current[resource]++
+    }
+  }, [])
+  const inFlightRefreshesRef = useRef<Set<InFlightRefresh>>(new Set())
+  const pendingTrailingRefreshRef = useRef<{ key: string; resources: Set<RefreshResource> } | null>(null)
+  const pendingAfterRateLimitRef = useRef<{ context: boolean; habits: boolean; resources: Set<RefreshResource> }>({
+    context: false,
+    habits: false,
+    resources: new Set(),
+  })
+  const queueAfterRateLimit = useCallback((patch: {
+    context?: boolean
+    habits?: boolean
+    resources?: readonly RefreshResource[]
+  }) => {
+    if (patch.context) pendingAfterRateLimitRef.current.context = true
+    if (patch.habits) pendingAfterRateLimitRef.current.habits = true
+    if (patch.resources) {
+      for (const res of patch.resources) pendingAfterRateLimitRef.current.resources.add(res)
+    }
+  }, [])
   const serverEntriesRef = useRef<Entry[]>([])
   const serverBadgesRef = useRef<Record<Scope, number>>({ day: 0, week: 0, month: 0, year: 0 })
   const pendingMovesRef = useRef<PendingMove[]>([])
@@ -219,17 +265,26 @@ export function useJournal() {
   dateRef.current = date
   const authFailed = useRef(false)
   const todayRef = useRef(today)
+  const timeZoneRef = useRef<string | null>(timeZone)
+  timeZoneRef.current = timeZone
   const api = useMemo(() => connection ? new Api(connection) : null, [connection])
-  const cacheRef = useRef<CacheStore>({ api: null, views: new Map(), habits: new Map(), badges: new Map() })
+  const apiRef = useRef<Api | null>(api)
+  apiRef.current = api
+  const contextPromiseRef = useRef<Promise<string | null> | null>(null)
+  const lastContextSyncAtRef = useRef(0)
+  const lastWakeSyncAtRef = useRef(0)
+  const streamReadyRef = useRef(false)
+  const cacheRef = useRef<CacheStore>({ api: null, views: new Map(), habits: new Map(), focus: new Map(), badges: new Map() })
   if (cacheRef.current.api !== api) {
-    cacheRef.current = { api, views: new Map(), habits: new Map(), badges: new Map() }
+    cacheRef.current = { api, views: new Map(), habits: new Map(), focus: new Map(), badges: new Map() }
   }
   const cacheEpochRef = useRef(0)
-  const invalidateCache = useCallback(() => {
+  const invalidateCache = useCallback((resources?: readonly RefreshResource[]) => {
     cacheEpochRef.current++
     cacheRef.current.views.clear()
-    cacheRef.current.habits.clear()
-    cacheRef.current.badges.clear()
+    if (!resources || resources.includes('habits')) cacheRef.current.habits.clear()
+    if (!resources || resources.includes('focus')) cacheRef.current.focus.clear()
+    if (!resources || resources.includes('badges')) cacheRef.current.badges.clear()
   }, [])
   const navLoadedApiRef = useRef<Api | null>(null)
   const lastScopeRef = useRef<Scope | null>(null)
@@ -246,10 +301,78 @@ export function useJournal() {
     invalidateCache()
     setAuthError(true)
   }, [invalidateCache])
+  const inFlightMutationsRef = useRef<Record<SseResource, Set<{ settled: boolean; consumedWhileInFlight: boolean }>>>({
+    entries: new Set(),
+    habits: new Set(),
+    habit_logs: new Set(),
+    daily_focus: new Set(),
+  })
+  const suppressUntilRef = useRef<Record<SseResource, number>>({
+    entries: 0,
+    habits: 0,
+    habit_logs: 0,
+    daily_focus: 0,
+  })
+  const clearAllSuppressTokens = useCallback(() => {
+    suppressUntilRef.current.entries = 0
+    suppressUntilRef.current.habits = 0
+    suppressUntilRef.current.habit_logs = 0
+    suppressUntilRef.current.daily_focus = 0
+  }, [])
   const refreshHabits = useCallback(() => {
     cacheRef.current.views.clear()
     cacheRef.current.habits.clear()
     setHabitRevision(revision => revision + 1)
+  }, [])
+  const refreshHabitsSoft = useCallback(() => {
+    cacheRef.current.views.clear()
+    cacheRef.current.habits.clear()
+    setHabitForegroundSyncSeq(seq => seq + 1)
+  }, [])
+  const consumeResourceSuppress = useCallback((resource: SseResource) => {
+    const inFlightSet = inFlightMutationsRef.current[resource]
+    for (const token of inFlightSet) {
+      if (!token.consumedWhileInFlight) {
+        token.consumedWhileInFlight = true
+        return true
+      }
+    }
+    const now = Date.now()
+    if (suppressUntilRef.current[resource] > now) {
+      // Single-slot suppression: consume at most one coalesced echo frame so concurrent writes never leave stale tokens.
+      suppressUntilRef.current[resource] = 0
+      return true
+    }
+    suppressUntilRef.current[resource] = 0
+    return false
+  }, [])
+  const patchHabitCount = useCallback((habitId: string, day: string, count: number) => {
+    setHabits(prev => {
+      if (dateKey(dateRef.current) !== day) return prev
+      let changed = false
+      const next = prev.map(item => {
+        if (item.id !== habitId) return item
+        if (item.count === count) return item
+        changed = true
+        return { ...item, count }
+      })
+      return changed ? next : prev
+    })
+    const cachedDay = cacheRef.current.habits.get(day)
+    if (cachedDay) {
+      cacheRef.current.habits.set(day, {
+        ...cachedDay,
+        value: cachedDay.value.map(item => item.id === habitId ? { ...item, count } : item),
+      })
+    }
+    for (const [key, view] of cacheRef.current.views.entries()) {
+      if (key.endsWith(`|${day}`)) {
+        cacheRef.current.views.set(key, {
+          ...view,
+          habits: view.habits.map(item => item.id === habitId ? { ...item, count } : item),
+        })
+      }
+    }
   }, [])
   const dateString = dateKey(date), activeKey = keyFor(scope,date)
   const badgeQuery = useMemo(() => {
@@ -282,61 +405,301 @@ export function useJournal() {
     setBadges(projected.badges)
     setError('')
   }, [])
-  const refresh = useCallback(async (options?: { force?: boolean }) => {
+  const refresh = useCallback(async (options?: {
+    force?: boolean
+    resources?: readonly RefreshResource[]
+    coalesceInFlight?: boolean
+    trailingOnInFlight?: boolean
+  }) => {
     if (!api || !navigator.onLine || authFailed.current) return
     const force = options?.force ?? true
+    const coalesceInFlight = options?.coalesceInFlight ?? false
+    const trailingOnInFlight = options?.trailingOnInFlight ?? false
+    const requestedList = options?.resources && options.resources.length > 0
+      ? options.resources
+      : ALL_REFRESH_RESOURCES
+    const requested = new Set<RefreshResource>(requestedList)
+    const isFull = requested.size === ALL_REFRESH_RESOURCES.length
     const now = Date.now()
-    if (force) {
-      invalidateCache()
-    } else {
+
+    if (!force && isFull) {
       const cachedView = cacheRef.current.views.get(viewKey)
       if (cachedView) {
         applyViewData(api, dateString, cachedView.entries, cachedView.habits, cachedView.focus, cachedView.badges, commitSeqRef.current)
         if (now - cachedView.fetchedAt < VIEW_CACHE_TTL_MS) return
       }
     }
-    const sequence = ++requestSequence.current
+
+    const activeForView = [...inFlightRefreshesRef.current].filter(item => item.key === viewKey)
+    if (trailingOnInFlight) {
+      const overlapping = activeForView.find(item => [...requested].some(res => item.resources.has(res)))
+      if (overlapping) {
+        const existingTrailing = pendingTrailingRefreshRef.current
+        if (existingTrailing && existingTrailing.key === viewKey) {
+          for (const res of requested) existingTrailing.resources.add(res)
+        } else {
+          pendingTrailingRefreshRef.current = { key: viewKey, resources: new Set(requested) }
+        }
+        return overlapping.promise
+      }
+    } else {
+      const covering = activeForView.find(
+        item => [...requested].every(res => item.resources.has(res)) && (!force || (coalesceInFlight && item.force)),
+      )
+      if (covering) {
+        return covering.promise
+      }
+    }
+
+    if (force) {
+      invalidateCache(isFull ? undefined : [...requested])
+    }
+
+    const seqs: Partial<Record<RefreshResource, number>> = {}
+    for (const res of requested) {
+      seqs[res] = ++resourceSeqRef.current[res]
+    }
     const startedCacheEpoch = cacheEpochRef.current
     const syncedCommitSeq = commitSeqRef.current
-    try {
-      const params = new URLSearchParams({scope,scope_key:activeKey,include_children:'true',include_subentries:'true'})
-      const cachedHabits = !force ? cacheRef.current.habits.get(dateString) : undefined
-      const habitsPromise = cachedHabits && now - cachedHabits.fetchedAt < VIEW_CACHE_TTL_MS
-        ? Promise.resolve(cachedHabits.value)
-        : api.request<Habit[]>(`/api/habits?date=${dateString}`)
-      const cachedBadges = !force ? cacheRef.current.badges.get(badgeQuery) : undefined
-      const badgesPromise = cachedBadges && now - cachedBadges.fetchedAt < VIEW_CACHE_TTL_MS
-        ? Promise.resolve(cachedBadges.value)
-        : api.request<Record<Scope,number>>(`/api/badges?${badgeQuery}`)
-      const [nextEntries,nextHabits,nextFocus,nextBadges] = await Promise.all([
-        api.request<Entry[]>(`/api/entries?${params}`),
-        habitsPromise,
-        api.request<DailyFocus | null>(`/api/focus/${dateString}`),
-        badgesPromise,
-      ])
-      if (sequence === requestSequence.current) {
-        if (startedCacheEpoch === cacheEpochRef.current) {
-          const completedAt = Date.now()
-          setBoundedCache(cacheRef.current.views, viewKey, {
-            entries: nextEntries,
-            habits: nextHabits,
-            focus: nextFocus,
-            badges: nextBadges,
-            fetchedAt: completedAt,
-          })
-          setBoundedCache(cacheRef.current.habits, dateString, { value: nextHabits, fetchedAt: completedAt })
-          setBoundedCache(cacheRef.current.badges, badgeQuery, { value: nextBadges, fetchedAt: completedAt })
+
+    let entry: InFlightRefresh | null = null
+    const task = (async () => {
+      try {
+        const params = new URLSearchParams({scope,scope_key:activeKey,include_children:'true',include_subentries:'true'})
+
+        const entriesPromise = requested.has('entries')
+          ? api.request<Entry[]>(`/api/entries?${params}`)
+          : Promise.resolve(undefined)
+
+        const cachedHabits = !force ? cacheRef.current.habits.get(dateString) : undefined
+        const habitsPromise = requested.has('habits')
+          ? (cachedHabits && now - cachedHabits.fetchedAt < VIEW_CACHE_TTL_MS
+              ? Promise.resolve(cachedHabits.value)
+              : api.request<Habit[]>(`/api/habits?date=${dateString}`))
+          : Promise.resolve(undefined)
+
+        const cachedFocus = !force ? cacheRef.current.focus.get(dateString) : undefined
+        const focusPromise = requested.has('focus')
+          ? (cachedFocus && now - cachedFocus.fetchedAt < VIEW_CACHE_TTL_MS
+              ? Promise.resolve(cachedFocus.value)
+              : api.request<DailyFocus | null>(`/api/focus/${dateString}`))
+          : Promise.resolve(undefined)
+
+        const cachedBadges = !force ? cacheRef.current.badges.get(badgeQuery) : undefined
+        const badgesPromise = requested.has('badges')
+          ? (cachedBadges && now - cachedBadges.fetchedAt < VIEW_CACHE_TTL_MS
+              ? Promise.resolve(cachedBadges.value)
+              : api.request<Record<Scope,number>>(`/api/badges?${badgeQuery}`))
+          : Promise.resolve(undefined)
+
+        const [nextEntries, nextHabits, nextFocus, nextBadges] = await Promise.all([
+          entriesPromise,
+          habitsPromise,
+          focusPromise,
+          badgesPromise,
+        ])
+
+        const completedAt = Date.now()
+        const cacheValid = startedCacheEpoch === cacheEpochRef.current
+        const entriesFresh = requested.has('entries') && seqs.entries === resourceSeqRef.current.entries
+        const habitsFresh = requested.has('habits') && seqs.habits === resourceSeqRef.current.habits
+        const focusFresh = requested.has('focus') && seqs.focus === resourceSeqRef.current.focus
+        const badgesFresh = requested.has('badges') && seqs.badges === resourceSeqRef.current.badges
+
+        if (isFull && entriesFresh && habitsFresh && focusFresh && badgesFresh) {
+          if (cacheValid) {
+            setBoundedCache(cacheRef.current.views, viewKey, {
+              entries: nextEntries!,
+              habits: nextHabits!,
+              focus: nextFocus!,
+              badges: nextBadges!,
+              fetchedAt: completedAt,
+            })
+            setBoundedCache(cacheRef.current.habits, dateString, { value: nextHabits!, fetchedAt: completedAt })
+            setBoundedCache(cacheRef.current.focus, dateString, { value: nextFocus!, fetchedAt: completedAt })
+            setBoundedCache(cacheRef.current.badges, badgeQuery, { value: nextBadges!, fetchedAt: completedAt })
+          }
+          applyViewData(api, dateString, nextEntries!, nextHabits!, nextFocus!, nextBadges!, syncedCommitSeq)
+          return
         }
-        applyViewData(api, dateString, nextEntries, nextHabits, nextFocus, nextBadges, syncedCommitSeq)
+
+        let appliedAny = false
+        if (entriesFresh || badgesFresh) {
+          if (entriesFresh) serverEntriesRef.current = nextEntries!
+          if (badgesFresh) {
+            serverBadgesRef.current = nextBadges!
+            if (cacheValid) setBoundedCache(cacheRef.current.badges, badgeQuery, { value: nextBadges!, fetchedAt: completedAt })
+          }
+          pendingMovesRef.current = pendingMovesRef.current.filter(
+            op => op.committedAt === undefined || op.committedAt > syncedCommitSeq,
+          )
+          const projected = projectOptimisticState(serverEntriesRef.current, serverBadgesRef.current, pendingMovesRef.current, dateRef.current)
+          if (entriesFresh) setEntries(projected.entries)
+          if (badgesFresh || entriesFresh) setBadges(projected.badges)
+          appliedAny = true
+        }
+        if (habitsFresh) {
+          if (cacheValid) setBoundedCache(cacheRef.current.habits, dateString, { value: nextHabits!, fetchedAt: completedAt })
+          setHabits(nextHabits!)
+          appliedAny = true
+        }
+        if (focusFresh) {
+          if (cacheValid) setBoundedCache(cacheRef.current.focus, dateString, { value: nextFocus!, fetchedAt: completedAt })
+          setFocus(previous => previous?.api === api && previous.date === dateString &&
+            (previous.value?.version ?? 0) > (nextFocus?.version ?? 0) ? previous : { api, date: dateString, value: nextFocus! })
+          appliedAny = true
+        }
+        if (appliedAny) setError('')
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 429) {
+          queueAfterRateLimit({ resources: [...requested] })
+        }
+        const stillCurrent = [...requested].some(res => seqs[res] === resourceSeqRef.current[res])
+        if (!stillCurrent) return
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) reportAuthError()
+        else setError(err instanceof Error ? err.message : 'Connection failed')
+      } finally {
+        if (entry) inFlightRefreshesRef.current.delete(entry)
+        const trailing = pendingTrailingRefreshRef.current
+        if (trailing && trailing.key === viewKey) {
+          const remainingOverlap = [...inFlightRefreshesRef.current].some(
+            item => item.key === viewKey && [...trailing.resources].some(res => item.resources.has(res)),
+          )
+          if (!remainingOverlap) {
+            pendingTrailingRefreshRef.current = null
+            const trailingResources = [...trailing.resources]
+            if (api.isRateLimited()) {
+              queueAfterRateLimit({ resources: trailingResources })
+            } else if (navigator.onLine && !authFailed.current) {
+              void refreshRef.current({ force: true, resources: trailingResources })
+            }
+          }
+        }
       }
-    } catch (err) {
-      if (sequence !== requestSequence.current) return
-      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) reportAuthError()
-      else setError(err instanceof Error ? err.message : 'Connection failed')
-    }
-  }, [api,scope,activeKey,dateString,badgeQuery,viewKey,applyViewData,invalidateCache,reportAuthError])
+    })()
+
+    entry = { key: viewKey, resources: requested, force, promise: task }
+    inFlightRefreshesRef.current.add(entry)
+    return task
+  }, [api,scope,activeKey,dateString,badgeQuery,viewKey,applyViewData,invalidateCache,queueAfterRateLimit,reportAuthError])
   const refreshRef = useRef(refresh)
   refreshRef.current = refresh
+  const beginResourceMutation = useCallback((resource: SseResource) => {
+    const token = { settled: false, consumedWhileInFlight: false }
+    inFlightMutationsRef.current[resource].add(token)
+    const ttlMs = resource === 'habit_logs' ? HABIT_SSE_SUPPRESS_TTL_MS : RESOURCE_SSE_SUPPRESS_TTL_MS
+    const reconcileConsumed = () => {
+      if (!token.consumedWhileInFlight) return
+      const targetApi = apiRef.current
+      if (targetApi?.isRateLimited()) {
+        if (resource === 'habit_logs' || resource === 'habits') {
+          queueAfterRateLimit({ habits: true, resources: ['habits'] })
+        } else if (resource === 'entries') {
+          queueAfterRateLimit({ resources: ['entries', 'badges'] })
+        } else if (resource === 'daily_focus') {
+          queueAfterRateLimit({ resources: ['focus'] })
+        }
+        return
+      }
+      if (resource === 'habit_logs' || resource === 'habits') {
+        refreshHabits()
+        void refreshRef.current({ force: true, resources: ['habits'], trailingOnInFlight: true })
+      } else if (resource === 'entries') {
+        void refreshRef.current({ force: true, resources: ['entries', 'badges'], trailingOnInFlight: true })
+      } else if (resource === 'daily_focus') {
+        void refreshRef.current({ force: true, resources: ['focus'], trailingOnInFlight: true })
+      }
+    }
+    return {
+      succeed: () => {
+        if (token.settled) return
+        token.settled = true
+        inFlightMutationsRef.current[resource].delete(token)
+        if (!token.consumedWhileInFlight && streamReadyRef.current && !apiRef.current?.supportsOrigin) {
+          suppressUntilRef.current[resource] = Math.max(
+            suppressUntilRef.current[resource],
+            Date.now() + ttlMs,
+          )
+        }
+      },
+      cancel: () => {
+        if (token.settled) return
+        token.settled = true
+        inFlightMutationsRef.current[resource].delete(token)
+        reconcileConsumed()
+      },
+      fail: () => {
+        if (token.settled) return
+        token.settled = true
+        inFlightMutationsRef.current[resource].delete(token)
+        reconcileConsumed()
+      },
+    }
+  }, [queueAfterRateLimit, refreshHabits])
+  const beginHabitLogMutation = useCallback(() => beginResourceMutation('habit_logs'), [beginResourceMutation])
+  const syncContext = useCallback(async (): Promise<string | null> => {
+    const targetApi = apiRef.current
+    if (!targetApi || !navigator.onLine || authFailed.current) return null
+    if (contextPromiseRef.current) return contextPromiseRef.current
+    let task: Promise<string | null> | null = null
+    task = (async () => {
+      try {
+        const context = await targetApi.request<{ today: string; time_zone?: string }>('/api/context')
+        if (apiRef.current !== targetApi) return null
+        if (typeof context.time_zone === 'string' && context.time_zone.trim()) {
+          timeZoneRef.current = context.time_zone
+          setTimeZone(context.time_zone)
+        }
+        lastContextSyncAtRef.current = Date.now()
+        setContextReady(true)
+        if (context.today !== todayRef.current) {
+          const previousToday = todayRef.current
+          todayRef.current = context.today
+          setToday(context.today)
+          const willSwitchDate = dateKey(dateRef.current) === previousToday
+          setDate(current => {
+            if (dateKey(current) !== previousToday) return current
+            serverSyncDateChangeRef.current = true
+            return parseDate(context.today)
+          })
+          refreshHabits()
+          if (!willSwitchDate) {
+            void refreshRef.current()
+          }
+        }
+        return context.today
+      } catch (err) {
+        if (apiRef.current === targetApi && err instanceof ApiError) {
+          if (err.status === 401 || err.status === 403) reportAuthError()
+          else if (err.status === 429) queueAfterRateLimit({ context: true })
+        }
+        return null
+      } finally {
+        if (contextPromiseRef.current === task) {
+          contextPromiseRef.current = null
+        }
+      }
+    })()
+    contextPromiseRef.current = task
+    return task
+  }, [queueAfterRateLimit, refreshHabits, reportAuthError])
+  const confirmServerToday = useCallback(async (): Promise<string | null> => {
+    const now = Date.now()
+    const tz = timeZoneRef.current
+    const nearMidnight =
+      msUntilNextMidnightInTimeZone(tz, now) <= MIDNIGHT_CONFIRM_MARGIN_MS
+      || msSinceMidnightInTimeZone(tz, now) <= MIDNIGHT_CONFIRM_MARGIN_MS
+    const localMatches = tz ? dateKeyInTimeZone(now, tz) === todayRef.current : false
+    if (
+      !nearMidnight
+      && localMatches
+      && lastContextSyncAtRef.current > 0
+      && now - lastContextSyncAtRef.current < CONTEXT_REUSE_TTL_MS
+    ) {
+      return todayRef.current
+    }
+    return syncContext()
+  }, [syncContext])
   useEffect(() => {
     window.clearTimeout(navDebounceTimerRef.current)
     navDebounceTimerRef.current = undefined
@@ -370,55 +733,182 @@ export function useJournal() {
     return () => {
       window.clearTimeout(navDebounceTimerRef.current)
       navDebounceTimerRef.current = undefined
-      requestSequence.current++
-    }
-  }, [api, scope, viewKey, dateString, applyViewData, refresh])
-  useEffect(() => {
-    if (!api) return
-    let active = true
-    let contextPending = false
-    let streamReady = false
-    const refreshContext = async () => {
-      if (!navigator.onLine || authFailed.current || contextPending) return
-      contextPending = true
-      try {
-        const context = await api.request<{today: string}>('/api/context')
-        if (!active || context.today === todayRef.current) return
-        const previousToday = todayRef.current
-        todayRef.current = context.today
-        setToday(context.today)
-        setDate(current => {
-          if (dateKey(current) !== previousToday) return current
-          serverSyncDateChangeRef.current = true
-          return parseDate(context.today)
-        })
-      } catch (err) {
-        if (active && err instanceof ApiError && (err.status === 401 || err.status === 403)) reportAuthError()
-      } finally {
-        contextPending = false
+      bumpResourceSeqs()
+      for (const item of [...inFlightRefreshesRef.current]) {
+        if (item.key === viewKey) inFlightRefreshesRef.current.delete(item)
+      }
+      if (pendingTrailingRefreshRef.current?.key === viewKey) {
+        pendingTrailingRefreshRef.current = null
       }
     }
-    const sync = (resource?: string) => {
-      if (!navigator.onLine || authFailed.current) return
-      if (resource === undefined) void refreshContext()
-      if (resource === undefined || resource === 'habits' || resource === 'habit_logs') refreshHabits()
-      void refreshRef.current()
+  }, [api, scope, viewKey, dateString, applyViewData, refresh, bumpResourceSeqs])
+  useEffect(() => {
+    setContextReady(false)
+    setTimeZone(null)
+    timeZoneRef.current = null
+    contextPromiseRef.current = null
+    lastContextSyncAtRef.current = 0
+    lastWakeSyncAtRef.current = 0
+    streamReadyRef.current = false
+    inFlightRefreshesRef.current.clear()
+    pendingTrailingRefreshRef.current = null
+    pendingAfterRateLimitRef.current = { context: false, habits: false, resources: new Set() }
+    inFlightMutationsRef.current.entries.clear()
+    inFlightMutationsRef.current.habits.clear()
+    inFlightMutationsRef.current.habit_logs.clear()
+    inFlightMutationsRef.current.daily_focus.clear()
+    clearAllSuppressTokens()
+    if (!api) return
+    let active = true
+    let streamReady = false
+    const sync = (resource?: string, options?: { fromWake?: boolean; meta?: SseChangeMeta }) => {
+      if (!active || !navigator.onLine || authFailed.current) return
+      if (resource === 'entries' || resource === 'habits' || resource === 'habit_logs' || resource === 'daily_focus') {
+        const meta = options?.meta
+        if (meta?.serverSupportsOrigin || meta?.origin !== undefined) {
+          // Exact origin attribution from server: only ignore when all coalesced writes came strictly from this client.
+          if (meta.origin === api.clientId) return
+        } else if (consumeResourceSuppress(resource)) {
+          return
+        }
+      }
+      if (api.isRateLimited()) {
+        if (resource === undefined) {
+          queueAfterRateLimit({ context: true, habits: true, resources: ALL_REFRESH_RESOURCES })
+        } else if (resource === 'entries') {
+          queueAfterRateLimit({ resources: ['entries', 'badges'] })
+        } else if (resource === 'daily_focus') {
+          queueAfterRateLimit({ resources: ['focus'] })
+        } else if (resource === 'habits' || resource === 'habit_logs') {
+          queueAfterRateLimit({ habits: true, resources: ['habits'] })
+        } else {
+          queueAfterRateLimit({ habits: true, resources: ALL_REFRESH_RESOURCES })
+        }
+        return
+      }
+      if (resource === undefined) {
+        const now = Date.now()
+        if (lastWakeSyncAtRef.current > 0 && now - lastWakeSyncAtRef.current < WAKE_SYNC_COALESCE_MS) {
+          return
+        }
+        lastWakeSyncAtRef.current = now
+        clearAllSuppressTokens()
+        void syncContext()
+        if (options?.fromWake) {
+          refreshHabitsSoft()
+          void refreshRef.current({ force: true, coalesceInFlight: true })
+        } else {
+          refreshHabits()
+          void refreshRef.current({ force: true, coalesceInFlight: true })
+        }
+        return
+      }
+      if (resource === 'entries') {
+        void refreshRef.current({ force: true, resources: ['entries', 'badges'], trailingOnInFlight: true })
+        return
+      }
+      if (resource === 'daily_focus') {
+        void refreshRef.current({ force: true, resources: ['focus'], trailingOnInFlight: true })
+        return
+      }
+      if (resource === 'habits' || resource === 'habit_logs') {
+        refreshHabits()
+        void refreshRef.current({ force: true, resources: ['habits'], trailingOnInFlight: true })
+        return
+      }
+      refreshHabits()
+      void refreshRef.current({ force: true, trailingOnInFlight: true })
     }
-    void refreshContext()
-    const stop = api.subscribe(sync, ready => { streamReady = ready; setConnected(ready) }, reportAuthError)
-    const retry = window.setInterval(() => { if (!streamReady && document.visibilityState === 'visible') sync() }, 20000)
-    const onFocus = () => { if (document.visibilityState === 'visible') sync() }
+    const flushPendingAfterRateLimit = () => {
+      if (!active || !navigator.onLine || authFailed.current || api.isRateLimited()) return
+      const pending = pendingAfterRateLimitRef.current
+      const needContext = pending.context || !contextReadyRef.current
+      const needHabits = pending.habits
+      const resources = [...pending.resources]
+      pendingAfterRateLimitRef.current = { context: false, habits: false, resources: new Set() }
+      if (!needContext && !needHabits && resources.length === 0) return
+      if (resources.length === ALL_REFRESH_RESOURCES.length) {
+        lastWakeSyncAtRef.current = Date.now()
+      }
+      if (needContext) void syncContext()
+      if (needHabits) refreshHabits()
+      if (resources.length > 0) {
+        void refreshRef.current({ force: true, resources, coalesceInFlight: true })
+      }
+    }
+    void syncContext()
+    const stop = api.subscribe(
+      (resource, meta) => sync(resource, meta ? { meta } : undefined),
+      ready => {
+        streamReady = ready
+        streamReadyRef.current = ready
+        if (!ready) clearAllSuppressTokens()
+        setConnected(ready)
+      },
+      reportAuthError,
+    )
+    const stopRateLimit = api.onRateLimitEnd(flushPendingAfterRateLimit)
+    const onOnline = () => {
+      flushPendingAfterRateLimit()
+    }
+    const retry = window.setInterval(() => {
+      if (!streamReady && document.visibilityState === 'visible' && !api.isRateLimited()) sync(undefined)
+    }, 20000)
+    const onFocus = () => {
+      if (document.visibilityState === 'visible') sync(undefined, { fromWake: true })
+    }
     document.addEventListener('visibilitychange',onFocus)
     window.addEventListener('focus',onFocus)
+    window.addEventListener('online',onOnline)
     return () => {
       active = false
+      streamReadyRef.current = false
       window.clearInterval(retry)
       stop()
+      stopRateLimit()
       document.removeEventListener('visibilitychange',onFocus)
       window.removeEventListener('focus',onFocus)
+      window.removeEventListener('online',onOnline)
     }
   // The stream lives for the connection. The callbacks use the latest refresh and stable state setters.
   }, [api])
+  useEffect(() => {
+    if (!api || !contextReady || authError) return
+    let cancelled = false
+    let timer: number | undefined
+    let failureRetryDelayMs = 5_000
+    const schedule = (delayMs: number) => {
+      timer = window.setTimeout(() => {
+        if (cancelled) return
+        void syncContext().then(nextToday => {
+          if (cancelled) return
+          if (nextToday === null) {
+            // Transient error or offline at midnight: retry with capped exponential backoff,
+            // strictly honoring any active 429 Retry-After window.
+            const nextDelay = Math.max(failureRetryDelayMs, api.getRateLimitRemainingMs())
+            failureRetryDelayMs = Math.min(60_000, failureRetryDelayMs * 2)
+            schedule(nextDelay)
+            return
+          }
+          failureRetryDelayMs = 5_000
+          if (nextToday === todayRef.current) {
+            // Server still on same day (small clock skew): retry soon if local tz already crossed midnight,
+            // otherwise wait until next scheduled midnight.
+            const localDay = timeZoneRef.current ? dateKeyInTimeZone(Date.now(), timeZoneRef.current) : null
+            const nextDelay = localDay && localDay !== todayRef.current
+              ? 5_000
+              : Math.max(5_000, msUntilNextMidnightInTimeZone(timeZoneRef.current))
+            schedule(nextDelay)
+          }
+        })
+      }, delayMs)
+    }
+    schedule(msUntilNextMidnightInTimeZone(timeZone))
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [api, contextReady, authError, timeZone, today, syncContext])
   const connect = (value: Connection) => {
     saveConnection(value)
     authFailed.current = false
@@ -430,13 +920,14 @@ export function useJournal() {
     if (!api) return
     cacheEpochRef.current++
     cacheRef.current.views.clear()
+    cacheRef.current.focus.clear()
     setFocus(previous => previous?.api === api && previous.date === value.date &&
       (previous.value?.version ?? 0) <= value.version ? {api,date:value.date,value} : previous)
   }
   const optimisticMove = useCallback((entry: Entry, target: MoveTarget) => {
     const id = ++nextMoveIdRef.current
     pendingMovesRef.current = [...pendingMovesRef.current, { id, entry, target }]
-    requestSequence.current++
+    bumpResourceSeqs(['entries', 'badges'])
     cacheRef.current.views.clear()
     cacheRef.current.badges.clear()
     syncProjected()
@@ -455,8 +946,8 @@ export function useJournal() {
         syncProjected()
       },
     }
-  }, [syncProjected])
+  }, [syncProjected, bumpResourceSeqs])
   const currentFocus = focus?.api === api && focus?.date === dateString ? focus.value : undefined
-  return { api,connection,connect,scope,setScope,date,setDate,today,entries,habits,focus:currentFocus,updateFocus,badges,
-    connected,error,authError,refresh,habitRevision,refreshHabits,optimisticMove }
+  return { api,connection,connect,scope,setScope,date,setDate,today,timeZone,contextReady,syncContext,confirmServerToday,entries,habits,focus:currentFocus,updateFocus,badges,
+    connected,error,authError,refresh,habitRevision,habitForegroundSyncSeq,refreshHabits,queueRateLimitRecovery:queueAfterRateLimit,patchHabitCount,beginHabitLogMutation,beginResourceMutation,optimisticMove }
 }

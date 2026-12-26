@@ -1,0 +1,575 @@
+import { Menu, Plus } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import type {
+  CSSProperties,
+  MouseEvent as ReactMouseEvent,
+  PointerEvent as ReactPointerEvent,
+  ReactNode,
+  TouchEvent as ReactTouchEvent,
+} from 'react'
+import { dateKey, parseDate, weekDays, weekKey } from '../lib/date'
+import type { Habit, Heatmap } from '../lib/types'
+import { cancelTouchClickFallback } from '../touchClickFallback'
+import { WEEKDAY_LABELS, resolveMineralColor } from './constants'
+import { buildLogMap, isoWeekday, parseRepeatDays } from './metrics'
+
+export interface HabitsCoverProps {
+  habits: Habit[]
+  heatmaps: Record<string, Heatmap>
+  today: string
+  isHabitTodayReady?: (habit: Habit) => boolean
+  onOpenMenu: () => void
+  onCreateHabit: () => void
+  onSelectHabit: (habit: Habit) => void
+  onCheckInToday: (habit: Habit) => void
+  onTogglePause: (habit: Habit) => void
+}
+
+const SWIPE_ACTION_WIDTH = 78
+const WEEKDAY_ABBR_EN = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'] as const
+
+function HabitSwipeRow({
+  habitId,
+  openSwipeId,
+  setOpenSwipeId,
+  actionLabel,
+  actionTone,
+  onAction,
+  className,
+  style,
+  children,
+}: {
+  habitId: string
+  openSwipeId: string | null
+  setOpenSwipeId: (id: string | null) => void
+  actionLabel: string
+  actionTone: 'pause' | 'resume'
+  onAction: () => void
+  className?: string
+  style?: CSSProperties
+  children: (guarded: (fn: () => void) => void) => ReactNode
+}) {
+  const [offset, setOffset] = useState(0)
+  const [tracking, setTracking] = useState(false)
+  const offsetRef = useRef(0)
+  const suppressedRef = useRef(false)
+  const suppressTimerRef = useRef<number | undefined>(undefined)
+  const cleanupRef = useRef<(() => void) | null>(null)
+
+  const setPosition = (value: number) => {
+    offsetRef.current = value
+    setOffset(value)
+  }
+
+  useEffect(() => {
+    if (openSwipeId !== habitId && !tracking) {
+      setPosition(0)
+    }
+  }, [openSwipeId, habitId, tracking])
+
+  const clearSuppressed = () => {
+    window.clearTimeout(suppressTimerRef.current)
+    suppressTimerRef.current = undefined
+    suppressedRef.current = false
+  }
+
+  const suppressTrailingClick = () => {
+    suppressedRef.current = true
+    window.clearTimeout(suppressTimerRef.current)
+    suppressTimerRef.current = window.setTimeout(() => {
+      suppressTimerRef.current = undefined
+      suppressedRef.current = false
+    }, 0)
+  }
+
+  useEffect(() => {
+    return () => {
+      cleanupRef.current?.()
+      window.clearTimeout(suppressTimerRef.current)
+    }
+  }, [])
+
+  const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if ((event.target as HTMLElement).closest('.hl-swipe-actions')) {
+      clearSuppressed()
+      return
+    }
+    if (event.button !== 0 || event.isPrimary === false || cleanupRef.current) return
+    event.stopPropagation()
+    clearSuppressed()
+    if (openSwipeId !== habitId) setOpenSwipeId(null)
+
+    const startOffset = offsetRef.current
+    const { clientX: startX, clientY: startY, pointerId } = event
+    let swiping = false
+
+    const removeListeners = () => {
+      document.removeEventListener('pointermove', onMove)
+      document.removeEventListener('pointerup', onUp)
+      document.removeEventListener('pointercancel', onCancel)
+      window.removeEventListener('blur', onInterrupt)
+      document.removeEventListener('visibilitychange', onHidden)
+      cleanupRef.current = null
+    }
+
+    const onMove = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return
+      const dx = e.clientX - startX
+      const dy = e.clientY - startY
+      const wantsHorizontal = Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy) * 1.3
+      const validDirection = startOffset < 0 || dx < 0
+      if (swiping || (wantsHorizontal && validDirection)) {
+        if (e.cancelable) e.preventDefault()
+        swiping = true
+        cancelTouchClickFallback()
+        setTracking(true)
+        setPosition(Math.max(-SWIPE_ACTION_WIDTH, Math.min(0, startOffset + dx)))
+      }
+    }
+
+    const onUp = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return
+      if (swiping) {
+        suppressTrailingClick()
+        const next = offsetRef.current < -36 ? -SWIPE_ACTION_WIDTH : 0
+        setPosition(next)
+        setOpenSwipeId(next ? habitId : null)
+      }
+      setTracking(false)
+      removeListeners()
+    }
+
+    const onInterrupt = () => {
+      suppressTrailingClick()
+      setPosition(startOffset)
+      setTracking(false)
+      removeListeners()
+    }
+
+    const onCancel = (e: PointerEvent) => {
+      if (e.pointerId === pointerId) onInterrupt()
+    }
+
+    const onHidden = () => {
+      if (document.visibilityState === 'hidden') onInterrupt()
+    }
+
+    document.addEventListener('pointermove', onMove, { passive: false })
+    document.addEventListener('pointerup', onUp)
+    document.addEventListener('pointercancel', onCancel)
+    window.addEventListener('blur', onInterrupt)
+    document.addEventListener('visibilitychange', onHidden)
+    cleanupRef.current = removeListeners
+  }
+
+  const guarded = (fn: () => void) => {
+    if (offsetRef.current !== 0) {
+      setPosition(0)
+      setOpenSwipeId(null)
+      return
+    }
+    fn()
+  }
+
+  const handleActionClick = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation()
+    if (event.currentTarget.disabled || event.currentTarget.closest('[inert]')) return
+    clearSuppressed()
+    setPosition(0)
+    setOpenSwipeId(null)
+    onAction()
+  }
+
+  const stopActionPointer = (event: ReactPointerEvent<HTMLElement>) => {
+    event.stopPropagation()
+    clearSuppressed()
+  }
+
+  const stopActionTouch = (event: ReactTouchEvent<HTMLElement>) => {
+    event.stopPropagation()
+    clearSuppressed()
+  }
+
+  const isOpen = !tracking && offset < 0
+
+  return (
+    <li
+      className={`hl-row-item${className ? ` ${className}` : ''}`}
+      style={style}
+      data-swipe-open={isOpen ? 'right' : undefined}
+      data-swipe-tracking={tracking ? 'true' : undefined}
+    >
+      <div className="hl-swipe-viewport">
+        <div
+          className="hl-swipe-actions"
+          inert={offset >= 0}
+          onPointerDown={stopActionPointer}
+          onTouchStart={stopActionTouch}
+        >
+          <button
+            type="button"
+            className={`hl-swipe-btn is-${actionTone}`}
+            onPointerDown={stopActionPointer}
+            onTouchStart={stopActionTouch}
+            onClick={handleActionClick}
+          >
+            {actionLabel}
+          </button>
+        </div>
+
+        <div
+          className={`hl-swipe-content${tracking ? ' is-tracking' : ''}`}
+          style={{ transform: `translateX(${offset}px)` }}
+          onPointerDown={onPointerDown}
+          onClickCapture={event => {
+            if ((event.target as Element | null)?.closest('.hl-swipe-actions')) {
+              clearSuppressed()
+              return
+            }
+            if (suppressedRef.current && event.detail !== 0) {
+              clearSuppressed()
+              event.preventDefault()
+              event.stopPropagation()
+              return
+            }
+            if (suppressedRef.current) clearSuppressed()
+          }}
+        >
+          {children(guarded)}
+        </div>
+      </div>
+    </li>
+  )
+}
+
+function StampMark({
+  state,
+  ratio,
+  isToday,
+  title,
+}: {
+  state: 'done' | 'partial' | 'miss' | 'rest' | 'future'
+  ratio: number
+  isToday: boolean
+  title?: string
+}) {
+  if (state === 'done') {
+    return <span className="hl-stamp-done" title={title} aria-hidden={!title} />
+  }
+  if (state === 'partial') {
+    return (
+      <span className="hl-stamp-liquid" title={title} aria-hidden={!title}>
+        <span
+          className="hl-stamp-fill"
+          style={{ '--fill-ratio': ratio } as CSSProperties}
+        />
+      </span>
+    )
+  }
+  if (state === 'miss') {
+    return (
+      <span
+        className={`hl-dot-miss${isToday ? ' is-today' : ''}`}
+        title={title}
+        aria-hidden={!title}
+      />
+    )
+  }
+  if (state === 'rest') {
+    return <span className="hl-dot-rest" title={title} aria-hidden={!title} />
+  }
+  return <span className="hl-dot-future" title={title} aria-hidden={!title} />
+}
+
+export function HabitsCover({
+  habits,
+  heatmaps,
+  today,
+  isHabitTodayReady,
+  onOpenMenu,
+  onCreateHabit,
+  onSelectHabit,
+  onCheckInToday,
+  onTogglePause,
+}: HabitsCoverProps) {
+  const [openSwipeId, setOpenSwipeId] = useState<string | null>(null)
+  const todayDate = parseDate(today)
+  const todayWeekday = isoWeekday(todayDate)
+  const currentWeek = weekDays(todayDate)
+  const weekDaysMeta = currentWeek.map(d => ({
+    key: dateKey(d),
+    weekday: isoWeekday(d),
+  }))
+
+  const isoWeekNum = Number(weekKey(todayDate).slice(6))
+  const eyebrowText = `${WEEKDAY_ABBR_EN[todayWeekday - 1]} · WEEK ${isoWeekNum}`
+
+  const activeHabits = habits.filter(h => !h.archived)
+  const pausedHabits = habits.filter(h => !!h.archived)
+
+  // Stable two-tier ordering: today's scheduled habits first, rest-day habits below.
+  // Completion state never changes row order so checking in never causes row jumps.
+  const scheduledToday = activeHabits.filter(h => parseRepeatDays(h.repeat_days).includes(todayWeekday))
+  const restTodayHabits = activeHabits.filter(h => !parseRepeatDays(h.repeat_days).includes(todayWeekday))
+  const orderedActiveHabits = [...scheduledToday, ...restTodayHabits]
+  const completedToday = scheduledToday.filter(h => {
+    const count = h.count ?? buildLogMap(heatmaps[h.id]).get(today) ?? 0
+    return count >= Math.max(1, h.daily_goal)
+  }).length
+  const progressPct = scheduledToday.length > 0
+    ? Math.round((completedToday / scheduledToday.length) * 1000) / 10
+    : 0
+
+  return (
+    <div className="hl-screen" onClick={() => { if (openSwipeId) setOpenSwipeId(null) }}>
+      <header className="hl-header">
+        <div className="hl-header-inner">
+          <button
+            type="button"
+            className="hl-menu-btn"
+            onClick={onOpenMenu}
+            aria-label="Open menu"
+          >
+            <Menu size={18} strokeWidth={1.5} />
+          </button>
+          <button
+            type="button"
+            className="hl-add-btn"
+            onClick={onCreateHabit}
+            aria-label="New habit"
+          >
+            <span className="hl-add-circle" aria-hidden="true">
+              <Plus size={15} strokeWidth={1.5} />
+            </span>
+          </button>
+        </div>
+      </header>
+
+      <div className="hl-body">
+        <section className="hl-masthead" aria-label="Today's overview">
+          <div className="hl-masthead-row">
+            <div className="hl-masthead-left">
+              <p className="hl-eyebrow">{eyebrowText}</p>
+              <h1 className="hl-title">Habits</h1>
+            </div>
+            <div
+              className="hl-counter"
+              aria-label={`${completedToday} of ${scheduledToday.length} completed today`}
+            >
+              <span className="hl-counter-done">{completedToday}</span>
+              <span className="hl-counter-total">/ {scheduledToday.length}</span>
+            </div>
+          </div>
+          <div className="hl-masthead-rule" aria-hidden="true">
+            {progressPct > 0 && (
+              <span
+                className="hl-masthead-progress"
+                style={{ width: `${progressPct}%` }}
+              />
+            )}
+          </div>
+        </section>
+
+        <div className="hl-ledger">
+          <div className="hl-col-head" role="row" aria-label="This week">
+            <span className="hl-col-label">WEEK</span>
+            <div className="hl-ruler">
+              {WEEKDAY_LABELS.map((label, idx) => {
+                const { key } = weekDaysMeta[idx]
+                const isToday = key === today
+                const isFuture = key > today
+                return (
+                  <div
+                    key={key}
+                    className={`hl-ruler-cell${isToday ? ' is-today' : ''}${isFuture ? ' is-future' : ''}`}
+                  >
+                    {isToday && <span className="hl-gold-dot" aria-hidden="true" />}
+                    <span>{label}</span>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+
+          {activeHabits.length === 0 ? (
+            <div className="hl-empty">
+              <p className="hl-empty-text">No habits yet</p>
+              <button
+                type="button"
+                className="hl-empty-btn"
+                onClick={onCreateHabit}
+              >
+                New habit
+              </button>
+            </div>
+          ) : (
+            <ul className="hl-list" role="list">
+              {orderedActiveHabits.map(habit => {
+                const color = resolveMineralColor(habit.color)
+                const goal = Math.max(1, habit.daily_goal)
+                const repeatDays = parseRepeatDays(habit.repeat_days)
+                const repeatSet = new Set(repeatDays)
+                const isScheduledToday = repeatSet.has(todayWeekday)
+                const heatmap = heatmaps[habit.id]
+                const hasHeatmap = heatmap !== undefined
+                const logMap = buildLogMap(heatmap)
+                const todayCount = habit.count ?? logMap.get(today) ?? 0
+                const streak = heatmap?.streak ?? 0
+                const isDoneToday = todayCount >= goal
+                const isPartialToday = todayCount > 0 && todayCount < goal
+                const isRestToday = !isScheduledToday
+
+                let metaText: string | null = null
+                if (isRestToday && todayCount === 0) {
+                  metaText = 'Rest day'
+                } else if (isDoneToday) {
+                  if (hasHeatmap) {
+                    const days = Math.max(1, streak)
+                    metaText = goal > 1 ? `${days}d streak · ${todayCount}/${goal}` : `${days}d streak`
+                  } else if (goal > 1) {
+                    metaText = `${todayCount}/${goal}`
+                  }
+                } else if (isPartialToday) {
+                  metaText = hasHeatmap && streak > 0 ? `${streak}d streak · ${todayCount}/${goal}` : `${todayCount}/${goal}`
+                } else if (hasHeatmap && streak > 0) {
+                  metaText = `${streak}d streak`
+                }
+
+                return (
+                  <HabitSwipeRow
+                    key={habit.id}
+                    habitId={habit.id}
+                    openSwipeId={openSwipeId}
+                    setOpenSwipeId={setOpenSwipeId}
+                    actionLabel="Pause"
+                    actionTone="pause"
+                    onAction={() => onTogglePause(habit)}
+                    style={{ '--habit-color': color } as CSSProperties}
+                  >
+                    {guarded => (
+                      <div
+                        className={`hl-row${isRestToday ? ' is-rest-today' : ''}${isDoneToday ? ' is-done-today' : ''}`}
+                        onClick={event => {
+                          event.stopPropagation()
+                          guarded(() => onSelectHabit(habit))
+                        }}
+                      >
+                        <button
+                          type="button"
+                          className="hl-row-main"
+                          aria-label={habit.name}
+                          onClick={event => {
+                            event.stopPropagation()
+                            guarded(() => onSelectHabit(habit))
+                          }}
+                        >
+                          <span className="hl-row-name">{habit.name}</span>
+                          {metaText && (
+                            <span className={`hl-row-meta${isDoneToday && !isRestToday ? ' is-done-meta' : ''}`}>
+                              {metaText}
+                            </span>
+                          )}
+                        </button>
+
+                        <div className="hl-strip">
+                          {weekDaysMeta.map(({ key: day, weekday }) => {
+                            const isToday = day === today
+                            const isFuture = day > today
+                            const isScheduled = repeatSet.has(weekday)
+                            const count = isToday ? todayCount : (logMap.get(day) ?? 0)
+                            const ratio = Math.min(1, count / goal)
+
+                            let state: 'done' | 'partial' | 'miss' | 'rest' | 'future'
+                            if (isFuture) {
+                              state = 'future'
+                            } else if (count >= goal) {
+                              state = 'done'
+                            } else if (count > 0) {
+                              state = 'partial'
+                            } else if (!isScheduled) {
+                              state = 'rest'
+                            } else {
+                              state = 'miss'
+                            }
+
+                            const canTapToday = isToday && (isScheduled || count > 0)
+                            const todayReady = isHabitTodayReady ? isHabitTodayReady(habit) : true
+
+                            if (canTapToday) {
+                              return (
+                                <div key={day} className="hl-day-slot is-today-slot">
+                                  <button
+                                    type="button"
+                                    className="hl-today-hit"
+                                    disabled={!todayReady}
+                                    aria-label={`Check in ${habit.name}`}
+                                    aria-pressed={state === 'done'}
+                                    onClick={event => {
+                                      event.stopPropagation()
+                                      guarded(() => onCheckInToday(habit))
+                                    }}
+                                  >
+                                    <StampMark state={state} ratio={ratio} isToday />
+                                  </button>
+                                </div>
+                              )
+                            }
+
+                            return (
+                              <div key={day} className="hl-day-slot">
+                                <StampMark
+                                  state={state}
+                                  ratio={ratio}
+                                  isToday={isToday}
+                                  title={isFuture ? day : !isScheduled && count === 0 ? `${day}: Rest` : `${day}: ${count} / ${goal}`}
+                                />
+                              </div>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </HabitSwipeRow>
+                )
+              })}
+            </ul>
+          )}
+        </div>
+
+        {pausedHabits.length > 0 && (
+          <section className="hl-paused-section" aria-label="Paused habits">
+            <h2 className="hl-paused-divider">Paused · {pausedHabits.length}</h2>
+            <ul className="hl-list hl-paused-list" role="list">
+              {pausedHabits.map(habit => (
+                <HabitSwipeRow
+                  key={habit.id}
+                  habitId={habit.id}
+                  openSwipeId={openSwipeId}
+                  setOpenSwipeId={setOpenSwipeId}
+                  actionLabel="Resume"
+                  actionTone="resume"
+                  onAction={() => onTogglePause(habit)}
+                  className="is-paused"
+                >
+                  {guarded => (
+                    <button
+                      type="button"
+                      className="hl-paused-row-btn"
+                      onClick={event => {
+                        event.stopPropagation()
+                        guarded(() => onSelectHabit(habit))
+                      }}
+                    >
+                      <span className="hl-row-name">{habit.name}</span>
+                      <span className="hl-paused-tag">Paused</span>
+                    </button>
+                  )}
+                </HabitSwipeRow>
+              ))}
+            </ul>
+          </section>
+        )}
+      </div>
+    </div>
+  )
+}

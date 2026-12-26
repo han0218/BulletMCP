@@ -14,25 +14,120 @@ export function saveConnection(value: Connection) {
 export class ApiError extends Error {
   status: number
   current: unknown
-  constructor(status: number, message: string, current?: unknown) { super(message); this.status = status; this.current = current }
+  retryAfter?: number
+  constructor(status: number, message: string, current?: unknown, retryAfter?: number) {
+    super(message)
+    this.status = status
+    this.current = current
+    this.retryAfter = retryAfter
+  }
 }
 
 function mediaType(response: Response) {
   return response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
 }
 
+const DEFAULT_RATE_LIMIT_MS = 60_000
+const MAX_RATE_LIMIT_MS = 10 * 60_000
+
+function parseRetryAfterMs(response: Response): number | undefined {
+  const header = response.headers.get('retry-after')?.trim()
+  if (!header) return undefined
+  const seconds = Number(header)
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(MAX_RATE_LIMIT_MS, Math.max(1000, Math.ceil(seconds * 1000)))
+  }
+  const timestamp = Date.parse(header)
+  if (Number.isFinite(timestamp)) {
+    const delta = timestamp - Date.now()
+    if (delta > 0) return Math.min(MAX_RATE_LIMIT_MS, Math.max(1000, Math.ceil(delta)))
+  }
+  return undefined
+}
+
+function generateClientId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().replace(/-/g, '')
+  }
+  return `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`
+}
+
+export type SseChangeMeta = {
+  origin?: string
+  serverSupportsOrigin?: boolean
+}
+
 export class Api {
   connection: Connection
+  readonly clientId = generateClientId()
+  private serverSupportsOrigin = false
+  private rateLimitedUntil = 0
+  private rateLimitTimer: number | undefined
+  private rateLimitListeners = new Set<() => void>()
   constructor(connection: Connection) { this.connection = connection }
-  async request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  get supportsOrigin(): boolean {
+    return this.serverSupportsOrigin
+  }
+  getRateLimitRemainingMs(now = Date.now()): number {
+    return Math.max(0, this.rateLimitedUntil - now)
+  }
+  isRateLimited(now = Date.now()): boolean {
+    return this.getRateLimitRemainingMs(now) > 0
+  }
+  onRateLimitEnd(listener: () => void): () => void {
+    this.rateLimitListeners.add(listener)
+    if (this.isRateLimited() && this.rateLimitTimer === undefined) {
+      this.scheduleRateLimitNotify()
+    }
+    return () => {
+      this.rateLimitListeners.delete(listener)
+      if (this.rateLimitListeners.size === 0 && this.rateLimitTimer !== undefined) {
+        window.clearTimeout(this.rateLimitTimer)
+        this.rateLimitTimer = undefined
+      }
+    }
+  }
+  private scheduleRateLimitNotify() {
+    if (this.rateLimitTimer !== undefined) {
+      window.clearTimeout(this.rateLimitTimer)
+      this.rateLimitTimer = undefined
+    }
+    const remaining = this.getRateLimitRemainingMs()
+    if (remaining <= 0) return
+    this.rateLimitTimer = window.setTimeout(() => {
+      this.rateLimitTimer = undefined
+      if (this.isRateLimited()) {
+        this.scheduleRateLimitNotify()
+        return
+      }
+      for (const listener of [...this.rateLimitListeners]) {
+        listener()
+      }
+    }, remaining)
+  }
+  private noteRateLimit(retryAfterMs: number) {
+    const bounded = Math.min(MAX_RATE_LIMIT_MS, Math.max(1000, Math.ceil(retryAfterMs)))
+    const until = Date.now() + bounded
+    if (until > this.rateLimitedUntil) {
+      this.rateLimitedUntil = until
+      this.scheduleRateLimitNotify()
+    }
+  }
+  async request<T>(path: string, method = 'GET', body?: unknown, options?: { keepalive?: boolean }): Promise<T> {
     const fallback = typeof AbortSignal.timeout === 'function' ? undefined : new AbortController()
     const timer = fallback && window.setTimeout(() => fallback.abort(), 15000)
     const signal = fallback?.signal ?? AbortSignal.timeout(15000)
     try {
+      const isWrite = method !== 'GET' && method !== 'HEAD'
       const response = await fetch(`${this.connection.url.replace(/\/$/, '')}${path}`, {
         method, signal,
-        headers: { ...(this.connection.token ? {Authorization: `Bearer ${this.connection.token}`} : {}), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+        headers: {
+          ...(this.connection.token ? {Authorization: `Bearer ${this.connection.token}`} : {}),
+          ...(isWrite && this.serverSupportsOrigin ? { 'X-Client-Id': this.clientId } : {}),
+          ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        ...(options?.keepalive ? { keepalive: true } : {}),
       })
       if (response.ok && (response.status === 204 || response.status === 205 || method === 'HEAD')) return undefined as T
       const type = mediaType(response)
@@ -49,7 +144,19 @@ export class Api {
       }
       if (!response.ok) {
         const details = data as {error?: unknown, current?: unknown} | undefined | null
-        throw new ApiError(response.status, typeof details?.error === 'string' ? details.error : `Request failed (HTTP ${response.status})`, details?.current)
+        const retryAfterMs = parseRetryAfterMs(response)
+        if (response.status === 429) {
+          this.noteRateLimit(retryAfterMs ?? DEFAULT_RATE_LIMIT_MS)
+        }
+        const retryAfter = retryAfterMs !== undefined
+          ? Math.ceil(retryAfterMs / 1000)
+          : (response.status === 429 ? Math.ceil(DEFAULT_RATE_LIMIT_MS / 1000) : undefined)
+        throw new ApiError(
+          response.status,
+          typeof details?.error === 'string' ? details.error : `Request failed (HTTP ${response.status})`,
+          details?.current,
+          retryAfter,
+        )
       }
       return data as T
     } catch (error) {
@@ -61,7 +168,8 @@ export class Api {
     }
   }
 
-  subscribe(onChange: (resource?: string) => void, onStatus: (connected: boolean) => void, onAuthError: () => void): () => void {
+  subscribe(onChange: (resource?: string, meta?: SseChangeMeta) => void, onStatus: (connected: boolean) => void, onAuthError: () => void): () => void {
+    const api = this
     const {url,token} = this.connection
     let stopped = false
     let online = navigator.onLine
@@ -69,7 +177,14 @@ export class Api {
     let timer: number | undefined
     let lastByte: number | undefined
     let retryDelay = 1000
+    let hasConnectedOnce = false
+    let hadConnectFailure = false
     const clearRetry = () => { window.clearTimeout(timer); timer = undefined }
+    const scheduleConnect = (delayMs: number) => {
+      clearRetry()
+      if (stopped || !online) return
+      timer = window.setTimeout(() => { timer = undefined; void connect() }, Math.max(0, delayMs))
+    }
     const stop = () => {
       if (stopped) return
       stopped = true
@@ -91,12 +206,22 @@ export class Api {
       if (!online) return
       clearRetry()
       if (lastByte !== undefined && Date.now() - lastByte >= 45000) inFlight?.abort()
+      const waitMs = api.getRateLimitRemainingMs()
+      if (waitMs > 0) {
+        if (!inFlight) scheduleConnect(waitMs)
+        return
+      }
       void connect()
     }
     const visible = () => { if (document.visibilityState === 'visible') resume() }
 
     async function connect() {
       if (stopped || !online || inFlight) return
+      const preWaitMs = api.getRateLimitRemainingMs()
+      if (preWaitMs > 0) {
+        scheduleConnect(preWaitMs)
+        return
+      }
       const attempt = new AbortController()
       inFlight = attempt
       const timeout = window.setTimeout(() => attempt.abort(), 8000)
@@ -109,6 +234,7 @@ export class Api {
       }
       let openedAt: number | undefined
       let cancelRead: (() => void) | undefined
+      let rateLimitDelayMs: number | undefined
       try {
         const response = await fetch(`${url.replace(/\/$/, '')}/api/events?transport=fetch`, {
           headers: token ? {Authorization: `Bearer ${token}`} : {},
@@ -124,9 +250,18 @@ export class Api {
           onAuthError()
           return
         }
+        if (response.status === 429) {
+          const retryMs = parseRetryAfterMs(response) ?? DEFAULT_RATE_LIMIT_MS
+          api.noteRateLimit(retryMs)
+          rateLimitDelayMs = retryMs
+          hadConnectFailure = true
+          void response.body?.cancel().catch(() => {})
+          return
+        }
         const type = mediaType(response)
         // The fetch transport on this server uses text/plain for the SSE frames.
         if (!response.ok || !response.body || (type !== 'text/event-stream' && type !== 'text/plain')) {
+          hadConnectFailure = true
           void response.body?.cancel().catch(() => {})
           return
         }
@@ -134,11 +269,15 @@ export class Api {
         cancelRead = () => { void reader.cancel().catch(() => {}) }
         attempt.signal.addEventListener('abort', cancelRead, {once:true})
         openedAt = Date.now()
+        const shouldResync = hasConnectedOnce || hadConnectFailure
+        hasConnectedOnce = true
+        hadConnectFailure = false
         noteActivity()
         onStatus(true)
-        onChange()
+        if (shouldResync) onChange()
         const decoder = new TextDecoder()
         let buffer = ''
+        let serverSupportsOrigin = false
         while (!attempt.signal.aborted) {
           const chunk = await reader.read()
           if (chunk.done || attempt.signal.aborted) break
@@ -148,11 +287,31 @@ export class Api {
           while (end !== -1) {
             const event = buffer.slice(0, end).split('\n')
             buffer = buffer.slice(end + 2)
-            if (event.some(line => line.trim() === 'event: change')) {
+            if (event.some(line => line.trim() === 'event: ready')) {
+              const payload = event.find(line => line.startsWith('data:'))?.slice(5)
+              try {
+                if (payload && JSON.parse(payload)?.origin === true) {
+                  serverSupportsOrigin = true
+                  api.serverSupportsOrigin = true
+                }
+              } catch { /* Ignore malformed ready payload. */ }
+            } else if (event.some(line => line.trim() === 'event: change')) {
               const payload = event.find(line => line.startsWith('data:'))?.slice(5)
               let resource: unknown
-              try { if (payload) resource = JSON.parse(payload)?.resource } catch { /* Refresh when the event has no usable resource. */ }
-              onChange(typeof resource === 'string' ? resource : undefined)
+              let origin: string | undefined
+              try {
+                if (payload) {
+                  const parsed = JSON.parse(payload) as { resource?: unknown; origin?: unknown }
+                  resource = parsed?.resource
+                  if (typeof parsed?.origin === 'string' && parsed.origin) origin = parsed.origin
+                }
+              } catch { /* Refresh when the event has no usable resource. */ }
+              const resStr = typeof resource === 'string' ? resource : undefined
+              if (serverSupportsOrigin || origin !== undefined) {
+                onChange(resStr, { origin, serverSupportsOrigin })
+              } else {
+                onChange(resStr)
+              }
             }
             end = buffer.indexOf('\n\n')
           }
@@ -160,6 +319,7 @@ export class Api {
         }
       } catch {
         // Failed requests and stream reads use the same retry schedule.
+        if (openedAt === undefined && !stopped) hadConnectFailure = true
       } finally {
         window.clearTimeout(timeout)
         window.clearTimeout(idleTimer)
@@ -172,9 +332,10 @@ export class Api {
         if (!stopped && online) {
           onStatus(false)
           if (openedAt !== undefined && Date.now() - openedAt >= 30000) retryDelay = 1000
-          const delay = Math.min(30000, retryDelay + Math.random() * retryDelay * 0.2)
+          const backoffDelay = Math.min(30000, retryDelay + Math.random() * retryDelay * 0.2)
           retryDelay = Math.min(30000, retryDelay * 2)
-          timer = window.setTimeout(() => { timer = undefined; void connect() }, delay)
+          const delay = Math.max(backoffDelay, rateLimitDelayMs ?? 0, api.getRateLimitRemainingMs())
+          scheduleConnect(delay)
         }
       }
     }

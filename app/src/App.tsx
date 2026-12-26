@@ -1,19 +1,23 @@
 import { useTimelineSwipe } from './useTimelineSwipe'
-import { Menu, ChevronLeft, ChevronRight, Plus, X, BookOpen, ChartNoAxesColumn, Settings2, CalendarDays, CalendarRange, Calendar, LayoutGrid, Sparkle, Flame, Pause, Ellipsis } from 'lucide-react'
+import { Menu, ChevronLeft, ChevronRight, Plus, X, BookOpen, ChartNoAxesColumn, Settings2, CalendarDays, CalendarRange, Calendar, LayoutGrid, Sparkle } from 'lucide-react'
 import {MiniCalendar, Mark, Ring} from './JournalUI'
 import { App as NativeApp } from '@capacitor/app'
 import { Capacitor } from '@capacitor/core'
-import { useEffect, useEffectEvent, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import type { FocusEvent as ReactFocusEvent } from 'react'
 import { useJournal } from './store'
 import { ApiError } from './lib/storage'
 import type { Api } from './lib/storage'
-import { addDays, dateKey, keyFor, parseDate, weekDays } from './lib/date'
+import { addDays, dateKey, dateKeyInTimeZone, keyFor, parseDate, weekDays } from './lib/date'
 import type { Connection, DailyFocus, Entry, EntryType, Habit, Heatmap, Scope } from './lib/types'
 import { EntryList } from './EntryList'
 import { DeleteCascadeModal, MoveForwardModal, ReassignConfirmModal } from './MoveForwardModal'
 import { useEntryDrag, type MoveTarget } from './useEntryDrag'
 import { useDraft, type Draft } from './useDraft'
+import { HabitsCover } from './habits/HabitsCover'
+import { HabitDetail } from './habits/HabitDetail'
+import { HabitEditorModal } from './habits/HabitEditorModal'
+import { applyLogToHeatmap, computePriorStreakTail } from './habits/metrics'
 import {
   checkForAppUpdate,
   downloadAndInstallUpdate,
@@ -25,6 +29,145 @@ import {
   type DownloadProgress,
 } from './appUpdater'
 import './style.css'
+import './habits/habits.css'
+
+const HABIT_CHECKIN_DEBOUNCE_MS = 400
+const COVER_HEATMAP_DAYS = 14
+const DETAIL_HEATMAP_DAYS = 365
+const HEATMAP_FOREGROUND_COOLDOWN_MS = 45_000
+const MAX_REPLAY_BACKOFF_MS = 30_000
+const MAX_REPLAY_AUTO_RETRIES = 5
+const PENDING_HABIT_LOGS_KEY_PREFIX = 'bullet.pendingHabitLogs:'
+
+interface PersistedHabitLogIntent {
+  habitId: string
+  day: string
+  count: number
+  updatedAt: number
+  intentVersion: string
+}
+
+let persistedIntentSeq = 0
+function nextIntentVersion(): string {
+  return `${Date.now()}-${++persistedIntentSeq}`
+}
+
+function readPersistedHabitLogs(source: string): Record<string, PersistedHabitLogIntent> {
+  if (!source) return {}
+  try {
+    const raw = localStorage.getItem(`${PENDING_HABIT_LOGS_KEY_PREFIX}${source}`)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const result: Record<string, PersistedHabitLogIntent> = {}
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (
+        value
+        && typeof value === 'object'
+        && typeof (value as PersistedHabitLogIntent).habitId === 'string'
+        && typeof (value as PersistedHabitLogIntent).day === 'string'
+        && typeof (value as PersistedHabitLogIntent).count === 'number'
+      ) {
+        const rawIntent = value as Partial<PersistedHabitLogIntent>
+        const updatedAt = typeof rawIntent.updatedAt === 'number' ? rawIntent.updatedAt : 0
+        result[key] = {
+          habitId: rawIntent.habitId!,
+          day: rawIntent.day!,
+          count: rawIntent.count!,
+          updatedAt,
+          intentVersion: typeof rawIntent.intentVersion === 'string'
+            ? rawIntent.intentVersion
+            : `legacy-${updatedAt}`,
+        }
+      }
+    }
+    return result
+  } catch {
+    return {}
+  }
+}
+
+function writePersistedHabitLog(source: string, key: string, intent: PersistedHabitLogIntent) {
+  if (!source) return
+  try {
+    const current = readPersistedHabitLogs(source)
+    current[key] = intent
+    localStorage.setItem(`${PENDING_HABIT_LOGS_KEY_PREFIX}${source}`, JSON.stringify(current))
+  } catch {
+    // Ignore storage quota or private browsing errors.
+  }
+}
+
+function deletePersistedHabitLogIfMatching(source: string, key: string, expectedIntentVersion: string) {
+  if (!source) return
+  try {
+    const current = readPersistedHabitLogs(source)
+    const existing = current[key]
+    if (!existing || existing.intentVersion !== expectedIntentVersion) return
+    delete current[key]
+    const storageKey = `${PENDING_HABIT_LOGS_KEY_PREFIX}${source}`
+    if (Object.keys(current).length === 0) localStorage.removeItem(storageKey)
+    else localStorage.setItem(storageKey, JSON.stringify(current))
+  } catch {
+    // Ignore storage quota or private browsing errors.
+  }
+}
+
+interface HabitHeatmapRecord {
+  heatmap: Heatmap
+  windowDays: number
+  windowStart: string
+  windowEnd: string
+  priorStreakTail: number
+  revision: number
+  seq: number
+  fetchedAt: number
+}
+
+interface HabitLogQueueEntry {
+  habitId: string
+  habit: Habit | null
+  day: string
+  isTodayAction: boolean
+  isReplay: boolean
+  confirmedCount: number | null
+  desiredCount: number
+  intentVersion: string
+  phase: 'idle' | 'checking_context' | 'putting'
+  contextCheckToken: number
+  inFlightCount?: number
+  retryCount: number
+  timer?: number
+  flushRequested?: boolean
+  drainPromise?: Promise<void>
+  resolveDrain?: () => void
+}
+
+interface SetHabitCountOptions {
+  knownBaselineCount?: number
+  isTodayAction?: boolean
+  requireFullHistory?: boolean
+}
+
+function sameEntryChildren(a?: Entry[], b?: Entry[]): boolean {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    const left = a[i]
+    const right = b[i]
+    if (
+      left.id !== right.id
+      || left.version !== right.version
+      || left.status !== right.status
+      || left.title !== right.title
+      || left.sort_order !== right.sort_order
+      || left.deleted_at !== right.deleted_at
+    ) {
+      return false
+    }
+  }
+  return true
+}
 
 const scopes: Scope[] = ['day','week','month','year']
 const title = (value: string) => value[0].toUpperCase()+value.slice(1)
@@ -36,23 +179,39 @@ export default function App() {
   const today = () => journal.today
   const { api, scope, date, entries, habits, focus } = journal
   const [page, setPage] = useState<'timeline'|'habits'>('timeline')
+  const pageRef = useRef(page)
+  pageRef.current = page
   const [drawer, setDrawer] = useState(false)
   const [settings, setSettings] = useState(!journal.connection)
   const handleBack = useEffectEvent(() => {
     if (drag.cancel()) return
     // The last modal is painted on top. Reuse its close action for draft checks.
-    const close = Array.from(document.querySelectorAll<HTMLButtonElement>('.modal-close')).at(-1)
+    const close = Array.from(document.querySelectorAll<HTMLButtonElement>('.modal-close, [data-modal-close]')).at(-1)
     if (close) {
       close.click()
     } else if (drawer) setDrawer(false)
-    else if (page !== 'timeline') setPage('timeline')
-    else void NativeApp.minimizeApp()
+    else if (page === 'habits' && selectedHabitId) {
+      flushAllPendingHabitLogs()
+      setSelectedHabitId(null)
+    } else if (page !== 'timeline') {
+      flushAllPendingHabitLogs()
+      setPage('timeline')
+    } else {
+      flushAllPendingHabitLogs({ urgent: true })
+      void NativeApp.minimizeApp()
+    }
   })
 
   useEffect(() => {
     if (Capacitor.getPlatform() !== 'android') return
-    const listener = NativeApp.addListener('backButton', () => handleBack())
-    return () => { void listener.then(handle => handle.remove()) }
+    const backListener = NativeApp.addListener('backButton', () => handleBack())
+    const stateListener = NativeApp.addListener('appStateChange', state => {
+      if (state && !state.isActive) flushAllPendingHabitLogs({ urgent: true })
+    })
+    return () => {
+      void backListener.then(handle => handle.remove())
+      void stateListener.then(handle => handle.remove())
+    }
   }, [])
 
   const [newEntry, setNewEntry] = useState(false)
@@ -76,12 +235,69 @@ export default function App() {
   const reportFailure = (text: string) => setFailure({ id: ++failureIdRef.current, text })
   const clearFailure = () => setFailure(null)
   const [habitEditor, setHabitEditor] = useState<Habit | 'new' | null>(null)
+  const [selectedHabitId, setSelectedHabitId] = useState<string | null>(null)
+  const selectedHabitIdRef = useRef<string | null>(selectedHabitId)
+  selectedHabitIdRef.current = selectedHabitId
   const [allHabits, setAllHabits] = useState<Habit[]>([])
-  const [heatmaps, setHeatmaps] = useState<Record<string,Heatmap>>({})
+  const allHabitsRef = useRef<Habit[]>(allHabits)
+  allHabitsRef.current = allHabits
+  const [heatmapRecords, setHeatmapRecords] = useState<Record<string, HabitHeatmapRecord>>({})
+  const heatmapRecordsRef = useRef<Record<string, HabitHeatmapRecord>>(heatmapRecords)
+  heatmapRecordsRef.current = heatmapRecords
+  const heatmaps = useMemo(() => {
+    const out: Record<string, Heatmap> = {}
+    for (const [id, rec] of Object.entries(heatmapRecords)) out[id] = rec.heatmap
+    return out
+  }, [heatmapRecords])
+  const todayRef = useRef(journal.today)
+  todayRef.current = journal.today
+  const habitRevisionRef = useRef(journal.habitRevision)
+  habitRevisionRef.current = journal.habitRevision
+  const heatmapReqSeqRef = useRef(0)
+  const heatmapMinSeqRef = useRef<Map<string, number>>(new Map())
+  const inFlightHeatmapSeqsRef = useRef<Map<string, Set<number>>>(new Map())
+  const latestHeatmapRequestRef = useRef<Map<string, { seq: number; revision: number; windowEnd: string; days: number; requestedAt: number }>>(new Map())
+  const lastHabitHardRevisionRef = useRef(-1)
+  const lastHabitFetchTodayRef = useRef('')
+  const habitLogQueueRef = useRef<Map<string, HabitLogQueueEntry>>(new Map())
   const dataSource = api?.connection.url.replace(/\/$/, '') ?? ''
+  const dataSourceRef = useRef(dataSource)
+  dataSourceRef.current = dataSource
+
+  const trackHeatmapRequestStart = (habitId: string, seq: number) => {
+    let set = inFlightHeatmapSeqsRef.current.get(habitId)
+    if (!set) {
+      set = new Set()
+      inFlightHeatmapSeqsRef.current.set(habitId, set)
+    }
+    set.add(seq)
+  }
+  const trackHeatmapRequestEnd = (habitId: string, seq: number) => {
+    const set = inFlightHeatmapSeqsRef.current.get(habitId)
+    if (!set) return
+    set.delete(seq)
+    if (set.size === 0) inFlightHeatmapSeqsRef.current.delete(habitId)
+  }
+  const hasInFlightHeatmapOlderThan = (habitId: string, minSeq: number) => {
+    const set = inFlightHeatmapSeqsRef.current.get(habitId)
+    if (!set) return false
+    for (const seq of set) {
+      if (seq < minSeq) return true
+    }
+    return false
+  }
 
   const run = async (action: () => Promise<unknown>) => {
-    try { await action(); await journal.refresh(); clearFailure() } catch (error) { reportFailure(error instanceof Error ? error.message : 'Something went wrong') }
+    const mutation = journal.beginResourceMutation('entries')
+    try {
+      await action()
+      mutation.succeed()
+      await journal.refresh({ force: true, resources: ['entries', 'badges'] })
+      clearFailure()
+    } catch (error) {
+      mutation.fail()
+      reportFailure(error instanceof Error ? error.message : 'Something went wrong')
+    }
   }
   useEffect(() => {
     if (!failure) return
@@ -91,26 +307,336 @@ export default function App() {
     return () => window.clearTimeout(timer)
   }, [failure])
   useEffect(() => {
-    if (!api || page !== 'habits' || journal.authError || !navigator.onLine) return
+    for (const entry of habitLogQueueRef.current.values()) {
+      window.clearTimeout(entry.timer)
+      entry.resolveDrain?.()
+    }
+    habitLogQueueRef.current.clear()
+    heatmapMinSeqRef.current.clear()
+    inFlightHeatmapSeqsRef.current.clear()
+    latestHeatmapRequestRef.current.clear()
+    lastHabitHardRevisionRef.current = -1
+    lastHabitFetchTodayRef.current = ''
+    setHeatmapRecords({})
+  }, [api])
+
+  const hydrateAndReplayPersistedHabitLogs = useEffectEvent((resetRetries = false) => {
+    const source = dataSourceRef.current
+    if (!api || !source || !journal.contextReady || journal.authError) return
+    const persisted = readPersistedHabitLogs(source)
+    for (const [key, intent] of Object.entries(persisted)) {
+      if (intent.day > todayRef.current) {
+        deletePersistedHabitLogIfMatching(source, key, intent.intentVersion)
+        continue
+      }
+      const existing = habitLogQueueRef.current.get(key)
+      if (existing) {
+        if (resetRetries) existing.retryCount = 0
+        if (navigator.onLine && existing.phase === 'idle' && existing.timer === undefined) {
+          void flushHabitLogKey(key)
+        }
+        continue
+      }
+      const knownHabit = allHabitsRef.current.find(h => h.id === intent.habitId) ?? null
+      const entry: HabitLogQueueEntry = {
+        habitId: intent.habitId,
+        habit: knownHabit,
+        day: intent.day,
+        isTodayAction: false,
+        isReplay: true,
+        confirmedCount: null,
+        desiredCount: intent.count,
+        intentVersion: intent.intentVersion,
+        phase: 'idle',
+        contextCheckToken: 0,
+        retryCount: 0,
+      }
+      habitLogQueueRef.current.set(key, entry)
+      if (intent.day === todayRef.current) {
+        setAllHabits(prev => prev.map(item => item.id === intent.habitId ? { ...item, count: intent.count } : item))
+      }
+      if (knownHabit) {
+        setHeatmapRecords(prev => {
+          const rec = prev[intent.habitId]
+          if (!rec || rec.windowDays <= 0) return prev
+          return {
+            ...prev,
+            [intent.habitId]: {
+              ...rec,
+              heatmap: applyLogToHeatmap(
+                rec.heatmap,
+                knownHabit,
+                intent.day,
+                intent.count,
+                todayRef.current,
+                { windowStart: rec.windowStart, priorStreakTail: rec.priorStreakTail },
+              ),
+            },
+          }
+        })
+      }
+      journal.patchHabitCount(intent.habitId, intent.day, intent.count)
+      if (navigator.onLine) {
+        void flushHabitLogKey(key)
+      }
+    }
+  })
+
+  useEffect(() => {
+    if (!api || !dataSource || !journal.contextReady || journal.authError) return
+    hydrateAndReplayPersistedHabitLogs(false)
+    const onOnline = () => {
+      hydrateAndReplayPersistedHabitLogs(true)
+    }
+    window.addEventListener('online', onOnline)
+    return () => {
+      window.removeEventListener('online', onOnline)
+    }
+  }, [api, dataSource, journal.contextReady, journal.authError])
+
+  useEffect(() => {
+    if (dateKey(date) !== journal.today || habits.length === 0) return
+    const todayStr = journal.today
+    const counts = new Map(habits.map(item => [item.id, item.count]))
+    setAllHabits(prev => {
+      let changed = false
+      const next = prev.map(item => {
+        if (habitLogQueueRef.current.has(`${item.id}:${todayStr}`)) return item
+        if (!counts.has(item.id)) return item
+        const nextCount = counts.get(item.id)
+        if (item.count === nextCount) return item
+        changed = true
+        return { ...item, count: nextCount }
+      })
+      return changed ? next : prev
+    })
+  }, [date, journal.today, habits])
+
+  const commitHeatmapResponse = useEffectEvent((
+    habit: Pick<Habit, 'id' | 'daily_goal' | 'repeat_days'>,
+    days: number,
+    fetchToday: string,
+    revision: number,
+    seq: number,
+    rawHeatmap: Heatmap,
+  ) => {
+    if (fetchToday !== todayRef.current) return
+    const minSeq = heatmapMinSeqRef.current.get(habit.id) ?? 0
+    if (seq < minSeq) {
+      // Stale heatmap fetched before a confirmed PUT: reject it and refresh if no newer fetch is active.
+      const latestReq = latestHeatmapRequestRef.current.get(habit.id)
+      const existingRec = heatmapRecordsRef.current[habit.id]
+      const hasNewerFetch = (latestReq && latestReq.seq >= minSeq) || (existingRec && existingRec.seq >= minSeq)
+      if (!hasNewerFetch && pageRef.current === 'habits') {
+        const fullHabit = allHabitsRef.current.find(h => h.id === habit.id)
+        if (fullHabit) void reconcileHabitFromServer(fullHabit, fetchToday)
+      }
+      return
+    }
+    const windowStart = dateKey(addDays(parseDate(fetchToday), -(days - 1)))
+    const priorStreakTail = computePriorStreakTail(rawHeatmap, habit, fetchToday, windowStart)
+    setHeatmapRecords(prev => {
+      const current = prev[habit.id]
+      if (current && current.windowEnd === fetchToday) {
+        if (current.revision > revision) return prev
+        if (current.revision === revision && (current.seq > seq || current.windowDays > days)) {
+          return prev
+        }
+      }
+      let nextHeatmap = rawHeatmap
+      for (const queued of habitLogQueueRef.current.values()) {
+        if (queued.habitId === habit.id) {
+          nextHeatmap = applyLogToHeatmap(
+            nextHeatmap,
+            habit,
+            queued.day,
+            queued.desiredCount,
+            fetchToday,
+            { windowStart, priorStreakTail },
+          )
+        }
+      }
+      return {
+        ...prev,
+        [habit.id]: {
+          heatmap: nextHeatmap,
+          windowDays: days,
+          windowStart,
+          windowEnd: fetchToday,
+          priorStreakTail,
+          revision,
+          seq,
+          fetchedAt: Date.now(),
+        },
+      }
+    })
+  })
+
+  useEffect(() => {
+    if (!api || page !== 'habits' || journal.authError || !navigator.onLine || !journal.contextReady) return
+    if (api.isRateLimited()) {
+      journal.queueRateLimitRecovery({ habits: true })
+      return
+    }
     let active = true
+    const fetchToday = journal.today
+    const revision = journal.habitRevision
+    const isHardRefresh = lastHabitHardRevisionRef.current !== revision || lastHabitFetchTodayRef.current !== fetchToday
+    lastHabitHardRevisionRef.current = revision
+    lastHabitFetchTodayRef.current = fetchToday
     const load = async () => {
       try {
         const [list, all] = await Promise.all([
-          api.request<Habit[]>(`/api/habits?date=${journal.today}`),
+          api.request<Habit[]>(`/api/habits?date=${fetchToday}`),
           api.request<Habit[]>('/api/habits?includePaused=1'),
         ])
+        if (!active || fetchToday !== todayRef.current) return
+        const counts = new Map(list.map(item => [item.id, item.count]))
+        const nextHabits = all.map(item => {
+          for (const queued of habitLogQueueRef.current.values()) {
+            if (queued.habitId === item.id && !queued.habit) {
+              queued.habit = item
+            }
+          }
+          const queuedToday = habitLogQueueRef.current.get(`${item.id}:${fetchToday}`)
+          return {
+            ...item,
+            count: queuedToday ? queuedToday.desiredCount : counts.get(item.id),
+          }
+        })
+        setAllHabits(nextHabits)
+        const activeIds = new Set(all.map(item => item.id))
+        setHeatmapRecords(prev => {
+          let changed = false
+          const next: Record<string, HabitHeatmapRecord> = {}
+          for (const [id, rec] of Object.entries(prev)) {
+            if (activeIds.has(id)) next[id] = rec
+            else changed = true
+          }
+          return changed ? next : prev
+        })
+
+        const now = Date.now()
+        const tasks = all.map(async item => {
+          const desiredDays = item.id === selectedHabitIdRef.current ? DETAIL_HEATMAP_DAYS : COVER_HEATMAP_DAYS
+          const minSeq = heatmapMinSeqRef.current.get(item.id) ?? 0
+          const existingRec = heatmapRecordsRef.current[item.id]
+          if (
+            !isHardRefresh
+            && existingRec
+            && existingRec.seq >= minSeq
+            && existingRec.windowEnd === fetchToday
+            && existingRec.windowDays >= desiredDays
+            && now - existingRec.fetchedAt < HEATMAP_FOREGROUND_COOLDOWN_MS
+          ) {
+            return
+          }
+          const existingReq = latestHeatmapRequestRef.current.get(item.id)
+          const reqInFlight = existingReq ? (inFlightHeatmapSeqsRef.current.get(item.id)?.has(existingReq.seq) ?? false) : false
+          if (
+            existingReq
+            && existingReq.seq >= minSeq
+            && existingReq.windowEnd === fetchToday
+            && existingReq.revision === revision
+            && existingReq.days >= desiredDays
+            && (reqInFlight || isHardRefresh || now - existingReq.requestedAt < HEATMAP_FOREGROUND_COOLDOWN_MS)
+          ) {
+            return
+          }
+          const seq = ++heatmapReqSeqRef.current
+          latestHeatmapRequestRef.current.set(item.id, { seq, revision, windowEnd: fetchToday, days: desiredDays, requestedAt: now })
+          trackHeatmapRequestStart(item.id, seq)
+          try {
+            const hm = await api.request<Heatmap>(`/api/habits/${item.id}/heatmap?days=${desiredDays}`)
+            if (!active || fetchToday !== todayRef.current) return
+            commitHeatmapResponse(item, desiredDays, fetchToday, revision, seq, hm)
+          } catch (error) {
+            const latest = latestHeatmapRequestRef.current.get(item.id)
+            if (latest?.seq === seq) latestHeatmapRequestRef.current.delete(item.id)
+            throw error
+          } finally {
+            trackHeatmapRequestEnd(item.id, seq)
+          }
+        })
+        const results = await Promise.allSettled(tasks)
         if (!active) return
-        const counts = new Map(list.map(item => [item.id,item.count]))
-        setAllHabits(all.map(item => ({...item,count:counts.get(item.id) ?? 0})))
-        const values = await Promise.all(all.map(item => api.request<Heatmap>(`/api/habits/${item.id}/heatmap?days=140`)))
-        if (active) setHeatmaps(Object.fromEntries(all.map((item,index) => [item.id,values[index]])))
+        const failures = results.filter((res): res is PromiseRejectedResult => res.status === 'rejected')
+        if (failures.some(res => res.reason instanceof ApiError && res.reason.status === 429)) {
+          journal.queueRateLimitRecovery({ habits: true })
+        }
+        const firstFailure = failures[0]
+        if (firstFailure) {
+          reportFailure(firstFailure.reason instanceof Error ? firstFailure.reason.message : 'Unable to load habits')
+        }
       } catch (error) {
+        if (error instanceof ApiError && error.status === 429) {
+          journal.queueRateLimitRecovery({ habits: true })
+        }
         if (active) reportFailure(error instanceof Error ? error.message : 'Unable to load habits')
       }
     }
     void load()
     return () => { active = false }
-  }, [api,page,journal.today,journal.habitRevision,journal.authError])
+  }, [api, page, journal.today, journal.habitRevision, journal.habitForegroundSyncSeq, journal.authError, journal.contextReady])
+
+  useEffect(() => {
+    if (!api || page !== 'habits' || !selectedHabitId || journal.authError || !navigator.onLine || !journal.contextReady) return
+    if (api.isRateLimited()) {
+      journal.queueRateLimitRecovery({ habits: true })
+      return
+    }
+    const targetId = selectedHabitId
+    const fetchToday = journal.today
+    const revision = journal.habitRevision
+    const minSeq = heatmapMinSeqRef.current.get(targetId) ?? 0
+    const existingRecord = heatmapRecordsRef.current[targetId]
+    if (
+      existingRecord
+      && existingRecord.seq >= minSeq
+      && existingRecord.windowEnd === fetchToday
+      && existingRecord.revision === revision
+      && existingRecord.windowDays >= DETAIL_HEATMAP_DAYS
+    ) {
+      return
+    }
+    const existingReq = latestHeatmapRequestRef.current.get(targetId)
+    if (
+      existingReq
+      && existingReq.seq >= minSeq
+      && existingReq.windowEnd === fetchToday
+      && existingReq.revision === revision
+      && existingReq.days >= DETAIL_HEATMAP_DAYS
+    ) {
+      return
+    }
+    let active = true
+    const seq = ++heatmapReqSeqRef.current
+    latestHeatmapRequestRef.current.set(targetId, { seq, revision, windowEnd: fetchToday, days: DETAIL_HEATMAP_DAYS, requestedAt: Date.now() })
+    trackHeatmapRequestStart(targetId, seq)
+    const loadDetailHeatmap = async () => {
+      try {
+        const full = await api.request<Heatmap>(`/api/habits/${targetId}/heatmap?days=${DETAIL_HEATMAP_DAYS}`)
+        if (!active || fetchToday !== todayRef.current) return
+        const habit = allHabitsRef.current.find(h => h.id === targetId) ?? {
+          id: targetId,
+          daily_goal: 1,
+          repeat_days: '[1,2,3,4,5,6,7]',
+        }
+        commitHeatmapResponse(habit, DETAIL_HEATMAP_DAYS, fetchToday, revision, seq, full)
+      } catch (error) {
+        const latest = latestHeatmapRequestRef.current.get(targetId)
+        if (latest?.seq === seq) latestHeatmapRequestRef.current.delete(targetId)
+        if (error instanceof ApiError && error.status === 429) {
+          journal.queueRateLimitRecovery({ habits: true })
+        }
+        if (active) reportFailure(error instanceof Error ? error.message : 'Unable to load habit history')
+      } finally {
+        trackHeatmapRequestEnd(targetId, seq)
+      }
+    }
+    void loadDetailHeatmap()
+    return () => { active = false }
+  }, [api, page, selectedHabitId, journal.today, journal.habitRevision, journal.authError, journal.contextReady])
   useEffect(() => {
     if (!isAndroidUpdaterSupported()) return
     let active = true
@@ -139,21 +665,526 @@ export default function App() {
       .catch(() => {})
     return () => { active = false }
   }, [api, journal.connected, journal.authError])
+  const applyLocalHabitCount = (habit: Habit, day: string, nextCount: number) => {
+    const currentToday = todayRef.current
+    if (day === currentToday) {
+      setAllHabits(prev => prev.map(item => item.id === habit.id ? { ...item, count: nextCount } : item))
+    }
+    setHeatmapRecords(prev => {
+      const existing = prev[habit.id]
+      // Never synthesize fake streak metadata before a real heatmap window has loaded.
+      if (!existing || existing.windowDays <= 0) return prev
+      return {
+        ...prev,
+        [habit.id]: {
+          ...existing,
+          heatmap: applyLogToHeatmap(
+            existing.heatmap,
+            habit,
+            day,
+            nextCount,
+            currentToday,
+            { windowStart: existing.windowStart, priorStreakTail: existing.priorStreakTail },
+          ),
+        },
+      }
+    })
+    journal.patchHabitCount(habit.id, day, nextCount)
+  }
+
+  const reconcileHabitFromServer = useEffectEvent(async (habit: Habit, day: string) => {
+    if (!api || !mounted.current || !navigator.onLine || journal.authError) return
+    const fetchToday = todayRef.current
+    const revision = habitRevisionRef.current
+    const existing = heatmapRecordsRef.current[habit.id]
+    const cutoff14 = dateKey(addDays(parseDate(fetchToday), -(COVER_HEATMAP_DAYS - 1)))
+    const days = habit.id === selectedHabitIdRef.current || (existing?.windowDays ?? 0) >= DETAIL_HEATMAP_DAYS || day < cutoff14
+      ? DETAIL_HEATMAP_DAYS
+      : COVER_HEATMAP_DAYS
+    const seq = ++heatmapReqSeqRef.current
+    latestHeatmapRequestRef.current.set(habit.id, { seq, revision, windowEnd: fetchToday, days, requestedAt: Date.now() })
+    trackHeatmapRequestStart(habit.id, seq)
+    try {
+      const fresh = await api.request<Heatmap>(`/api/habits/${habit.id}/heatmap?days=${days}`)
+      if (!mounted.current || fetchToday !== todayRef.current) return
+      commitHeatmapResponse(habit, days, fetchToday, revision, seq, fresh)
+      if (!habitLogQueueRef.current.has(`${habit.id}:${day}`)) {
+        const serverCount = fresh.logs.find(log => log.date === day)?.count ?? 0
+        if (day === fetchToday) {
+          setAllHabits(prev => prev.map(item => {
+            if (item.id !== habit.id) return item
+            if (item.count === undefined && serverCount === 0) return item
+            return { ...item, count: serverCount }
+          }))
+        }
+        journal.patchHabitCount(habit.id, day, serverCount)
+      }
+    } catch {
+      const latest = latestHeatmapRequestRef.current.get(habit.id)
+      if (latest?.seq === seq) latestHeatmapRequestRef.current.delete(habit.id)
+    } finally {
+      trackHeatmapRequestEnd(habit.id, seq)
+    }
+  })
+
+  const dispatchHabitLogPut = useEffectEvent(async (key: string, entry: HabitLogQueueEntry): Promise<void> => {
+    if (!api) return
+    const finishQueueEntry = () => {
+      if (habitLogQueueRef.current.get(key) === entry) {
+        habitLogQueueRef.current.delete(key)
+      }
+      entry.resolveDrain?.()
+    }
+
+    const sentCount = entry.desiredCount
+    const sentVersion = entry.intentVersion
+    if (entry.confirmedCount !== null && sentCount === entry.confirmedCount) {
+      entry.phase = 'idle'
+      deletePersistedHabitLogIfMatching(dataSourceRef.current, key, sentVersion)
+      finishQueueEntry()
+      return
+    }
+
+    entry.phase = 'putting'
+    entry.inFlightCount = sentCount
+    entry.flushRequested = false
+
+    const mutation = journal.beginHabitLogMutation()
+    try {
+      const saved = await api.request<{ habit_id: string; date: string; count: number }>(
+        `/api/habits/${entry.habitId}/logs/${entry.day}`,
+        'PUT',
+        { count: sentCount },
+        { keepalive: true },
+      )
+      mutation.succeed()
+      entry.phase = 'idle'
+      entry.inFlightCount = undefined
+      entry.retryCount = 0
+      const confirmed = typeof saved?.count === 'number' ? saved.count : sentCount
+      entry.confirmedCount = confirmed
+
+      const minSeq = ++heatmapReqSeqRef.current
+      heatmapMinSeqRef.current.set(entry.habitId, minSeq)
+      const resolvedHabit = entry.habit ?? allHabitsRef.current.find(h => h.id === entry.habitId) ?? null
+      if (resolvedHabit) entry.habit = resolvedHabit
+      const needsHeatmapRefresh =
+        pageRef.current === 'habits'
+        && (!heatmapRecordsRef.current[entry.habitId] || hasInFlightHeatmapOlderThan(entry.habitId, minSeq))
+
+      if (entry.desiredCount !== entry.confirmedCount) {
+        // User tapped again while PUT was in flight: preserve newer persisted intent and serialize next round!
+        if (entry.flushRequested || !mounted.current || document.visibilityState === 'hidden') {
+          void flushHabitLogKey(key, { urgent: !mounted.current || document.visibilityState === 'hidden' })
+        } else {
+          entry.timer = window.setTimeout(() => {
+            void flushHabitLogKey(key)
+          }, HABIT_CHECKIN_DEBOUNCE_MS)
+        }
+        return
+      }
+      // Only remove persisted intent if no newer write replaced it during this PUT.
+      deletePersistedHabitLogIfMatching(dataSourceRef.current, key, sentVersion)
+      const wasReplay = entry.isReplay
+      finishQueueEntry()
+      if (mounted.current) {
+        journal.patchHabitCount(entry.habitId, entry.day, confirmed)
+        clearFailure()
+        if (needsHeatmapRefresh && resolvedHabit) {
+          void reconcileHabitFromServer(resolvedHabit, entry.day)
+        } else if (wasReplay) {
+          journal.refreshHabits()
+          void journal.refresh()
+        }
+      }
+    } catch (error) {
+      mutation.fail()
+      entry.phase = 'idle'
+      entry.inFlightCount = undefined
+
+      if (!mounted.current) {
+        // Preserve persisted intent in localStorage when a request aborts during unload/unmount.
+        finishQueueEntry()
+        return
+      }
+
+      const isRateLimit = error instanceof ApiError && error.status === 429
+      const isNonRetryable4xx = error instanceof ApiError && error.status >= 400 && error.status < 500 && !isRateLimit
+      const hasNewerClick = entry.desiredCount !== sentCount || entry.intentVersion !== sentVersion
+
+      if (hasNewerClick && !isNonRetryable4xx && mounted.current) {
+        if (entry.confirmedCount !== null && entry.desiredCount === entry.confirmedCount) {
+          deletePersistedHabitLogIfMatching(dataSourceRef.current, key, entry.intentVersion)
+          finishQueueEntry()
+          if (!isRateLimit) {
+            const targetHabit = entry.habit ?? allHabitsRef.current.find(h => h.id === entry.habitId)
+            if (targetHabit) void reconcileHabitFromServer(targetHabit, entry.day)
+          }
+          return
+        }
+        const retryDelayMs = isRateLimit
+          ? Math.max(1000, api.getRateLimitRemainingMs(), (error.retryAfter ?? 60) * 1000)
+          : HABIT_CHECKIN_DEBOUNCE_MS
+        if (entry.flushRequested && !isRateLimit) {
+          void flushHabitLogKey(key)
+        } else {
+          entry.timer = window.setTimeout(() => {
+            void flushHabitLogKey(key)
+          }, retryDelayMs)
+        }
+        return
+      }
+
+      if (entry.isReplay && !isNonRetryable4xx && mounted.current) {
+        // Preserve persisted replay intent across transient failures; retry with capped backoff or on reconnect.
+        if (navigator.onLine && entry.retryCount < MAX_REPLAY_AUTO_RETRIES) {
+          const backoffMs = isRateLimit
+            ? Math.max(2000, api.getRateLimitRemainingMs(), (error.retryAfter ?? 60) * 1000)
+            : Math.min(MAX_REPLAY_BACKOFF_MS, 2000 * (2 ** entry.retryCount))
+          entry.retryCount++
+          entry.timer = window.setTimeout(() => {
+            entry.timer = undefined
+            void flushHabitLogKey(key)
+          }, backoffMs)
+        }
+        return
+      }
+
+      const rollbackCount = entry.confirmedCount
+      const failedHabit = entry.habit ?? allHabitsRef.current.find(h => h.id === entry.habitId) ?? null
+      const failedDay = entry.day
+      const wasReplay = entry.isReplay
+      deletePersistedHabitLogIfMatching(dataSourceRef.current, key, sentVersion)
+      finishQueueEntry()
+      if (mounted.current) {
+        if (rollbackCount !== null && failedHabit) {
+          applyLocalHabitCount(failedHabit, failedDay, rollbackCount)
+        }
+        if (!wasReplay) {
+          if (isRateLimit) {
+            reportFailure('Too many requests. Please try again shortly.')
+          } else {
+            reportFailure(error instanceof Error ? error.message : 'Unable to save check-in')
+          }
+        }
+        if (!isRateLimit) {
+          if (failedHabit) {
+            void reconcileHabitFromServer(failedHabit, failedDay)
+          } else {
+            journal.refreshHabits()
+            void journal.refresh({ force: true, resources: ['habits'] })
+          }
+        }
+      }
+    }
+  })
+
+  const flushHabitLogKey = useEffectEvent(async (
+    key: string,
+    options?: { urgent?: boolean },
+  ): Promise<void> => {
+    const entry = habitLogQueueRef.current.get(key)
+    if (!entry) return
+    if (entry.timer !== undefined) {
+      window.clearTimeout(entry.timer)
+      entry.timer = undefined
+    }
+    if (!api) return
+    if (!entry.drainPromise) {
+      entry.drainPromise = new Promise<void>(resolve => { entry.resolveDrain = resolve })
+    }
+    const finishQueueEntry = () => {
+      if (habitLogQueueRef.current.get(key) === entry) {
+        habitLogQueueRef.current.delete(key)
+      }
+      entry.resolveDrain?.()
+    }
+
+    if (entry.phase === 'putting') {
+      // Strictly single-flight: never dispatch a concurrent second PUT while one is already in flight.
+      // The latest desiredCount is already persisted in localStorage; wait for the in-flight PUT to finish
+      // (or replay durably on next launch if the process is terminated).
+      entry.flushRequested = true
+      return entry.drainPromise
+    }
+
+    if (entry.confirmedCount !== null && entry.desiredCount === entry.confirmedCount) {
+      entry.phase = 'idle'
+      entry.contextCheckToken++
+      deletePersistedHabitLogIfMatching(dataSourceRef.current, key, entry.intentVersion)
+      finishQueueEntry()
+      return
+    }
+
+    // Never bypass an active 429 cooldown even on urgent background/pagehide flushes:
+    // keep the persisted intent intact in localStorage and schedule retry after Retry-After expires.
+    if (api.isRateLimited()) {
+      if (entry.phase === 'checking_context') {
+        entry.contextCheckToken++
+        entry.phase = 'idle'
+      }
+      const waitMs = Math.max(1000, api.getRateLimitRemainingMs())
+      entry.timer = window.setTimeout(() => {
+        entry.timer = undefined
+        void flushHabitLogKey(key)
+      }, waitMs)
+      return entry.drainPromise
+    }
+
+    if (entry.phase === 'checking_context') {
+      if (options?.urgent) {
+        // No PUT is in flight yet: supersede the pending context check and immediately send single keepalive PUT.
+        entry.contextCheckToken++
+        if (entry.isTodayAction && journal.timeZone && dateKeyInTimeZone(Date.now(), journal.timeZone) !== entry.day) {
+          entry.phase = 'idle'
+          deletePersistedHabitLogIfMatching(dataSourceRef.current, key, entry.intentVersion)
+          finishQueueEntry()
+          if (mounted.current && entry.confirmedCount !== null && entry.habit) {
+            applyLocalHabitCount(entry.habit, entry.day, entry.confirmedCount)
+            reportFailure('Date updated. Please confirm today’s check-in.')
+          }
+          void journal.syncContext()
+          return
+        }
+        await dispatchHabitLogPut(key, entry)
+        return
+      }
+      entry.flushRequested = true
+      return entry.drainPromise
+    }
+
+    // Check synchronously if server timezone already crossed midnight before sending a "today" check-in.
+    if (entry.isTodayAction && journal.timeZone && dateKeyInTimeZone(Date.now(), journal.timeZone) !== entry.day) {
+      deletePersistedHabitLogIfMatching(dataSourceRef.current, key, entry.intentVersion)
+      finishQueueEntry()
+      if (mounted.current && entry.confirmedCount !== null && entry.habit) {
+        applyLocalHabitCount(entry.habit, entry.day, entry.confirmedCount)
+        reportFailure('Date updated. Please confirm today’s check-in.')
+      }
+      void journal.syncContext()
+      return
+    }
+
+    // Confirm server's current date before committing a "today" check-in when not in urgent unload flush.
+    if (entry.isTodayAction && !options?.urgent) {
+      entry.phase = 'checking_context'
+      const myToken = ++entry.contextCheckToken
+      const serverToday = await journal.confirmServerToday()
+      if (entry.contextCheckToken !== myToken) {
+        return entry.drainPromise
+      }
+      if (serverToday && serverToday !== entry.day) {
+        entry.phase = 'idle'
+        deletePersistedHabitLogIfMatching(dataSourceRef.current, key, entry.intentVersion)
+        finishQueueEntry()
+        if (mounted.current && entry.confirmedCount !== null && entry.habit) {
+          applyLocalHabitCount(entry.habit, entry.day, entry.confirmedCount)
+          reportFailure('Date updated. Please confirm today’s check-in.')
+        }
+        return
+      }
+      if (api.isRateLimited()) {
+        entry.phase = 'idle'
+        const waitMs = Math.max(1000, api.getRateLimitRemainingMs())
+        entry.timer = window.setTimeout(() => {
+          entry.timer = undefined
+          void flushHabitLogKey(key)
+        }, waitMs)
+        return entry.drainPromise
+      }
+    }
+
+    await dispatchHabitLogPut(key, entry)
+  })
+
+  const flushAllPendingHabitLogs = useEffectEvent((options?: { urgent?: boolean }) => {
+    for (const key of [...habitLogQueueRef.current.keys()]) {
+      void flushHabitLogKey(key, options)
+    }
+  })
+
   useEffect(() => {
     mounted.current = true
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') flushAllPendingHabitLogs({ urgent: true })
+    }
+    const onPageHide = () => {
+      flushAllPendingHabitLogs({ urgent: true })
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    window.addEventListener('pagehide', onPageHide)
     return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      window.removeEventListener('pagehide', onPageHide)
+      flushAllPendingHabitLogs({ urgent: true })
       mounted.current = false
       window.clearTimeout(toastTimerRef.current)
     }
   }, [])
   useEffect(() => {
-    setDetail(current => entries.find(item => item.id === current?.id && item.version > current.version) ?? current)
+    setDetail(current => {
+      if (!current) return current
+      const top = entries.find(item => item.id === current.id)
+      if (top) {
+        if (top.version > current.version) return top
+        if (top.children !== undefined && !sameEntryChildren(top.children, current.children)) {
+          return { ...current, children: top.children }
+        }
+        return current
+      }
+      for (const parent of entries) {
+        const child = parent.children?.find(item => item.id === current.id)
+        if (child && child.version > current.version) return child
+      }
+      return current
+    })
   }, [entries])
 
-  const checkHabit = (habit: Habit, day = dateKey(date)) => run(async () => {
-    await api!.request(`/api/habits/${habit.id}/logs/${day}`,'PUT',{count:(habit.count ?? 0) >= habit.daily_goal ? 0 : (habit.count ?? 0)+1})
-    journal.refreshHabits()
-  })
+  const setHabitCountOptimistic = (
+    habit: Habit,
+    day: string,
+    nextCount: number,
+    options?: SetHabitCountOptions,
+  ) => {
+    if (!api || habit.archived || !journal.contextReady) return
+    if (api.isRateLimited()) {
+      const remainSec = Math.max(1, Math.ceil(api.getRateLimitRemainingMs() / 1000))
+      reportFailure(`Too many requests. Try again in ${remainSec}s.`)
+      return
+    }
+    const currentToday = todayRef.current
+    const isTodayAction = options?.isTodayAction ?? (day === currentToday)
+    if (isTodayAction && journal.timeZone && dateKeyInTimeZone(Date.now(), journal.timeZone) !== currentToday) {
+      void journal.syncContext()
+      reportFailure('Date updated. Please confirm today’s check-in.')
+      return
+    }
+    const clamped = Math.max(0, Math.min(10000, nextCount))
+    const key = `${habit.id}:${day}`
+    const existing = habitLogQueueRef.current.get(key)
+    const record = heatmapRecordsRef.current[habit.id]
+    const heatmapCoversDay = !!record && record.windowDays > 0 && day >= record.windowStart && day <= record.windowEnd
+    const hasFullHistoryForDay = !!record && record.windowDays >= DETAIL_HEATMAP_DAYS && day >= record.windowStart && day <= record.windowEnd
+
+    if (!existing) {
+      if (options?.requireFullHistory && !hasFullHistoryForDay) return
+      const hasKnownBaseline =
+        options?.knownBaselineCount !== undefined
+        || (day === currentToday && habit.count !== undefined)
+        || heatmapCoversDay
+      if (!hasKnownBaseline) return
+    }
+
+    applyLocalHabitCount(habit, day, clamped)
+
+    if (existing) {
+      existing.habit = habit
+      existing.desiredCount = clamped
+      existing.isReplay = false
+      existing.isTodayAction = isTodayAction
+      if (existing.confirmedCount !== null && clamped === existing.confirmedCount && existing.phase === 'idle') {
+        deletePersistedHabitLogIfMatching(dataSourceRef.current, key, existing.intentVersion)
+      } else {
+        const version = nextIntentVersion()
+        existing.intentVersion = version
+        writePersistedHabitLog(dataSourceRef.current, key, {
+          habitId: habit.id,
+          day,
+          count: clamped,
+          updatedAt: Date.now(),
+          intentVersion: version,
+        })
+      }
+      if (existing.phase === 'idle') {
+        if (existing.timer !== undefined) window.clearTimeout(existing.timer)
+        existing.timer = window.setTimeout(() => {
+          void flushHabitLogKey(key)
+        }, HABIT_CHECKIN_DEBOUNCE_MS)
+      }
+      return
+    }
+
+    const confirmedCount = options?.knownBaselineCount
+      ?? (day === currentToday
+        ? (habit.count ?? record?.heatmap.logs.find(log => log.date === day)?.count ?? 0)
+        : (record?.heatmap.logs.find(log => log.date === day)?.count ?? 0))
+
+    const version = nextIntentVersion()
+    if (clamped !== confirmedCount) {
+      writePersistedHabitLog(dataSourceRef.current, key, {
+        habitId: habit.id,
+        day,
+        count: clamped,
+        updatedAt: Date.now(),
+        intentVersion: version,
+      })
+    }
+
+    const entry: HabitLogQueueEntry = {
+      habitId: habit.id,
+      habit,
+      day,
+      isTodayAction,
+      isReplay: false,
+      confirmedCount,
+      desiredCount: clamped,
+      intentVersion: version,
+      phase: 'idle',
+      contextCheckToken: 0,
+      retryCount: 0,
+    }
+    entry.timer = window.setTimeout(() => {
+      void flushHabitLogKey(key)
+    }, HABIT_CHECKIN_DEBOUNCE_MS)
+    habitLogQueueRef.current.set(key, entry)
+  }
+
+  const checkHabit = (habit: Habit, day = dateKey(date), options?: SetHabitCountOptions) => {
+    const key = `${habit.id}:${day}`
+    const existing = habitLogQueueRef.current.get(key)
+    const currentToday = todayRef.current
+    const record = heatmapRecordsRef.current[habit.id]
+    const currentCount = existing
+      ? existing.desiredCount
+      : options?.knownBaselineCount
+        ?? (day === currentToday
+          ? (habit.count ?? record?.heatmap.logs.find(log => log.date === day)?.count ?? 0)
+          : (record?.heatmap.logs.find(log => log.date === day)?.count ?? 0))
+    const nextCount = currentCount >= habit.daily_goal ? 0 : currentCount + 1
+    setHabitCountOptimistic(habit, day, nextCount, options)
+  }
+
+  const toggleHabitPause = (habit: Habit) => {
+    if (!api) return
+    const nextArchived = habit.archived ? 0 : 1
+    void (async () => {
+      if (nextArchived === 1) {
+        for (const key of [...habitLogQueueRef.current.keys()]) {
+          if (key.startsWith(`${habit.id}:`)) {
+            await flushHabitLogKey(key)
+          }
+        }
+      }
+      setAllHabits(prev => prev.map(item => item.id === habit.id ? { ...item, archived: nextArchived } : item))
+      const mutation = journal.beginResourceMutation('habits')
+      try {
+        const updated = await api.request<Partial<Habit>>(`/api/habits/${habit.id}`, 'PATCH', { archived: nextArchived })
+        mutation.succeed()
+        setAllHabits(prev => prev.map(item => item.id === habit.id
+          ? { ...item, ...(updated && typeof updated === 'object' ? updated : {}), archived: nextArchived, count: item.count }
+          : item))
+        if (nextArchived === 0 && dateKey(date) !== today()) {
+          void reconcileHabitFromServer({ ...habit, archived: 0 }, today())
+        }
+        await journal.refresh({ force: true, resources: ['habits'] })
+        clearFailure()
+      } catch (error) {
+        mutation.fail()
+        setAllHabits(prev => prev.map(item => item.id === habit.id ? { ...item, archived: habit.archived } : item))
+        reportFailure(error instanceof Error ? error.message : 'Action failed. Please try again.')
+      }
+    })()
+  }
   const clearToast = () => {
     window.clearTimeout(toastTimerRef.current)
     activeToast.current = null
@@ -205,15 +1236,24 @@ export default function App() {
       base_version: entry.version,
     }
     void (async () => {
+      const mutation = journal.beginResourceMutation('entries')
       try {
-        await api!.request(`/api/entries/${entry.id}/move`,'POST',body)
+        const moved = await api!.request<Partial<Entry> | undefined>(`/api/entries/${entry.id}/move`,'POST',body)
+        if (moved && typeof moved.version === 'number' && moved.version === entry.version) {
+          mutation.cancel()
+        } else {
+          mutation.succeed()
+        }
         pending.commit()
-        await journal.refresh()
+        await journal.refresh({ force: true, resources: ['entries', 'badges'] })
         clearFailure()
       } catch (error) {
+        mutation.fail()
         pending.rollback()
         reportFailure(error instanceof Error ? error.message : 'Something went wrong')
-        void journal.refresh()
+        if (!(error instanceof ApiError && error.status === 429)) {
+          void journal.refresh({ force: true, resources: ['entries', 'badges'] })
+        }
       }
     })()
   }
@@ -235,21 +1275,14 @@ export default function App() {
       moveDate(direction)
     },
   )
-  const pausedHabits = allHabits.filter(habit => habit.archived)
-  function renderHabit(habit: Habit) {
-    return <article className={habit.archived ? "habit-card is-paused" : "habit-card"} key={habit.id}>
-        <div className="habit-card-head"><button disabled={!!habit.archived} aria-label={habit.name} onClick={()=>checkHabit(habit,today())}>{habit.archived ? <Pause size={22} strokeWidth={1.6}/> : <Ring habit={habit}/>}</button><div><h3>{habit.name}</h3><small>{habit.archived ? 'Paused' : `${habit.count ?? 0} / ${habit.daily_goal} today`}</small></div><button className="edit-habit" onClick={() => setHabitEditor(habit)} aria-label="Edit habit"><Ellipsis/></button></div>
-        <div className="streak">{habit.archived ? 'Check-in history' : <><Flame/> {heatmaps[habit.id]?.streak ?? 0} day streak</>}</div>
-        <div className="heatmap">{Array.from({length:140},(_,i) => { const day = dateKey(addDays(parseDate(today()),i-139)), count = heatmaps[habit.id]?.logs.find(log => log.date === day)?.count ?? 0; return <span key={day} title={`${day}: ${count}`} style={{backgroundColor:count ? habit.color : undefined,opacity:count ? Math.min(1,.4+count/habit.daily_goal*.6) : 1}} /> })}</div>
-      </article>
-  }
+  const selectedHabit = selectedHabitId ? allHabits.find(h => h.id === selectedHabitId) ?? null : null
   const groups: {key:string,label:string,day?:Date}[] = scope === 'week' ? weekDays(date).map(day => ({key:dateKey(day),label:shortDate(day),day})) : scope === 'month' ? Array.from({length:new Date(date.getFullYear(),date.getMonth()+1,0).getDate()},(_,i) => { const day = new Date(date.getFullYear(),date.getMonth(),i+1,12); return {key:dateKey(day),label:shortDate(day),day} }) : scope === 'year' ? Array.from({length:12},(_,i) => ({key:`${date.getFullYear()}-${String(i+1).padStart(2,'0')}`,label:new Date(date.getFullYear(),i,1).toLocaleDateString('en-US',{month:'long'})})) : []
-  return <div className={drawer?"app-shell menu-open":"app-shell"} ref={drag.surfaceRef}>
-    <header className="topbar"><button className="icon-button" onClick={() => setDrawer(true)} aria-label="Open menu"><Menu/></button><div><div className="eyebrow">My space</div><strong>{page === 'habits' ? 'Habits' : 'Journal'}</strong></div><div className="connection-state"><span className={journal.connected ? 'dot online' : 'dot'} />{journal.authError ? 'Token required' : journal.connected ? 'Synced' : 'Connecting'}</div></header>
+  return <div className={`app-shell${drawer ? ' menu-open' : ''}${page === 'habits' ? ' is-habits' : ''}`} ref={drag.surfaceRef}>
+    {page !== 'habits' && <header className="topbar"><button className="icon-button" onClick={() => setDrawer(true)} aria-label="Open menu"><Menu/></button><div><div className="eyebrow">My space</div><strong>Journal</strong></div><div className="connection-state"><span className={journal.connected ? 'dot online' : 'dot'} />{journal.authError ? 'Token required' : journal.connected ? 'Synced' : 'Connecting'}</div></header>}
     {drawer && <div className="overlay shade" onClick={()=>setDrawer(false)}/>}
     <aside className="rail">
     <div className="brand"><i>b<Sparkle size={13} fill="currentColor"/></i>Journal<button aria-label="Close menu" onClick={()=>setDrawer(false)}><X/></button></div>
-    <nav className="pages">{(['timeline','habits'] as const).map(item => <button key={item} className={page===item?'active':''} onClick={()=>{setPage(item);setDrawer(false)}}>{item==='timeline'?<BookOpen/>:<ChartNoAxesColumn/>}{title(item)}</button>)}</nav>
+    <nav className="pages">{(['timeline','habits'] as const).map(item => <button key={item} className={page===item?'active':''} onClick={()=>{if (item !== 'habits') { flushAllPendingHabitLogs(); setSelectedHabitId(null) } setPage(item);setDrawer(false)}}>{item==='timeline'?<BookOpen/>:<ChartNoAxesColumn/>}{title(item)}</button>)}</nav>
     <div className="rail-footer"><button onClick={()=>{setSettings(true);setDrawer(false)}}><Settings2/>Connection settings</button><div className="connection-state"><span className={journal.connected ? 'dot online' : 'dot'} />{journal.authError ? 'Token required' : journal.connected ? 'Synced' : 'Connecting'}</div></div>
     </aside>
     {page==='timeline' && <nav className="bottom-nav">{scopes.map(item => <button className={scope === item ? 'active' : ''} aria-current={scope === item ? 'true' : undefined} data-drop-capsule data-drop-scope={item} data-drop-key={keyFor(item,date)} key={item} onClick={() => {journal.setScope(item);setOpenSwipe(null)}}>{({day:<CalendarDays/>,week:<CalendarRange/>,month:<Calendar/>,year:<LayoutGrid/>})[item]}{title(item)}{journal.badges[item] > 0 && <span>{journal.badges[item]}</span>}</button>)}</nav>}
@@ -263,12 +1296,23 @@ export default function App() {
     {page === 'timeline' ? <main className={`content ${scope}-view ${scope === 'month' ? 'month-log' : ''}`} data-timeline {...swipe}>
       <div className="date-nav"><button onClick={() => moveDate(-1)} aria-label="Previous"><ChevronLeft/></button><div><p className="eyebrow">{scope==='day'?date.toLocaleDateString('en-US',{weekday:'long'})+' · '+date.getFullYear():title(scope)+' log'}</p><h1>{scope === 'day' ? date.toLocaleDateString('en-US',{month:'long',day:'numeric'}) : scope === 'week' ? `${shortDate(weekDays(date)[0])} – ${shortDate(weekDays(date)[6])}` : scope === 'month' ? date.toLocaleDateString('en-US',{month:'long',year:'numeric'}) : date.getFullYear()}</h1></div><button onClick={() => moveDate(1)} aria-label="Next"><ChevronRight/></button>{dateKey(date) !== today() && <button className="today-button" onClick={() => journal.setDate(parseDate(today()))}>Today</button>}</div>
       {scope==='day' && <MiniCalendar date={date} today={today()} select={journal.setDate}/> }
-      {scope === 'day' && habits.length > 0 && <section className="habits-strip"><div className="section-label">Habits</div><div className="habit-pills">{habits.map(habit => <button key={habit.id} onClick={() => checkHabit(habit)}><Ring habit={habit}/><span>{habit.name}<small>{habit.count ?? 0} / {habit.daily_goal}</small></span></button>)}</div></section>}
+      {scope === 'day' && habits.length > 0 && <section className="habits-strip"><div className="section-label">Habits</div><div className="habit-pills">{habits.map(habit => {
+        const queued = habitLogQueueRef.current.get(`${habit.id}:${dateKey(date)}`)
+        const displayHabit = queued ? { ...habit, count: queued.desiredCount } : habit
+        return <button key={habit.id} onClick={() => checkHabit(displayHabit, dateKey(date), { knownBaselineCount: habit.count ?? 0, isTodayAction: dateKey(date) === today() })}><Ring habit={displayHabit}/><span>{displayHabit.name}<small>{displayHabit.count ?? 0} / {displayHabit.daily_goal}</small></span></button>
+      })}</div></section>}
       {scope !== 'day' && <section className="pool drop-zone" data-drop-scope={scope} data-drop-key={keyFor(scope,date)}><div className="section-label">ALL {scope.toUpperCase()}</div>{renderRows(periodEntries, scope, keyFor(scope,date))}</section>}
       {scope === 'day' ? <section className="day-entries drop-zone" data-drop-scope="day" data-drop-key={dateKey(date)}><div className="log"><div className="section-label">Daily log</div>{renderRows(periodEntries, 'day', dateKey(date))}<button className="inline-add" onClick={()=>setNewEntry(true)}><Plus/>New entry</button></div><FocusCard key={JSON.stringify([dataSource,dateKey(date)])} draftKey={`bullet.draft.focus:${JSON.stringify([dataSource,dateKey(date)])}`} focus={focus} onSave={async (content,base_version) => {
-        const saved = await api!.request<DailyFocus>(`/api/focus/${dateKey(date)}`,'PUT',{content,base_version})
-        journal.updateFocus(saved)
-        return saved
+        const mutation = journal.beginResourceMutation('daily_focus')
+        try {
+          const saved = await api!.request<DailyFocus>(`/api/focus/${dateKey(date)}`,'PUT',{content,base_version})
+          mutation.succeed()
+          journal.updateFocus(saved)
+          return saved
+        } catch (error) {
+          mutation.fail()
+          throw error
+        }
       }} /></section> : groups.map((group,index) => {
         const isToday = group.key === today()
         const monthDay = scope === 'month' ? group.day : undefined
@@ -288,14 +1332,55 @@ export default function App() {
           <div className="date-group-entries">{renderRows(items(item => item.scope === childScope && item.scope_key === group.key), childScope, group.key)}</div>
         </section>
       })}
-    </main> : <main className="content"><div className="page-heading"><div><p className="eyebrow">BUILD YOUR RHYTHM</p><h1>Habits</h1></div><button className="outlined" onClick={() => setHabitEditor('new')}>+ New habit</button></div>
-      <div className="habit-grid">
-        {allHabits.filter(habit => !habit.archived).map(renderHabit)}
-        {pausedHabits.length > 0 && <>
-          <h2 className="paused-divider">PAUSED · {pausedHabits.length}</h2>
-          {pausedHabits.map(renderHabit)}
-        </>}
-      </div>
+    </main> : <main className="habits-main">
+      {selectedHabit ? (() => {
+        const selectedRecord = heatmapRecords[selectedHabit.id]
+        const recordMatchesToday = !!selectedRecord && selectedRecord.windowDays > 0 && selectedRecord.windowEnd === today()
+        const fullHistoryStart = recordMatchesToday && selectedRecord.windowDays >= DETAIL_HEATMAP_DAYS
+          ? selectedRecord.windowStart
+          : null
+        const todayReady = journal.contextReady && (selectedHabit.count !== undefined || recordMatchesToday)
+        return (
+          <HabitDetail
+            habit={selectedHabit}
+            heatmap={selectedRecord?.heatmap}
+            today={today()}
+            timeZone={journal.timeZone}
+            windowStart={recordMatchesToday ? selectedRecord.windowStart : undefined}
+            priorStreakTail={recordMatchesToday ? selectedRecord.priorStreakTail : 0}
+            todayReady={todayReady}
+            fullHistoryStart={fullHistoryStart}
+            onBack={() => {
+              flushAllPendingHabitLogs()
+              setSelectedHabitId(null)
+            }}
+            onEdit={habit => setHabitEditor(habit)}
+            onSetCount={(habit, day, nextCount) =>
+              setHabitCountOptimistic(habit, day, nextCount, {
+                isTodayAction: day === today(),
+                requireFullHistory: day !== today(),
+              })
+            }
+          />
+        )
+      })() : (
+        <HabitsCover
+          habits={allHabits}
+          heatmaps={heatmaps}
+          today={today()}
+          isHabitTodayReady={habit => {
+            if (!journal.contextReady) return false
+            if (habit.count !== undefined) return true
+            const rec = heatmapRecords[habit.id]
+            return !!rec && rec.windowDays > 0 && rec.windowEnd === today()
+          }}
+          onOpenMenu={() => setDrawer(true)}
+          onCreateHabit={() => setHabitEditor('new')}
+          onSelectHabit={habit => setSelectedHabitId(habit.id)}
+          onCheckInToday={habit => checkHabit(habit, today(), { isTodayAction: true })}
+          onTogglePause={toggleHabitPause}
+        />
+      )}
     </main>}
     {page === 'timeline' && <button className="add-button" onClick={() => setNewEntry(true)} aria-label="New entry"><Plus/></button>}
     {drag.preview && <div ref={drag.previewRef} className="drag-preview" aria-hidden="true" style={{width:drag.preview.width,transform:drag.preview.position}}>
@@ -335,7 +1420,7 @@ export default function App() {
       }}
     />}
     {newEntry && <NewEntry scope={scope} date={date} onClose={() => setNewEntry(false)} onSave={(value) => run(async () => {await api!.request('/api/entries','POST',value);setNewEntry(false)})} />}
-    {detail && <Detail key={JSON.stringify([dataSource,detail.id])} draftKey={`bullet.draft.entry:${JSON.stringify([dataSource,detail.id])}`} entry={detail} api={api!} onClose={() => setDetail(null)} onChanged={() => void journal.refresh()} onOpenChild={setDetail} onDeleted={showDeleted} onRequestCascadeDelete={latest => setDeleteConfirm({ entry: latest, onDone: () => setDetail(null) })} />}
+    {detail && <Detail key={JSON.stringify([dataSource,detail.id])} draftKey={`bullet.draft.entry:${JSON.stringify([dataSource,detail.id])}`} entry={detail} api={api!} onClose={() => setDetail(null)} onChanged={() => void journal.refresh({ force: true, resources: ['entries', 'badges'] })} beginEntryMutation={() => journal.beginResourceMutation('entries')} onOpenChild={setDetail} onDeleted={showDeleted} onRequestCascadeDelete={latest => setDeleteConfirm({ entry: latest, onDone: () => setDetail(null) })} />}
     {migrate && <MoveForwardModal key={migrate.id} entry={migrate} todayKey={journal.today} onClose={() => {setMigrate(null);setReassignConfirm(null)}} onSelect={(targetScope,key) => {
       if (migrate.status === 'migrated' || migrate.status === 'scheduled') {
         setReassignConfirm({ entry: migrate, scope: targetScope, key })
@@ -356,17 +1441,20 @@ export default function App() {
         if (reassignBusy) return
         setReassignBusy(true)
         void (async () => {
+          const mutation = journal.beginResourceMutation('entries')
           try {
             await api!.request(`/api/entries/${reassignConfirm.entry.id}/migrate`, 'POST', {
               scope: reassignConfirm.scope,
               scope_key: reassignConfirm.key,
               reassign: true,
             })
+            mutation.succeed()
             setReassignConfirm(null)
             setMigrate(null)
-            await journal.refresh()
+            await journal.refresh({ force: true, resources: ['entries', 'badges'] })
             clearFailure()
           } catch (error) {
+            mutation.fail()
             setReassignConfirm(null)
             reportFailure(error instanceof Error ? error.message : 'Something went wrong')
           } finally {
@@ -383,15 +1471,18 @@ export default function App() {
         if (deleteBusy) return
         setDeleteBusy(true)
         void (async () => {
+          const mutation = journal.beginResourceMutation('entries')
           try {
             const deleted = await api!.request<Entry & { cascaded_ids?: string[] }>(`/api/entries/${deleteConfirm.entry.id}?cascade=true`, 'DELETE')
+            mutation.succeed()
             const after = deleteConfirm.onDone
             setDeleteConfirm(null)
             after?.()
             showDeleted(deleteConfirm.entry, deleted?.cascaded_ids, deleted?.deleted_at ?? undefined)
-            await journal.refresh()
+            await journal.refresh({ force: true, resources: ['entries', 'badges'] })
             clearFailure()
           } catch (error) {
+            mutation.fail()
             setDeleteConfirm(null)
             reportFailure(error instanceof Error ? error.message : 'Something went wrong')
           } finally {
@@ -400,22 +1491,89 @@ export default function App() {
         })()
       }}
     />}
-    {habitEditor && <HabitForm habit={habitEditor === 'new' ? null : habitEditor}
+    {habitEditor && <HabitEditorModal
+      habit={habitEditor === 'new' ? null : habitEditor}
       onClose={() => setHabitEditor(null)}
       onSubmit={async value => {
-        if (habitEditor === 'new') {
-          await api!.request('/api/habits','POST',value)
-        } else {
-          const path = `/api/habits/${habitEditor.id}`
-          if (value) await api!.request(path,'PATCH',value)
-          else {
-            await api!.request(path,'DELETE')
-            setAllHabits(items => items.filter(item => item.id !== habitEditor.id))
+        const mutation = journal.beginResourceMutation('habits')
+        try {
+          if (habitEditor === 'new') {
+            const created = await api!.request<Partial<Habit>>('/api/habits', 'POST', value)
+            mutation.succeed()
+            setHabitEditor(null)
+            if (created && typeof created.id === 'string') {
+              const nextHabit: Habit = {
+                id: created.id,
+                user_id: created.user_id ?? '',
+                name: created.name ?? value!.name,
+                color: created.color ?? value!.color,
+                icon: created.icon ?? value!.icon,
+                daily_goal: created.daily_goal ?? value!.daily_goal,
+                repeat_days: typeof created.repeat_days === 'string'
+                  ? created.repeat_days
+                  : JSON.stringify(value!.repeat_days),
+                archived: created.archived ?? 0,
+                sort_order: created.sort_order ?? 0,
+                version: created.version ?? 1,
+                created_at: created.created_at ?? Date.now(),
+                updated_at: created.updated_at ?? Date.now(),
+                count: created.count,
+              }
+              setAllHabits(prev => [...prev.filter(item => item.id !== nextHabit.id), nextHabit])
+              void reconcileHabitFromServer(nextHabit, today())
+            } else {
+              journal.refreshHabits()
+            }
+            await journal.refresh({ force: true, resources: ['habits'] })
+          } else {
+            const path = `/api/habits/${habitEditor.id}`
+            if (value) {
+              const patched = await api!.request<Partial<Habit>>(path, 'PATCH', value)
+              mutation.succeed()
+              const nextRepeatDays = JSON.stringify(value.repeat_days)
+              const merged: Habit = {
+                ...habitEditor,
+                name: value.name,
+                color: value.color,
+                icon: value.icon,
+                daily_goal: value.daily_goal,
+                repeat_days: nextRepeatDays,
+                ...(value.archived !== undefined ? { archived: value.archived } : {}),
+                ...(patched && typeof patched === 'object' ? patched : {}),
+                count: habitEditor.count,
+              }
+              setAllHabits(prev => prev.map(item => item.id === habitEditor.id ? merged : item))
+              setHabitEditor(null)
+              const statsRelevantChange =
+                merged.daily_goal !== habitEditor.daily_goal
+                || merged.repeat_days !== habitEditor.repeat_days
+                || (habitEditor.archived === 1 && merged.archived === 0 && dateKey(date) !== today())
+              if (statsRelevantChange) {
+                void reconcileHabitFromServer(merged, today())
+              }
+              await journal.refresh({ force: true, resources: ['habits'] })
+            } else {
+              await api!.request(path, 'DELETE')
+              mutation.succeed()
+              const removedId = habitEditor.id
+              setAllHabits(items => items.filter(item => item.id !== removedId))
+              setSelectedHabitId(current => current === removedId ? null : current)
+              setHeatmapRecords(prev => {
+                if (!(removedId in prev)) return prev
+                const next = { ...prev }
+                delete next[removedId]
+                return next
+              })
+              latestHeatmapRequestRef.current.delete(removedId)
+              heatmapMinSeqRef.current.delete(removedId)
+              setHabitEditor(null)
+              await journal.refresh({ force: true, resources: ['habits'] })
+            }
           }
+        } catch (error) {
+          mutation.fail()
+          throw error
         }
-        setHabitEditor(null)
-        journal.refreshHabits()
-        await journal.refresh()
       }} />}
   </div>
 }
@@ -426,7 +1584,7 @@ function Modal({children,onClose}:{children:React.ReactNode,onClose:()=>void}) {
   const closeRef = useRef<HTMLButtonElement>(null)
   const onKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (event.key !== 'Escape' || event.isComposing || handledEscapeEvents.has(event)) return
-    const topClose = Array.from(document.querySelectorAll<HTMLButtonElement>('.modal-close')).at(-1)
+    const topClose = Array.from(document.querySelectorAll<HTMLButtonElement>('.modal-close, [data-modal-close]')).at(-1)
     if (!closeRef.current || topClose !== closeRef.current) return
     handledEscapeEvents.add(event)
     event.preventDefault()
@@ -695,8 +1853,9 @@ const DETAIL_SAVED_FEEDBACK_MS = 1800
 const isSameEntryText = (draftValue: EntryText, entry: Pick<Entry, 'title' | 'content_md'>) =>
   draftValue.title === entry.title && draftValue.content === entry.content_md
 
-function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onRequestCascadeDelete}:{
+function Detail({draftKey,entry,api,onClose,onChanged,beginEntryMutation,onOpenChild,onDeleted,onRequestCascadeDelete}:{
   draftKey:string, entry:Entry, api:Api, onClose:()=>void, onChanged:()=>void,
+  beginEntryMutation:() => { succeed: () => void; fail: () => void },
   onOpenChild:(entry:Entry)=>void, onDeleted:(entry:Entry)=>void, onRequestCascadeDelete:(latest:Entry)=>void
 }) {
   const [data,setData] = useState(entry)
@@ -723,6 +1882,7 @@ function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onRe
   const closeFailedForDraftRef = useRef<Draft<EntryText> | null>(null)
   const mountedRef = useRef(true)
   const loadSequence = useRef(0)
+  const loadedEntryIdRef = useRef<string | null>(null)
   const draft = useDraft(draftKey,isEntryText)
   const child = useDraft(`${draftKey}:child`,isText)
   const {title:heading,content} = draft.draft?.value ?? {title:data.title,content:data.content_md}
@@ -768,6 +1928,21 @@ function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onRe
     }
   }, [])
   useEffect(() => {
+    if (entry.children === undefined) return
+    if (sameEntryChildren(entry.children, dataRef.current.children)) return
+    dataRef.current = { ...dataRef.current, children: entry.children }
+    setData(current => ({ ...current, children: entry.children }))
+  }, [entry.children])
+  useEffect(() => {
+    const hasAuthoritativeChildren = entry.parent_id !== null || entry.children !== undefined
+    if (
+      loadedEntryIdRef.current === entry.id
+      && entry.version <= dataRef.current.version
+      && hasAuthoritativeChildren
+    ) {
+      return
+    }
+    loadedEntryIdRef.current = entry.id
     const sequence = ++loadSequence.current
     void load().then(result => { if (sequence === loadSequence.current) setLatest(result) })
       .catch(err => { if (sequence === loadSequence.current) setError(message(err,'Unable to load entry')) })
@@ -783,8 +1958,14 @@ function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onRe
     inFlight.current = true
     setBusy('action')
     setError('')
-    try { await work(); onChanged() }
+    const mutation = beginEntryMutation()
+    try {
+      await work()
+      mutation.succeed()
+      onChanged()
+    }
     catch (err) {
+      mutation.fail()
       if (mountedRef.current) setError(message(err,action))
     } finally {
       inFlight.current = false
@@ -801,12 +1982,14 @@ function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onRe
     if (inFlight.current) return false
     inFlight.current = true
     if (mountedRef.current) setError('')
+    const mutation = beginEntryMutation()
     try {
       const result = await api.request<Entry>(path,'PATCH',{
         title:pending.value.title,
         content_md:pending.value.content,
         base_version:version ?? pending.baseVersion,
       })
+      mutation.succeed()
       if (mountedRef.current) setLatest(result)
       else if (result.version >= dataRef.current.version) dataRef.current = {...dataRef.current,...result}
       everAutosavedRef.current = true
@@ -816,6 +1999,7 @@ function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onRe
       onChanged()
       return true
     } catch (err) {
+      mutation.fail()
       closeFailedForDraftRef.current = pending
       if (mountedRef.current) {
         if (err instanceof ApiError && err.status === 409 && err.current) updateConflict(err.current as Entry)
@@ -1023,58 +2207,5 @@ function Detail({draftKey,entry,api,onClose,onChanged,onOpenChild,onDeleted,onRe
     <div className="detail-actions">
       <button type="button" className="danger" data-skip-blur-save disabled={controlsBusy} onClick={handleDelete}>Delete</button>
     </div>
-  </Modal>
-}
-function HabitForm({habit,onClose,onSubmit}:{
-  habit: Habit | null
-  onClose: () => void
-  onSubmit: (value: object | null) => Promise<void>
-}) {
-  const [confirming,setConfirming] = useState(false)
-  const [busy,setBusy] = useState(false)
-  const [error,setError] = useState('')
-  const submit = async (value: object | null) => {
-    if (busy) return
-    setBusy(true)
-    setError('')
-    try { await onSubmit(value) }
-    catch (err) { setError(err instanceof Error ? err.message : 'Unable to update habit') }
-    finally { setBusy(false) }
-  }
-  const close = () => {
-    if (busy) return
-    setError('')
-    if (confirming) setConfirming(false)
-    else onClose()
-  }
-  const [name,setName] = useState(habit?.name ?? ''), [color,setColor] = useState(habit?.color ?? '#c084fc'), [icon,setIcon] = useState(habit?.icon ?? 'check'), [goal,setGoal] = useState(habit?.daily_goal ?? 1), [days,setDays] = useState<number[]>(habit ? JSON.parse(habit.repeat_days) : [1,2,3,4,5,6,7])
-  if (habit && confirming) return <Modal onClose={close}>
-    <h2>Delete habit?</h2>
-    <p className="muted">“{habit.name}” and all its check-ins will be permanently deleted. This cannot be undone.</p>
-    {error && <p className="error" role="alert">{error}</p>}
-    <button className="primary" disabled={busy} onClick={close}>Cancel</button>
-    <button className="habit-delete" disabled={busy} onClick={() => void submit(null)}>Delete permanently</button>
-  </Modal>
-  return <Modal onClose={close}><h2>{habit ? 'Edit habit' : 'New habit'}</h2>
-  <form onSubmit={event => {
-    event.preventDefault()
-    const toggle = (event.nativeEvent as SubmitEvent).submitter?.getAttribute('name') === 'togglePause'
-    void submit({name,color,icon,daily_goal:goal,repeat_days:days,
-      ...(habit && toggle ? {archived:habit.archived ? 0 : 1} : {})})
-  }}>
-    <label>Name<input value={name} onChange={event => setName(event.target.value)} required /></label>
-    <label>Icon<input value={icon} onChange={event => setIcon(event.target.value)} /></label>
-    <label>Color<input type="color" value={color} onChange={event => setColor(event.target.value)} /></label>
-    <label>Daily goal<input type="number" min="1" max="10000" value={goal} onChange={event => setGoal(Number(event.target.value))} required /></label>
-    <div className="section-label">REPEAT</div><div className="weekdays">{['M','T','W','T','F','S','S'].map((day,i) => <button type="button" key={i} className={days.includes(i+1)?'active':''} onClick={() => setDays(days.includes(i+1) ? days.filter(value => value!==i+1) : [...days,i+1].sort())}>{day}</button>)}</div>
-    <div className="habit-actions">
-      <button className="primary" disabled={busy || !days.length}>Save habit</button>
-      {habit && <>
-        <button className="outlined" name="togglePause" disabled={busy || !days.length}>{habit.archived ? 'Resume habit' : 'Pause habit'}</button>
-        <button type="button" className="habit-delete" disabled={busy} onClick={() => {setError('');setConfirming(true)}}>Delete</button>
-      </>}
-    </div>
-  </form>
-    {error && <p className="error" role="alert">{error}</p>}
   </Modal>
 }

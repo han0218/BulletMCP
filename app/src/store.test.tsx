@@ -293,3 +293,388 @@ it('keeps rendering an in-flight date switch when updateFocus runs concurrently,
   await act(async () => { latest.setDate(parseDate('2026-12-12')) })
   expect(day12Calls).toBe(2)
 })
+
+it('coalesces visibilitychange, window focus, and SSE reconnect resync within the wake window and reuses in-flight refresh', async () => {
+  let onChange: ((resource?: string) => void) | undefined
+  vi.spyOn(Api.prototype, 'subscribe').mockImplementation((cb, onStatus) => {
+    onChange = cb
+    onStatus(true)
+    return () => {}
+  })
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+
+  let entriesCalls = 0
+  let contextCalls = 0
+  let entriesGate: ReturnType<typeof deferred<Response>> | undefined
+
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    const url = new URL(path)
+    if (url.pathname === '/api/context') {
+      contextCalls++
+      return json({ today: '2026-12-11', time_zone: 'Asia/Shanghai' })
+    }
+    if (url.pathname === '/api/habits') return json([])
+    if (url.pathname === '/api/badges') return json({ day: 0, week: 0, month: 0, year: 0 })
+    if (url.pathname.startsWith('/api/focus/')) return json(null)
+    if (url.pathname === '/api/entries') {
+      entriesCalls++
+      if (entriesGate) return entriesGate.promise
+      return json([])
+    }
+    throw new Error(`Unexpected ${url.pathname}`)
+  }))
+
+  await act(async () => { root.render(<Harness />) })
+  const baseEntries = entriesCalls
+  const baseContext = contextCalls
+
+  // Keep the wake refresh in-flight, then fire visibilitychange + focus + SSE reconnect resync back-to-back
+  entriesGate = deferred<Response>()
+  await act(async () => {
+    document.dispatchEvent(new Event('visibilitychange'))
+    window.dispatchEvent(new Event('focus'))
+    onChange!(undefined)
+  })
+  expect(entriesCalls).toBe(baseEntries + 1)
+  expect(contextCalls).toBe(baseContext + 1)
+
+  // Resolve the single coalesced wake refresh
+  await act(async () => { entriesGate!.resolve(json([])) })
+  entriesGate = undefined
+
+  // Another focus within the 1.8s window is still coalesced
+  await act(async () => { vi.advanceTimersByTime(1000) })
+  await act(async () => { window.dispatchEvent(new Event('focus')) })
+  expect(entriesCalls).toBe(baseEntries + 1)
+
+  // After the 1.8s window elapses, a new foreground wake refreshes once
+  await act(async () => { vi.advanceTimersByTime(1000) })
+  await act(async () => { window.dispatchEvent(new Event('focus')) })
+  expect(entriesCalls).toBe(baseEntries + 2)
+})
+
+it('refreshes only the targeted resource for SSE events and suppresses self-mutation echoes', async () => {
+  vi.setSystemTime(new Date('2026-12-11T04:00:00Z'))
+  let onChange: ((resource?: string) => void) | undefined
+  vi.spyOn(Api.prototype, 'subscribe').mockImplementation((cb, onStatus) => {
+    onChange = cb
+    onStatus(true)
+    return () => {}
+  })
+
+  const counts = { entries: 0, habits: 0, focus: 0, badges: 0 }
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    const url = new URL(path)
+    if (url.pathname === '/api/context') return json({ today: '2026-12-11', time_zone: 'Asia/Shanghai' })
+    if (url.pathname === '/api/entries') { counts.entries++; return json([]) }
+    if (url.pathname === '/api/habits') { counts.habits++; return json([]) }
+    if (url.pathname === '/api/badges') { counts.badges++; return json({ day: 0, week: 0, month: 0, year: 0 }) }
+    if (url.pathname.startsWith('/api/focus/')) { counts.focus++; return json(null) }
+    throw new Error(`Unexpected ${url.pathname}`)
+  }))
+
+  await act(async () => { root.render(<Harness />) })
+  expect(counts).toEqual({ entries: 1, habits: 1, focus: 1, badges: 1 })
+
+  // SSE 'entries' refreshes ONLY entries + badges (not habits or focus)
+  await act(async () => { onChange!('entries') })
+  expect(counts).toEqual({ entries: 2, habits: 1, focus: 1, badges: 2 })
+
+  // SSE 'daily_focus' refreshes ONLY focus
+  await act(async () => { onChange!('daily_focus') })
+  expect(counts).toEqual({ entries: 2, habits: 1, focus: 2, badges: 2 })
+
+  // SSE 'habits' refreshes ONLY habits
+  await act(async () => { onChange!('habits') })
+  expect(counts).toEqual({ entries: 2, habits: 2, focus: 2, badges: 2 })
+
+  // Self-mutation echo suppression for entries and habits
+  await act(async () => {
+    const m = latest.beginResourceMutation('entries')
+    m.succeed()
+    onChange!('entries')
+  })
+  expect(counts).toEqual({ entries: 2, habits: 2, focus: 2, badges: 2 })
+
+  await act(async () => {
+    const m = latest.beginResourceMutation('habits')
+    m.succeed()
+    onChange!('habits')
+  })
+  expect(counts).toEqual({ entries: 2, habits: 2, focus: 2, badges: 2 })
+})
+
+it('pauses 20s fallback polling while API is inside a 429 Retry-After cooldown', async () => {
+  vi.spyOn(Api.prototype, 'subscribe').mockImplementation((_cb, onStatus) => {
+    onStatus(false)
+    return () => {}
+  })
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+
+  let entriesCalls = 0
+  let return429 = false
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    const url = new URL(path)
+    if (url.pathname === '/api/context') return json({ today: '2026-12-11', time_zone: 'Asia/Shanghai' })
+    if (url.pathname === '/api/habits') return json([])
+    if (url.pathname === '/api/badges') return json({ day: 0, week: 0, month: 0, year: 0 })
+    if (url.pathname.startsWith('/api/focus/')) return json(null)
+    if (url.pathname === '/api/entries') {
+      entriesCalls++
+      if (return429) {
+        return new Response(JSON.stringify({ error: 'Too many requests' }), {
+          status: 429,
+          headers: { 'content-type': 'application/json', 'retry-after': '45' },
+        })
+      }
+      return json([])
+    }
+    throw new Error(`Unexpected ${url.pathname}`)
+  }))
+
+  await act(async () => { root.render(<Harness />) })
+  const initialEntries = entriesCalls
+
+  // Trigger a 429 with Retry-After: 45s
+  return429 = true
+  await act(async () => { await latest.refresh({ force: true }) })
+  expect(latest.error).toBe('Too many requests')
+  const callsAfter429 = entriesCalls
+  expect(callsAfter429).toBe(initialEntries + 1)
+
+  // During the 45s cooldown, both 20s fallback polling ticks (20s, 40s) and focus events are suppressed
+  return429 = false
+  await act(async () => { vi.advanceTimersByTime(42_000) })
+  await act(async () => { window.dispatchEvent(new Event('focus')) })
+  expect(entriesCalls).toBe(callsAfter429)
+
+  // After the 45s cooldown expires, the automatic rate-limit-end recovery refreshes immediately (and clears error)
+  await act(async () => { vi.advanceTimersByTime(3_500) })
+  expect(entriesCalls).toBe(callsAfter429 + 1)
+  expect(latest.error).toBe('')
+})
+
+it('schedules a single trailing refresh when remote SSE events arrive while a forced refresh is already in-flight', async () => {
+  vi.setSystemTime(new Date('2026-12-11T04:00:00Z'))
+  let onChange: ((resource?: string) => void) | undefined
+  vi.spyOn(Api.prototype, 'subscribe').mockImplementation((cb, onStatus) => {
+    onChange = cb
+    onStatus(true)
+    return () => {}
+  })
+
+  let entriesCalls = 0
+  let firstForcedGate: ReturnType<typeof deferred<Response>> | undefined
+  let serverSnapshot: Entry[] = [makeEntry('initial')]
+
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    const url = new URL(path)
+    if (url.pathname === '/api/context') return json({ today: '2026-12-11', time_zone: 'Asia/Shanghai' })
+    if (url.pathname === '/api/habits') return json([])
+    if (url.pathname === '/api/badges') return json({ day: 0, week: 0, month: 0, year: 0 })
+    if (url.pathname.startsWith('/api/focus/')) return json(null)
+    if (url.pathname === '/api/entries') {
+      entriesCalls++
+      if (firstForcedGate) {
+        const gate = firstForcedGate
+        firstForcedGate = undefined
+        return gate.promise
+      }
+      return json(serverSnapshot)
+    }
+    throw new Error(`Unexpected ${url.pathname}`)
+  }))
+
+  await act(async () => { root.render(<Harness />) })
+  expect(latest.entries.map(e => e.id)).toEqual(['initial'])
+  const baseCalls = entriesCalls
+
+  // Start a forced refresh R1 that will return stale pre-mutation snapshot
+  const r1Gate = deferred<Response>()
+  firstForcedGate = r1Gate
+  let r1Promise!: Promise<void>
+  await act(async () => { r1Promise = latest.refresh({ force: true }) })
+  expect(entriesCalls).toBe(baseCalls + 1)
+
+  // While R1 is in-flight, another device mutates entries twice and emits two SSE 'entries' events
+  serverSnapshot = [makeEntry('remote-latest')]
+  await act(async () => {
+    onChange!('entries')
+    onChange!('entries')
+  })
+  // Must NOT overlap R2 concurrently while R1 is still in-flight
+  expect(entriesCalls).toBe(baseCalls + 1)
+
+  // R1 resolves with stale snapshot -> automatically runs ONE trailing refresh R2 to pick up remote-latest
+  await act(async () => {
+    r1Gate.resolve(json([makeEntry('stale-snapshot')]))
+    await r1Promise
+  })
+  expect(entriesCalls).toBe(baseCalls + 2)
+  expect(latest.entries.map(e => e.id)).toEqual(['remote-latest'])
+})
+
+it('blocks resource SSE refreshes during 429 cooldown and auto-recovers context and deferred resources on expiry', async () => {
+  vi.setSystemTime(new Date('2026-12-11T04:00:00Z'))
+  let onChange: ((resource?: string) => void) | undefined
+  vi.spyOn(Api.prototype, 'subscribe').mockImplementation((cb, onStatus) => {
+    onChange = cb
+    onStatus(true)
+    return () => {}
+  })
+
+  let rateLimited = true
+  const counts = { context: 0, entries: 0, focus: 0, habits: 0, badges: 0 }
+  const tooMany = () => new Response(JSON.stringify({ error: 'Too many requests' }), {
+    status: 429,
+    headers: { 'content-type': 'application/json', 'retry-after': '30' },
+  })
+
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    const url = new URL(path)
+    if (url.pathname === '/api/context') {
+      counts.context++
+      return rateLimited ? tooMany() : json({ today: '2026-12-11', time_zone: 'Asia/Shanghai' })
+    }
+    if (url.pathname === '/api/entries') {
+      counts.entries++
+      return rateLimited ? tooMany() : json([makeEntry('recovered')])
+    }
+    if (url.pathname === '/api/habits') {
+      counts.habits++
+      return rateLimited ? tooMany() : json([])
+    }
+    if (url.pathname === '/api/badges') {
+      counts.badges++
+      return rateLimited ? tooMany() : json({ day: 1, week: 1, month: 1, year: 1 })
+    }
+    if (url.pathname.startsWith('/api/focus/')) {
+      counts.focus++
+      return rateLimited ? tooMany() : json({ user_id: 'owner', date: '2026-12-11', content: 'Recovered focus', version: 1, updated_at: 1 })
+    }
+    throw new Error(`Unexpected ${url.pathname}`)
+  }))
+
+  // Startup hits 429 across /api/context and initial refresh
+  await act(async () => { root.render(<Harness />) })
+  expect(latest.contextReady).toBe(false)
+  expect(latest.error).toBe('Too many requests')
+  const frozenCounts = { ...counts }
+
+  // During the 30s cooldown, incoming resource SSE events and mutation.fail() must NOT fire requests
+  rateLimited = false
+  await act(async () => {
+    onChange!('entries')
+    onChange!('daily_focus')
+    onChange!('habits')
+    const failedMutation = latest.beginResourceMutation('entries')
+    onChange!('entries')
+    failedMutation.fail()
+  })
+  expect(counts).toEqual(frozenCounts)
+
+  // Once the 30s Retry-After window expires, store automatically recovers context + deferred data
+  await act(async () => { vi.advanceTimersByTime(30_100) })
+  expect(latest.contextReady).toBe(true)
+  expect(latest.error).toBe('')
+  expect(latest.entries.map(e => e.id)).toEqual(['recovered'])
+  expect(latest.focus?.content).toBe('Recovered focus')
+})
+
+it('uses exact server origin attribution so coalesced remote/MCP writes are never swallowed after concurrent local writes', async () => {
+  vi.setSystemTime(new Date('2026-12-11T04:00:00Z'))
+  let onChange: ((resource?: string, meta?: { origin?: string; serverSupportsOrigin?: boolean }) => void) | undefined
+  vi.spyOn(Api.prototype, 'subscribe').mockImplementation((cb, onStatus) => {
+    onChange = cb
+    onStatus(true)
+    return () => {}
+  })
+
+  let entriesCalls = 0
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    const url = new URL(path)
+    if (url.pathname === '/api/context') return json({ today: '2026-12-11', time_zone: 'Asia/Shanghai' })
+    if (url.pathname === '/api/habits') return json([])
+    if (url.pathname === '/api/badges') return json({ day: 0, week: 0, month: 0, year: 0 })
+    if (url.pathname.startsWith('/api/focus/')) return json(null)
+    if (url.pathname === '/api/entries') { entriesCalls++; return json([]) }
+    throw new Error(`Unexpected ${url.pathname}`)
+  }))
+
+  await act(async () => { root.render(<Harness />) })
+  const baseCalls = entriesCalls
+
+  // Two concurrent local writes complete (server may coalesce them into one frame with origin === api.clientId)
+  await act(async () => {
+    const m1 = latest.beginResourceMutation('entries')
+    const m2 = latest.beginResourceMutation('entries')
+    m1.succeed()
+    m2.succeed()
+  })
+
+  // Self-origin frame is ignored cleanly (0 extra fetches)
+  await act(async () => {
+    onChange!('entries', { origin: latest.api!.clientId, serverSupportsOrigin: true })
+  })
+  expect(entriesCalls).toBe(baseCalls)
+
+  // Immediately followed by an unattributed MCP / mixed-origin frame -> MUST NOT be swallowed!
+  await act(async () => {
+    onChange!('entries', { origin: undefined, serverSupportsOrigin: true })
+  })
+  expect(entriesCalls).toBe(baseCalls + 1)
+
+  // Another device's origin -> MUST NOT be swallowed!
+  await act(async () => {
+    onChange!('entries', { origin: 'other_device_id', serverSupportsOrigin: true })
+  })
+  expect(entriesCalls).toBe(baseCalls + 2)
+})
+
+it('flushes deferred 429 recovery queue on online event when cooldown expired while offline', async () => {
+  vi.setSystemTime(new Date('2026-12-11T04:00:00Z'))
+  let isOnline = true
+  vi.spyOn(navigator, 'onLine', 'get').mockImplementation(() => isOnline)
+  vi.spyOn(Api.prototype, 'subscribe').mockImplementation((_cb, onStatus) => {
+    onStatus(true)
+    return () => {}
+  })
+
+  let entriesCalls = 0
+  let return429 = true
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    const url = new URL(path)
+    if (url.pathname === '/api/context') return json({ today: '2026-12-11', time_zone: 'Asia/Shanghai' })
+    if (url.pathname === '/api/habits') return json([])
+    if (url.pathname === '/api/badges') return json({ day: 0, week: 0, month: 0, year: 0 })
+    if (url.pathname.startsWith('/api/focus/')) return json(null)
+    if (url.pathname === '/api/entries') {
+      entriesCalls++
+      if (return429) {
+        return new Response(JSON.stringify({ error: 'Too many requests' }), {
+          status: 429,
+          headers: { 'content-type': 'application/json', 'retry-after': '20' },
+        })
+      }
+      return json([makeEntry('online-recovered')])
+    }
+    throw new Error(`Unexpected ${url.pathname}`)
+  }))
+
+  await act(async () => { root.render(<Harness />) })
+  expect(latest.error).toBe('Too many requests')
+  const after429 = entriesCalls
+
+  // Go offline before cooldown expires; cooldown expires while offline -> stays queued
+  isOnline = false
+  return429 = false
+  await act(async () => { vi.advanceTimersByTime(25_000) })
+  expect(entriesCalls).toBe(after429)
+
+  // Network returns -> online listener immediately flushes deferred recovery queue
+  isOnline = true
+  await act(async () => { window.dispatchEvent(new Event('online')) })
+  expect(entriesCalls).toBe(after429 + 1)
+  expect(latest.entries.map(e => e.id)).toEqual(['online-recovered'])
+  expect(latest.error).toBe('')
+})

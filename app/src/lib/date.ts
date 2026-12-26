@@ -1,5 +1,93 @@
 import type { Scope } from './types'
 export const dateKey = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`
+export function dateKeyInTimeZone(date: Date | number, timeZone?: string | null): string {
+  const value = typeof date === 'number' ? new Date(date) : date
+  if (timeZone) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).formatToParts(value)
+      const year = parts.find(item => item.type === 'year')?.value
+      const month = parts.find(item => item.type === 'month')?.value
+      const day = parts.find(item => item.type === 'day')?.value
+      if (year && month && day) return `${year}-${month}-${day}`
+    } catch {
+      // Fall back to device local date if timezone identifier is unsupported.
+    }
+  }
+  return dateKey(value)
+}
+export function msSinceMidnightInTimeZone(timeZone?: string | null, nowMs = Date.now()): number {
+  const now = new Date(nowMs)
+  let hour = now.getHours()
+  let minute = now.getMinutes()
+  let second = now.getSeconds()
+  if (timeZone) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone,
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23',
+      }).formatToParts(now)
+      const h = Number(parts.find(item => item.type === 'hour')?.value)
+      const m = Number(parts.find(item => item.type === 'minute')?.value)
+      const s = Number(parts.find(item => item.type === 'second')?.value)
+      if (!Number.isNaN(h) && !Number.isNaN(m) && !Number.isNaN(s)) {
+        hour = h === 24 ? 0 : h
+        minute = m
+        second = s
+      }
+    } catch {
+      // Keep local clock components as fallback.
+    }
+  }
+  return (hour * 3600 + minute * 60 + second) * 1000 + (nowMs % 1000)
+}
+export function msUntilNextMidnightInTimeZone(timeZone?: string | null, nowMs = Date.now()): number {
+  const now = new Date(nowMs)
+  const currentDay = dateKeyInTimeZone(now, timeZone)
+  let hour = now.getHours()
+  let minute = now.getMinutes()
+  let second = now.getSeconds()
+  if (timeZone) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone,
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23',
+      }).formatToParts(now)
+      const h = Number(parts.find(item => item.type === 'hour')?.value)
+      const m = Number(parts.find(item => item.type === 'minute')?.value)
+      const s = Number(parts.find(item => item.type === 'second')?.value)
+      if (!Number.isNaN(h) && !Number.isNaN(m) && !Number.isNaN(s)) {
+        hour = h === 24 ? 0 : h
+        minute = m
+        second = s
+      }
+    } catch {
+      // Keep local clock components as fallback.
+    }
+  }
+  const remainingSec = (23 - hour) * 3600 + (59 - minute) * 60 + (60 - second)
+  const approxMidnight = nowMs - (nowMs % 1000) + remainingSec * 1000
+  // Handle DST spring-forward (23h day) and fall-back (25h day) around midnight.
+  const candidates = [approxMidnight - 3_600_000, approxMidnight, approxMidnight + 3_600_000]
+  let target = approxMidnight + 3_600_000
+  for (const candidate of candidates) {
+    if (candidate > nowMs && dateKeyInTimeZone(candidate, timeZone) !== currentDay) {
+      target = candidate
+      break
+    }
+  }
+  return Math.max(1000, target - nowMs + 1000)
+}
 export const parseDate = (value: string) => new Date(`${value}T12:00:00`)
 export function addDays(date: Date, count: number) { const result = new Date(date); result.setDate(result.getDate()+count); return result }
 export function weekKey(date: Date) {

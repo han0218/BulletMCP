@@ -1,5 +1,16 @@
 import { describe, expect, it } from 'vitest'
-import { addDays, dateKey, entryBaseDate, formatScopeTarget, keyFor, parseIsoWeekStart, weekDays, weekKey } from './date'
+import {
+  addDays,
+  dateKey,
+  dateKeyInTimeZone,
+  entryBaseDate,
+  formatScopeTarget,
+  keyFor,
+  msUntilNextMidnightInTimeZone,
+  parseIsoWeekStart,
+  weekDays,
+  weekKey,
+} from './date'
 
 describe('time views', () => {
   it('uses ISO week years across New Year', () => {
@@ -27,5 +38,19 @@ describe('time views', () => {
     expect(formatScopeTarget('week', '2027-W02', 2026)).toBe('2027-W02')
     expect(formatScopeTarget('month', '2027-03', 2027)).toBe('Mar')
     expect(formatScopeTarget('year', '2027', 2027)).toBe('2027')
+  })
+
+  it('formats dates and computes next midnight delay in a specific server timezone', () => {
+    const utcTs = Date.parse('2026-12-25T20:00:00Z')
+    expect(dateKeyInTimeZone(utcTs, 'Asia/Shanghai')).toBe('2026-12-26')
+    expect(dateKeyInTimeZone(utcTs, 'America/New_York')).toBe('2026-12-25')
+
+    // 23:59:55 in Asia/Shanghai -> 5s to midnight + 1s cushion = 6000ms
+    const beforeMidnightShanghai = Date.parse('2026-12-26T15:59:55Z')
+    expect(msUntilNextMidnightInTimeZone('Asia/Shanghai', beforeMidnightShanghai)).toBe(6000)
+
+    // 23:59:50 in America/New_York (EST, UTC-5) -> 10s + 1s cushion = 11000ms
+    const beforeMidnightNy = Date.parse('2026-12-27T04:59:50Z')
+    expect(msUntilNextMidnightInTimeZone('America/New_York', beforeMidnightNy)).toBe(11000)
   })
 })
