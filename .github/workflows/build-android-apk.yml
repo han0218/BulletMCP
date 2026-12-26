@@ -91,7 +91,6 @@ jobs:
         with:
           name: bulletmcp-android-apk
           path: ${{ steps.build-apk.outputs.apk_path }}
-          archive: false
           if-no-files-found: error
 
   publish-release:
