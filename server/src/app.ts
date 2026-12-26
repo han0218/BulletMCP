@@ -459,7 +459,11 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
     return c.newResponse(body, 200, headers)
   })
 
-  api('GET', '/api/context', c => c.json({ today: today(config.timeZone), time_zone: config.timeZone ?? 'Asia/Shanghai' }))
+  api('GET', '/api/context', c => c.json({
+    today: today(config.timeZone),
+    time_zone: config.timeZone ?? 'Asia/Shanghai',
+    user_id: c.get('userId'),
+  }))
   api('GET', '/api/entries', c => {
     const userId = c.get('userId')
     const status = c.req.query('status')

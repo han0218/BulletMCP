@@ -58,9 +58,9 @@ Run `docker compose exec -T server node scripts/backup.mjs` for an online `VACUU
 
 ## Android
 
-[GitHub Actions](https://github.com/han0218/BulletMCP/actions/workflows/build-android-apk.yml) builds `bulletmcp-android-debug.apk` on pushes to `main` that change `app/`, on `v*` tags, or on manual dispatch (and builds a signed `bulletmcp-android-release.apk` if Android keystore secrets are configured). Download the APK from the run’s artifacts. For Android, set `CORS_ORIGINS=http://localhost,https://localhost,capacitor://localhost` and recreate the service. Enter a server URL reachable from your phone.
+[GitHub Actions](https://github.com/han0218/BulletMCP/actions/workflows/build-android-apk.yml) builds `bulletmcp-android-debug.apk` on pushes to `main` that change `app/` or on manual dispatch (and builds a signed `bulletmcp-android-release.apk` when `ANDROID_KEYSTORE_*` secrets are configured). Pushing a `v*` tag matching `versionName` builds, signs, and publishes the APK along with its `.sha256` checksum to GitHub Releases. For Android, set `CORS_ORIGINS=http://localhost,https://localhost,capacitor://localhost` and recreate the service. Enter a server URL reachable from your phone.
 
-Self-hosted in-app Android updates are also built in: configure `RELEASE_UPLOAD_TOKEN` on your server and optionally set `ANDROID_KEYSTORE_*`, `RELEASE_UPLOAD_URL`, and `RELEASE_UPLOAD_TOKEN` in your fork’s Actions secrets to publish signed APKs on `v*` tags to the `stable` channel. The Android app checks `/api/app/update?channel=stable`, verifies SHA-256 and signing certificates before installation, and prompts to update directly in the app.
+Self-hosted in-app Android updates are also built in: configure `RELEASE_UPLOAD_TOKEN` on your server, download the signed APK from GitHub Releases, and publish it to your server’s `stable` channel manually or via a script calling `POST /api/app/update/publish`. The Android app checks `/api/app/update?channel=stable`, verifies SHA-256 and signing certificates before installation, and prompts to update directly in the app.
 
 [MIT](LICENSE) · [Upstream](UPSTREAM.md) · [Credits](app/CREDITS.md)
 

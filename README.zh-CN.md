@@ -58,9 +58,9 @@ Node 24 提供前端和 API 服务，通过内置的 `node:sqlite` 使用 SQLite
 
 ## Android
 
-推送到 `main` 且涉及 `app/` 变更、推送 `v*` 标签或手动触发时，[GitHub Actions](https://github.com/han0218/BulletMCP/actions/workflows/build-android-apk.yml) 会默认打包 `bulletmcp-android-debug.apk`（若配置了签名密钥 Secrets 则自动构建签名的 `bulletmcp-android-release.apk`），请从运行记录的产物区下载。使用 Android 客户端时，设置 `CORS_ORIGINS=http://localhost,https://localhost,capacitor://localhost` 并重建服务，连接时填写手机可访问的服务器地址。
+推送到 `main` 且涉及 `app/` 变更或手动触发时，[GitHub Actions](https://github.com/han0218/BulletMCP/actions/workflows/build-android-apk.yml) 会默认打包 `bulletmcp-android-debug.apk`（若配置了 `ANDROID_KEYSTORE_*` 签名密钥 Secrets 则构建签名的 `bulletmcp-android-release.apk`），可从运行记录的产物区下载；推送与 `versionName` 匹配的 `v*` 标签后，工作流会自动构建、签名并将 APK 与 `.sha256` 校验文件发布到 GitHub Releases。使用 Android 客户端时，设置 `CORS_ORIGINS=http://localhost,https://localhost,capacitor://localhost` 并重建服务，连接时填写手机可访问的服务器地址。
 
-应用内置自托管 Android 应用内更新流程：在服务端配置 `RELEASE_UPLOAD_TOKEN`，并在自有 fork 的 Actions Secrets 中可选配置 `ANDROID_KEYSTORE_*`、`RELEASE_UPLOAD_URL` 与 `RELEASE_UPLOAD_TOKEN` 后，推送 `v*` 标签即可自动发布签名 APK 到 `stable` 频道；客户端会在检查 `/api/app/update?channel=stable` 并校验 SHA-256 与签名证书一致后直接引导更新。
+应用内置自托管 Android 应用内更新流程：若希望在自托管部署中启用应用内更新，管理员可在服务端配置 `RELEASE_UPLOAD_TOKEN` 后，从 GitHub Releases 下载已签名的 APK，手动或通过脚本调用 `POST /api/app/update/publish` 发布到自己的 `stable` 更新频道；客户端会在检查 `/api/app/update?channel=stable` 并校验 SHA-256 与签名证书一致后直接引导更新。
 
 [MIT](LICENSE) · [上游来源](UPSTREAM.md) · [致谢](app/CREDITS.md)
 

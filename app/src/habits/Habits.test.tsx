@@ -4,8 +4,9 @@ import { resolve } from 'node:path'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import App from '../App'
+import App, { pendingHabitLogsStorageKey } from '../App'
 import { addDays, dateKey, parseDate } from '../lib/date'
+import { saveConnection } from '../lib/storage'
 import type { Habit, Heatmap } from '../lib/types'
 import { MINERAL_PALETTE, resolveMineralColor } from './constants'
 
@@ -882,7 +883,8 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     await clickButton('Check in 深蹲')
     await act(async () => { window.dispatchEvent(new Event('pagehide')) })
     expect(server.calls('PUT', '/logs/')).toHaveLength(1)
-    const persistedBeforeSettle = localStorage.getItem(`bullet.pendingHabitLogs:${window.location.origin}`)
+    const storageKey = pendingHabitLogsStorageKey(window.location.origin, null, '')
+    const persistedBeforeSettle = localStorage.getItem(storageKey)
     expect(persistedBeforeSettle).toContain('"count":3')
 
     // When PUT #1(2) resolves on the server, serialized PUT #2(3) dispatches strictly AFTER it (no out-of-order 3->2 revert!)
@@ -893,7 +895,7 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     expect(server.calls('PUT', '/logs/')).toHaveLength(2)
     expect(server.calls('PUT', '/logs/')[1][1]?.keepalive).toBe(true)
     expect(JSON.parse(String(server.calls('PUT', '/logs/')[1][1]?.body))).toEqual({ count: 3 })
-    expect(localStorage.getItem(`bullet.pendingHabitLogs:${window.location.origin}`)).toContain('"count":3')
+    expect(localStorage.getItem(storageKey)).toContain('"count":3')
 
     // Simulate process killed before PUT #2(3) finishes (server currently has 2 from PUT #1),
     // then fresh app restart using the same stateful server & localStorage
@@ -915,12 +917,12 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     await act(async () => root.render(<App />))
     expect(replayPuts).toEqual([{ count: 3, keepalive: true }])
     expect(serverCount).toBe(3)
-    expect(localStorage.getItem(`bullet.pendingHabitLogs:${window.location.origin}`)).toBeNull()
+    expect(localStorage.getItem(storageKey)).toBeNull()
   })
 
   it('routes startup replay through the unified single-flight queue, preserves newer clicks during replay across crashes, and retries on backoff and online recovery', async () => {
     vi.useFakeTimers()
-    const storageKey = `bullet.pendingHabitLogs:${window.location.origin}`
+    const storageKey = pendingHabitLogsStorageKey(window.location.origin, null, '')
     localStorage.setItem(storageKey, JSON.stringify({
       [`h-replay:${TODAY}`]: {
         habitId: 'h-replay',
@@ -1250,7 +1252,7 @@ describe('Habits Cover v2 & Precision Ledger', () => {
 
     // Urgent pagehide MUST NOT dispatch PUT during cooldown, and persisted intent remains in localStorage
     expect(server.calls('PUT', '/logs/')).toHaveLength(0)
-    const storageKey = `bullet.pendingHabitLogs:${window.location.origin}`
+    const storageKey = pendingHabitLogsStorageKey(window.location.origin, null, '')
     const persistedRaw = localStorage.getItem(storageKey)
     expect(persistedRaw).toBeTruthy()
     expect(JSON.parse(persistedRaw!)['h-urg:2026-12-26']?.count).toBe(1)
@@ -1259,5 +1261,223 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     await act(async () => { vi.advanceTimersByTime(30_500) })
     expect(server.calls('PUT', '/logs/2026-12-26')).toHaveLength(1)
     expect(localStorage.getItem(storageKey)).toBeNull()
+  })
+
+  it('flushes debounced habit check-in before HabitEditorModal submits Pause habit to avoid 409', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T04:00:00Z'))
+    let archived = 0
+    let serverCount = 0
+    const order: string[] = []
+    const habit = makeHabit({ id: 'h-modal-pause', name: '冥想', daily_goal: 2, count: 0 })
+
+    setupServer({
+      today: TODAY,
+      timeZone: 'Asia/Shanghai',
+      habits: [habit],
+      onPutLog: (_id, _day, count) => {
+        order.push('PUT')
+        if (archived === 1) {
+          return json({ error: 'Resume this habit before checking in' }, 409)
+        }
+        serverCount = count
+        habit.count = count
+        return json({ habit_id: 'h-modal-pause', date: TODAY, count })
+      },
+      onPatchHabit: (_id, body) => {
+        order.push('PATCH')
+        if (typeof body.archived === 'number') {
+          archived = body.archived
+          habit.archived = body.archived
+        }
+        return json({ ...habit, ...body })
+      },
+    })
+
+    await act(async () => root.render(<App />))
+    await clickButton('Open menu')
+    await clickButton('Habits')
+
+    // Tap check-in (debounced 400ms — NOT flushed yet)
+    await clickButton('Check in 冥想')
+    expect(order).toEqual([])
+
+    // Immediately open HabitDetail -> Edit habit -> Pause habit before 400ms debounce elapses
+    await clickButton('冥想')
+    await clickButton('Edit habit')
+    await clickButton('Pause habit')
+
+    // Pending check-in PUT must have been flushed BEFORE PATCH archived=1, avoiding 409 and preserving count=1
+    expect(order).toEqual(['PUT', 'PATCH'])
+    expect(serverCount).toBe(1)
+    expect(archived).toBe(1)
+    expect(query('.notice')).toBeNull()
+  })
+
+  it('keeps pending today check-in in queue and retries with backoff when confirmServerToday returns null on transient 503 instead of blindly sending PUT', async () => {
+    vi.useFakeTimers()
+    // Near midnight (23:59:55 Asia/Shanghai) so confirmServerToday() calls /api/context
+    vi.setSystemTime(new Date('2026-12-26T15:59:55Z'))
+    const habit = makeHabit({ id: 'h-ctx503', name: '拉伸', daily_goal: 3, count: 0 })
+    let contextCalls = 0
+    const server = setupServer({
+      today: TODAY,
+      timeZone: 'Asia/Shanghai',
+      habits: [habit],
+      onContext: () => {
+        contextCalls++
+        if (contextCalls === 2) {
+          return json({ error: 'Service temporarily unavailable' }, 503)
+        }
+        return undefined
+      },
+    })
+
+    await act(async () => root.render(<App />))
+    await clickButton('Open menu')
+    await clickButton('Habits')
+
+    // Tap check-in -> 400ms debounce calls /api/context which fails with 503 (not 429)
+    await clickButton('Check in 拉伸')
+    await act(async () => { vi.advanceTimersByTime(450) })
+
+    // Must NOT blindly send PUT; persisted intent stays in localStorage waiting for backoff retry
+    expect(contextCalls).toBe(2)
+    expect(server.calls('PUT', '/logs/')).toHaveLength(0)
+    const storageKey = pendingHabitLogsStorageKey(window.location.origin, null, '')
+    expect(localStorage.getItem(storageKey)).toContain('"count":1')
+
+    // After 2s backoff retry, /api/context succeeds with 2026-12-26 -> PUT(1) is dispatched and storage cleared
+    await act(async () => { vi.advanceTimersByTime(2100) })
+    expect(contextCalls).toBe(3)
+    expect(server.calls('PUT', '/logs/2026-12-26')).toHaveLength(1)
+    expect(JSON.parse(String(server.calls('PUT', '/logs/2026-12-26')[0][1]?.body))).toEqual({ count: 1 })
+    expect(localStorage.getItem(storageKey)).toBeNull()
+  })
+
+  it('isolates persisted habit log queue per account on the same server URL without leaking plaintext tokens or cross-user replay', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T04:00:00Z'))
+    const sharedUrl = 'https://shared.example'
+    const tokenA = 'secret-token-alice-123456'
+    const tokenB = 'secret-token-bob-654321'
+    const aliceHabit = makeHabit({ id: 'h-alice', user_id: 'alice', name: 'Alice读书', daily_goal: 3, count: 0 })
+    const bobHabit = makeHabit({ id: 'h-bob', user_id: 'bob', name: 'Bob跑步', daily_goal: 3, count: 0 })
+
+    // Test 1: Credential-hash fallback isolation when /api/context does NOT return user_id
+    saveConnection({ url: sharedUrl, token: tokenA })
+    const putGateA = deferred<Response>()
+    const putsByAuth: Array<{ auth: string; habitId: string; count: number }> = []
+    let blockAlicePut = true
+
+    const installSharedFetch = (includeUserId: boolean) => {
+      const fetchMock = vi.fn(async (inputUrl: string, request: RequestInit = {}) => {
+        const url = new URL(inputUrl)
+        const auth = ((request.headers as Record<string, string> | undefined)?.Authorization) ?? ''
+        const isAlice = auth === `Bearer ${tokenA}`
+        const isBob = auth === `Bearer ${tokenB}`
+        if (url.pathname === '/api/events') {
+          return new Response(new ReadableStream({ start() {} }), { headers: { 'content-type': 'text/plain' } })
+        }
+        if (url.pathname === '/api/context') {
+          return json({
+            today: TODAY,
+            time_zone: 'Asia/Shanghai',
+            ...(includeUserId ? { user_id: isAlice ? 'alice' : isBob ? 'bob' : 'unknown' } : {}),
+          })
+        }
+        if (url.pathname === '/api/entries') return json([])
+        if (url.pathname === '/api/badges') return json({ day: 0, week: 0, month: 0, year: 0 })
+        if (url.pathname.startsWith('/api/focus/')) return json(null)
+        if (url.pathname === '/api/habits') {
+          return json(isAlice ? [aliceHabit] : isBob ? [bobHabit] : [])
+        }
+        if (url.pathname.endsWith('/heatmap')) {
+          return json({ logs: [], streak: 0 })
+        }
+        const logMatch = /^\/api\/habits\/([^/]+)\/logs\/([^/]+)$/.exec(url.pathname)
+        if (logMatch && request.method === 'PUT') {
+          const habitId = logMatch[1]
+          const count = JSON.parse(String(request.body)).count as number
+          putsByAuth.push({ auth, habitId, count })
+          if (isBob && habitId === 'h-alice') {
+            return json({ error: 'Habit not found' }, 404)
+          }
+          if (isAlice && blockAlicePut) {
+            return putGateA.promise
+          }
+          return json({ habit_id: habitId, date: logMatch[2], count })
+        }
+        throw new Error(`Unexpected route ${request.method ?? 'GET'} ${url.pathname}`)
+      })
+      vi.stubGlobal('fetch', fetchMock)
+    }
+
+    installSharedFetch(false)
+    await act(async () => root.render(<App />))
+    await clickButton('Open menu')
+    await clickButton('Habits')
+
+    // Alice taps check-in -> persists intent, then app unmounts before PUT settles
+    await clickButton('Check in Alice读书')
+    const aliceFallbackKey = pendingHabitLogsStorageKey(sharedUrl, null, tokenA)
+    const bobFallbackKey = pendingHabitLogsStorageKey(sharedUrl, null, tokenB)
+    expect(aliceFallbackKey).not.toBe(bobFallbackKey)
+    expect(aliceFallbackKey).not.toContain(tokenA)
+    expect(bobFallbackKey).not.toContain(tokenB)
+    expect(localStorage.getItem(aliceFallbackKey)).toContain('"habitId":"h-alice"')
+
+    await act(async () => { root.unmount() })
+    // Unmount dispatched an urgent keepalive PUT that never settled; reset log to verify Bob vs Alice replay
+    putsByAuth.length = 0
+
+    // Switch to Bob on the SAME server URL -> Bob MUST NOT replay Alice's intent or delete Alice's bucket
+    saveConnection({ url: sharedUrl, token: tokenB })
+    installSharedFetch(false)
+    root = createRoot(container)
+    await act(async () => root.render(<App />))
+    expect(putsByAuth.filter(p => p.auth === `Bearer ${tokenB}`)).toHaveLength(0)
+    expect(localStorage.getItem(aliceFallbackKey)).toContain('"habitId":"h-alice"')
+
+    // Switch back to Alice on the SAME server URL -> Alice's pending intent replays cleanly with Alice's token
+    await act(async () => { root.unmount() })
+    blockAlicePut = false
+    saveConnection({ url: sharedUrl, token: tokenA })
+    installSharedFetch(false)
+    root = createRoot(container)
+    await act(async () => root.render(<App />))
+    expect(putsByAuth.filter(p => p.auth === `Bearer ${tokenA}` && p.habitId === 'h-alice' && p.count === 1)).toHaveLength(1)
+    expect(localStorage.getItem(aliceFallbackKey)).toBeNull()
+
+    // Test 2: Stable user_id namespace isolation when /api/context returns user_id
+    await act(async () => { root.unmount() })
+    const aliceUserKey = pendingHabitLogsStorageKey(sharedUrl, 'alice', tokenA)
+    const bobUserKey = pendingHabitLogsStorageKey(sharedUrl, 'bob', tokenB)
+    expect(aliceUserKey).toBe(`bullet.pendingHabitLogs:${sharedUrl}|u:alice`)
+    expect(bobUserKey).toBe(`bullet.pendingHabitLogs:${sharedUrl}|u:bob`)
+    localStorage.setItem(aliceUserKey, JSON.stringify({
+      [`h-alice:${TODAY}`]: {
+        habitId: 'h-alice',
+        day: TODAY,
+        count: 2,
+        updatedAt: Date.now(),
+        intentVersion: 'v-alice-2',
+      },
+    }))
+
+    saveConnection({ url: sharedUrl, token: tokenB })
+    installSharedFetch(true)
+    root = createRoot(container)
+    await act(async () => root.render(<App />))
+    expect(putsByAuth.filter(p => p.auth === `Bearer ${tokenB}`)).toHaveLength(0)
+    expect(localStorage.getItem(aliceUserKey)).toContain('"count":2')
+
+    await act(async () => { root.unmount() })
+    saveConnection({ url: sharedUrl, token: tokenA })
+    installSharedFetch(true)
+    root = createRoot(container)
+    await act(async () => root.render(<App />))
+    expect(putsByAuth.filter(p => p.auth === `Bearer ${tokenA}` && p.habitId === 'h-alice' && p.count === 2)).toHaveLength(1)
+    expect(localStorage.getItem(aliceUserKey)).toBeNull()
   })
 })

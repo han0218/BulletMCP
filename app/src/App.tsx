@@ -8,6 +8,7 @@ import type { FocusEvent as ReactFocusEvent } from 'react'
 import { useJournal } from './store'
 import { ApiError } from './lib/storage'
 import type { Api } from './lib/storage'
+import { shortSha256Hex } from './lib/hash'
 import { addDays, dateKey, dateKeyInTimeZone, keyFor, parseDate, weekDays } from './lib/date'
 import type { Connection, DailyFocus, Entry, EntryType, Habit, Heatmap, Scope } from './lib/types'
 import { EntryList } from './EntryList'
@@ -38,6 +39,28 @@ const HEATMAP_FOREGROUND_COOLDOWN_MS = 45_000
 const MAX_REPLAY_BACKOFF_MS = 30_000
 const MAX_REPLAY_AUTO_RETRIES = 5
 const PENDING_HABIT_LOGS_KEY_PREFIX = 'bullet.pendingHabitLogs:'
+
+export function habitLogStorageBucket(
+  serverUrl: string,
+  userId: string | null | undefined,
+  token: string,
+): string {
+  const normalizedUrl = serverUrl.replace(/\/$/, '')
+  if (!normalizedUrl) return ''
+  const stableUser = userId?.trim()
+  if (stableUser) return `${normalizedUrl}|u:${stableUser}`
+  if (token) return `${normalizedUrl}|t:${shortSha256Hex(token, 16)}`
+  return `${normalizedUrl}|anon`
+}
+
+export function pendingHabitLogsStorageKey(
+  serverUrl: string,
+  userId: string | null | undefined,
+  token: string,
+): string {
+  const bucket = habitLogStorageBucket(serverUrl, userId, token)
+  return bucket ? `${PENDING_HABIT_LOGS_KEY_PREFIX}${bucket}` : ''
+}
 
 interface PersistedHabitLogIntent {
   habitId: string
@@ -260,7 +283,9 @@ export default function App() {
   const lastHabitHardRevisionRef = useRef(-1)
   const lastHabitFetchTodayRef = useRef('')
   const habitLogQueueRef = useRef<Map<string, HabitLogQueueEntry>>(new Map())
-  const dataSource = api?.connection.url.replace(/\/$/, '') ?? ''
+  const dataSource = api
+    ? habitLogStorageBucket(api.connection.url, journal.userId, api.connection.token)
+    : ''
   const dataSourceRef = useRef(dataSource)
   dataSourceRef.current = dataSource
 
@@ -973,7 +998,30 @@ export default function App() {
       if (entry.contextCheckToken !== myToken) {
         return entry.drainPromise
       }
-      if (serverToday && serverToday !== entry.day) {
+      if (!serverToday) {
+        entry.phase = 'idle'
+        if (api.isRateLimited()) {
+          const waitMs = Math.max(1000, api.getRateLimitRemainingMs())
+          entry.timer = window.setTimeout(() => {
+            entry.timer = undefined
+            void flushHabitLogKey(key)
+          }, waitMs)
+        } else if (
+          mounted.current
+          && navigator.onLine
+          && !journal.authError
+          && entry.retryCount < MAX_REPLAY_AUTO_RETRIES
+        ) {
+          const backoffMs = Math.min(MAX_REPLAY_BACKOFF_MS, 2000 * (2 ** entry.retryCount))
+          entry.retryCount++
+          entry.timer = window.setTimeout(() => {
+            entry.timer = undefined
+            void flushHabitLogKey(key)
+          }, backoffMs)
+        }
+        return entry.drainPromise
+      }
+      if (serverToday !== entry.day) {
         entry.phase = 'idle'
         deletePersistedHabitLogIfMatching(dataSourceRef.current, key, entry.intentVersion)
         finishQueueEntry()
@@ -983,6 +1031,7 @@ export default function App() {
         }
         return
       }
+      entry.retryCount = 0
       if (api.isRateLimited()) {
         entry.phase = 'idle'
         const waitMs = Math.max(1000, api.getRateLimitRemainingMs())
@@ -1154,16 +1203,20 @@ export default function App() {
     setHabitCountOptimistic(habit, day, nextCount, options)
   }
 
+  const flushHabitLogsForHabit = async (habitId: string) => {
+    for (const key of [...habitLogQueueRef.current.keys()]) {
+      if (key.startsWith(`${habitId}:`)) {
+        await flushHabitLogKey(key)
+      }
+    }
+  }
+
   const toggleHabitPause = (habit: Habit) => {
     if (!api) return
     const nextArchived = habit.archived ? 0 : 1
     void (async () => {
       if (nextArchived === 1) {
-        for (const key of [...habitLogQueueRef.current.keys()]) {
-          if (key.startsWith(`${habit.id}:`)) {
-            await flushHabitLogKey(key)
-          }
-        }
+        await flushHabitLogsForHabit(habit.id)
       }
       setAllHabits(prev => prev.map(item => item.id === habit.id ? { ...item, archived: nextArchived } : item))
       const mutation = journal.beginResourceMutation('habits')
@@ -1495,6 +1548,9 @@ export default function App() {
       habit={habitEditor === 'new' ? null : habitEditor}
       onClose={() => setHabitEditor(null)}
       onSubmit={async value => {
+        if (habitEditor !== 'new' && value?.archived === 1) {
+          await flushHabitLogsForHabit(habitEditor.id)
+        }
         const mutation = journal.beginResourceMutation('habits')
         try {
           if (habitEditor === 'new') {

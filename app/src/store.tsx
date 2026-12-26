@@ -220,6 +220,7 @@ export function useJournal() {
   const [date, setDate] = useState(new Date())
   const [today, setToday] = useState(() => dateKey(new Date()))
   const [timeZone, setTimeZone] = useState<string | null>(null)
+  const [userId, setUserId] = useState<string | null>(null)
   const [contextReady, setContextReady] = useState(false)
   const contextReadyRef = useRef(contextReady)
   contextReadyRef.current = contextReady
@@ -644,8 +645,11 @@ export function useJournal() {
     let task: Promise<string | null> | null = null
     task = (async () => {
       try {
-        const context = await targetApi.request<{ today: string; time_zone?: string }>('/api/context')
+        const context = await targetApi.request<{ today: string; time_zone?: string; user_id?: string }>('/api/context')
         if (apiRef.current !== targetApi) return null
+        if (typeof context.user_id === 'string' && context.user_id.trim()) {
+          setUserId(context.user_id.trim())
+        }
         if (typeof context.time_zone === 'string' && context.time_zone.trim()) {
           timeZoneRef.current = context.time_zone
           setTimeZone(context.time_zone)
@@ -745,6 +749,7 @@ export function useJournal() {
   useEffect(() => {
     setContextReady(false)
     setTimeZone(null)
+    setUserId(null)
     timeZoneRef.current = null
     contextPromiseRef.current = null
     lastContextSyncAtRef.current = 0
@@ -948,6 +953,6 @@ export function useJournal() {
     }
   }, [syncProjected, bumpResourceSeqs])
   const currentFocus = focus?.api === api && focus?.date === dateString ? focus.value : undefined
-  return { api,connection,connect,scope,setScope,date,setDate,today,timeZone,contextReady,syncContext,confirmServerToday,entries,habits,focus:currentFocus,updateFocus,badges,
+  return { api,connection,connect,scope,setScope,date,setDate,today,timeZone,userId,contextReady,syncContext,confirmServerToday,entries,habits,focus:currentFocus,updateFocus,badges,
     connected,error,authError,refresh,habitRevision,habitForegroundSyncSeq,refreshHabits,queueRateLimitRecovery:queueAfterRateLimit,patchHabitCount,beginHabitLogMutation,beginResourceMutation,optimisticMove }
 }
