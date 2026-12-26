@@ -1480,4 +1480,113 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     expect(putsByAuth.filter(p => p.auth === `Bearer ${tokenA}` && p.habitId === 'h-alice' && p.count === 2)).toHaveLength(1)
     expect(localStorage.getItem(aliceUserKey)).toBeNull()
   })
+
+  it('does not replay previous account habit logs on in-session Settings switch and preserves legacy URL-only Focus/Entry draft keys', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T04:00:00Z'))
+    const sharedUrl = 'https://shared.example'
+    const tokenA = 'secret-token-alice-123456'
+    const tokenB = 'secret-token-bob-654321'
+    const aliceHabit = makeHabit({ id: 'h-alice', user_id: 'alice', name: 'Alice读书', daily_goal: 3, count: 0 })
+    const bobHabit = makeHabit({ id: 'h-bob', user_id: 'bob', name: 'Bob跑步', daily_goal: 3, count: 0 })
+
+    // Pre-existing legacy Focus draft keyed only by server URL + date
+    const legacyFocusDraftKey = `bullet.draft.focus:${JSON.stringify([sharedUrl, TODAY])}`
+    const legacyFocusDraftPayload = JSON.stringify({ value: 'Legacy focus draft', baseVersion: 0 })
+    localStorage.setItem(legacyFocusDraftKey, legacyFocusDraftPayload)
+    saveConnection({ url: sharedUrl, token: tokenA })
+
+    let bobContextGate: ReturnType<typeof deferred<Response>> | undefined
+    let holdAlicePut = true
+    const putsByAuth: Array<{ auth: string; habitId: string; count: number }> = []
+
+    const fetchMock = vi.fn(async (inputUrl: string, request: RequestInit = {}) => {
+      const url = new URL(inputUrl)
+      const auth = ((request.headers as Record<string, string> | undefined)?.Authorization) ?? ''
+      const isAlice = auth === `Bearer ${tokenA}`
+      const isBob = auth === `Bearer ${tokenB}`
+      if (url.pathname === '/api/events') {
+        return new Response(new ReadableStream({ start() {} }), { headers: { 'content-type': 'text/plain' } })
+      }
+      if (url.pathname === '/api/context') {
+        if (isBob && !bobContextGate) {
+          bobContextGate = deferred<Response>()
+          return bobContextGate.promise
+        }
+        return json({
+          today: TODAY,
+          time_zone: 'Asia/Shanghai',
+          user_id: isAlice ? 'alice' : isBob ? 'bob' : 'unknown',
+        })
+      }
+      if (url.pathname === '/api/entries') return json([])
+      if (url.pathname === '/api/badges') return json({ day: 0, week: 0, month: 0, year: 0 })
+      if (url.pathname.startsWith('/api/focus/')) return json(null)
+      if (url.pathname === '/api/habits') {
+        return json(isAlice ? [aliceHabit] : isBob ? [bobHabit] : [])
+      }
+      if (url.pathname.endsWith('/heatmap')) {
+        return json({ logs: [], streak: 0 })
+      }
+      const logMatch = /^\/api\/habits\/([^/]+)\/logs\/([^/]+)$/.exec(url.pathname)
+      if (logMatch && request.method === 'PUT') {
+        const habitId = logMatch[1]
+        const count = JSON.parse(String(request.body)).count as number
+        putsByAuth.push({ auth, habitId, count })
+        if (isBob && habitId === 'h-alice') {
+          return json({ error: 'Habit not found' }, 404)
+        }
+        if (isAlice && holdAlicePut) {
+          return new Promise<Response>(() => {})
+        }
+        return json({ habit_id: habitId, date: logMatch[2], count })
+      }
+      throw new Error(`Unexpected route ${request.method ?? 'GET'} ${url.pathname}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const setInputValue = (el: HTMLInputElement, value: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value)
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+
+    await act(async () => root.render(<App />))
+
+    // 1. Legacy URL-only Focus draft is loaded intact even when /api/context returns user_id='alice'
+    expect(query<HTMLTextAreaElement>('#focus')?.value).toBe('Legacy focus draft')
+    expect(localStorage.getItem(legacyFocusDraftKey)).toBe(legacyFocusDraftPayload)
+
+    // 2. Alice taps check-in in Habits (debounced, persisted under Alice's u:alice bucket)
+    await clickButton('Open menu')
+    await clickButton('Habits')
+    await clickButton('Check in Alice读书')
+    const aliceUserKey = pendingHabitLogsStorageKey(sharedUrl, 'alice', tokenA)
+    expect(localStorage.getItem(aliceUserKey)).toContain('"habitId":"h-alice"')
+
+    // 3. Switch in-session via Settings UI from Alice to Bob on the SAME URL (no unmount!)
+    await clickButton('Open menu')
+    await clickButton('Connection settings')
+    await act(async () => setInputValue(query<HTMLInputElement>('input[type=password]')!, tokenB))
+    await clickButton('Save connection')
+
+    // Even BEFORE Bob's /api/context settles, Bob MUST NOT replay Alice's persisted bucket
+    expect(putsByAuth.filter(p => p.auth === `Bearer ${tokenB}`)).toHaveLength(0)
+    expect(localStorage.getItem(aliceUserKey)).toContain('"habitId":"h-alice"')
+
+    // Resolve Bob's /api/context -> Bob STILL must not replay Alice's bucket
+    await act(async () => {
+      bobContextGate!.resolve(json({ today: TODAY, time_zone: 'Asia/Shanghai', user_id: 'bob' }))
+    })
+    expect(putsByAuth.filter(p => p.auth === `Bearer ${tokenB}`)).toHaveLength(0)
+    expect(localStorage.getItem(aliceUserKey)).toContain('"habitId":"h-alice"')
+
+    // 4. Switch back in-session via Settings UI to Alice -> Alice's pending intent replays cleanly
+    holdAlicePut = false
+    await clickButton('Open menu')
+    await clickButton('Connection settings')
+    await act(async () => setInputValue(query<HTMLInputElement>('input[type=password]')!, tokenA))
+    await clickButton('Save connection')
+    expect(putsByAuth.filter(p => p.auth === `Bearer ${tokenA}` && p.habitId === 'h-alice' && p.count === 1)).toHaveLength(1)
+    expect(localStorage.getItem(aliceUserKey)).toBeNull()
+  })
 })

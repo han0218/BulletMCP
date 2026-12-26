@@ -216,12 +216,22 @@ function projectOptimisticState(
 
 export function useJournal() {
   const [connection, setConnection] = useState(loadConnection)
+  const api = useMemo(() => connection ? new Api(connection) : null, [connection])
+  const apiRef = useRef<Api | null>(api)
+  apiRef.current = api
   const [scope, setScope] = useState<Scope>('day')
   const [date, setDate] = useState(new Date())
   const [today, setToday] = useState(() => dateKey(new Date()))
-  const [timeZone, setTimeZone] = useState<string | null>(null)
-  const [userId, setUserId] = useState<string | null>(null)
-  const [contextReady, setContextReady] = useState(false)
+  const [contextState, setContextState] = useState<{
+    api: Api | null
+    ready: boolean
+    userId: string | null
+    timeZone: string | null
+  }>({ api: null, ready: false, userId: null, timeZone: null })
+  const contextForApi = contextState.api === api ? contextState : null
+  const timeZone = contextForApi?.timeZone ?? null
+  const userId = contextForApi?.userId ?? null
+  const contextReady = contextForApi?.ready ?? false
   const contextReadyRef = useRef(contextReady)
   contextReadyRef.current = contextReady
   const [entries, setEntries] = useState<Entry[]>([])
@@ -268,9 +278,6 @@ export function useJournal() {
   const todayRef = useRef(today)
   const timeZoneRef = useRef<string | null>(timeZone)
   timeZoneRef.current = timeZone
-  const api = useMemo(() => connection ? new Api(connection) : null, [connection])
-  const apiRef = useRef<Api | null>(api)
-  apiRef.current = api
   const contextPromiseRef = useRef<Promise<string | null> | null>(null)
   const lastContextSyncAtRef = useRef(0)
   const lastWakeSyncAtRef = useRef(0)
@@ -647,15 +654,22 @@ export function useJournal() {
       try {
         const context = await targetApi.request<{ today: string; time_zone?: string; user_id?: string }>('/api/context')
         if (apiRef.current !== targetApi) return null
-        if (typeof context.user_id === 'string' && context.user_id.trim()) {
-          setUserId(context.user_id.trim())
-        }
-        if (typeof context.time_zone === 'string' && context.time_zone.trim()) {
-          timeZoneRef.current = context.time_zone
-          setTimeZone(context.time_zone)
+        const nextUserId = typeof context.user_id === 'string' && context.user_id.trim()
+          ? context.user_id.trim()
+          : null
+        const nextTimeZone = typeof context.time_zone === 'string' && context.time_zone.trim()
+          ? context.time_zone
+          : null
+        if (nextTimeZone) {
+          timeZoneRef.current = nextTimeZone
         }
         lastContextSyncAtRef.current = Date.now()
-        setContextReady(true)
+        setContextState(prev => ({
+          api: targetApi,
+          ready: true,
+          userId: nextUserId ?? (prev.api === targetApi ? prev.userId : null),
+          timeZone: nextTimeZone ?? (prev.api === targetApi ? prev.timeZone : null),
+        }))
         if (context.today !== todayRef.current) {
           const previousToday = todayRef.current
           todayRef.current = context.today
@@ -747,9 +761,7 @@ export function useJournal() {
     }
   }, [api, scope, viewKey, dateString, applyViewData, refresh, bumpResourceSeqs])
   useEffect(() => {
-    setContextReady(false)
-    setTimeZone(null)
-    setUserId(null)
+    setContextState(prev => prev.api === api ? prev : { api: null, ready: false, userId: null, timeZone: null })
     timeZoneRef.current = null
     contextPromiseRef.current = null
     lastContextSyncAtRef.current = 0

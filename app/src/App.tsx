@@ -283,11 +283,12 @@ export default function App() {
   const lastHabitHardRevisionRef = useRef(-1)
   const lastHabitFetchTodayRef = useRef('')
   const habitLogQueueRef = useRef<Map<string, HabitLogQueueEntry>>(new Map())
-  const dataSource = api
+  const dataSource = api?.connection.url.replace(/\/$/, '') ?? ''
+  const habitLogBucket = api && journal.contextReady
     ? habitLogStorageBucket(api.connection.url, journal.userId, api.connection.token)
     : ''
-  const dataSourceRef = useRef(dataSource)
-  dataSourceRef.current = dataSource
+  const habitLogBucketRef = useRef(habitLogBucket)
+  habitLogBucketRef.current = habitLogBucket
 
   const trackHeatmapRequestStart = (habitId: string, seq: number) => {
     let set = inFlightHeatmapSeqsRef.current.get(habitId)
@@ -346,7 +347,7 @@ export default function App() {
   }, [api])
 
   const hydrateAndReplayPersistedHabitLogs = useEffectEvent((resetRetries = false) => {
-    const source = dataSourceRef.current
+    const source = habitLogBucketRef.current
     if (!api || !source || !journal.contextReady || journal.authError) return
     const persisted = readPersistedHabitLogs(source)
     for (const [key, intent] of Object.entries(persisted)) {
@@ -408,7 +409,7 @@ export default function App() {
   })
 
   useEffect(() => {
-    if (!api || !dataSource || !journal.contextReady || journal.authError) return
+    if (!api || !habitLogBucket || !journal.contextReady || journal.authError) return
     hydrateAndReplayPersistedHabitLogs(false)
     const onOnline = () => {
       hydrateAndReplayPersistedHabitLogs(true)
@@ -417,7 +418,7 @@ export default function App() {
     return () => {
       window.removeEventListener('online', onOnline)
     }
-  }, [api, dataSource, journal.contextReady, journal.authError])
+  }, [api, habitLogBucket, journal.contextReady, journal.authError])
 
   useEffect(() => {
     if (dateKey(date) !== journal.today || habits.length === 0) return
@@ -765,7 +766,7 @@ export default function App() {
     const sentVersion = entry.intentVersion
     if (entry.confirmedCount !== null && sentCount === entry.confirmedCount) {
       entry.phase = 'idle'
-      deletePersistedHabitLogIfMatching(dataSourceRef.current, key, sentVersion)
+      deletePersistedHabitLogIfMatching(habitLogBucketRef.current, key, sentVersion)
       finishQueueEntry()
       return
     }
@@ -809,7 +810,7 @@ export default function App() {
         return
       }
       // Only remove persisted intent if no newer write replaced it during this PUT.
-      deletePersistedHabitLogIfMatching(dataSourceRef.current, key, sentVersion)
+      deletePersistedHabitLogIfMatching(habitLogBucketRef.current, key, sentVersion)
       const wasReplay = entry.isReplay
       finishQueueEntry()
       if (mounted.current) {
@@ -839,7 +840,7 @@ export default function App() {
 
       if (hasNewerClick && !isNonRetryable4xx && mounted.current) {
         if (entry.confirmedCount !== null && entry.desiredCount === entry.confirmedCount) {
-          deletePersistedHabitLogIfMatching(dataSourceRef.current, key, entry.intentVersion)
+          deletePersistedHabitLogIfMatching(habitLogBucketRef.current, key, entry.intentVersion)
           finishQueueEntry()
           if (!isRateLimit) {
             const targetHabit = entry.habit ?? allHabitsRef.current.find(h => h.id === entry.habitId)
@@ -879,7 +880,7 @@ export default function App() {
       const failedHabit = entry.habit ?? allHabitsRef.current.find(h => h.id === entry.habitId) ?? null
       const failedDay = entry.day
       const wasReplay = entry.isReplay
-      deletePersistedHabitLogIfMatching(dataSourceRef.current, key, sentVersion)
+      deletePersistedHabitLogIfMatching(habitLogBucketRef.current, key, sentVersion)
       finishQueueEntry()
       if (mounted.current) {
         if (rollbackCount !== null && failedHabit) {
@@ -936,7 +937,7 @@ export default function App() {
     if (entry.confirmedCount !== null && entry.desiredCount === entry.confirmedCount) {
       entry.phase = 'idle'
       entry.contextCheckToken++
-      deletePersistedHabitLogIfMatching(dataSourceRef.current, key, entry.intentVersion)
+      deletePersistedHabitLogIfMatching(habitLogBucketRef.current, key, entry.intentVersion)
       finishQueueEntry()
       return
     }
@@ -962,7 +963,7 @@ export default function App() {
         entry.contextCheckToken++
         if (entry.isTodayAction && journal.timeZone && dateKeyInTimeZone(Date.now(), journal.timeZone) !== entry.day) {
           entry.phase = 'idle'
-          deletePersistedHabitLogIfMatching(dataSourceRef.current, key, entry.intentVersion)
+          deletePersistedHabitLogIfMatching(habitLogBucketRef.current, key, entry.intentVersion)
           finishQueueEntry()
           if (mounted.current && entry.confirmedCount !== null && entry.habit) {
             applyLocalHabitCount(entry.habit, entry.day, entry.confirmedCount)
@@ -980,7 +981,7 @@ export default function App() {
 
     // Check synchronously if server timezone already crossed midnight before sending a "today" check-in.
     if (entry.isTodayAction && journal.timeZone && dateKeyInTimeZone(Date.now(), journal.timeZone) !== entry.day) {
-      deletePersistedHabitLogIfMatching(dataSourceRef.current, key, entry.intentVersion)
+      deletePersistedHabitLogIfMatching(habitLogBucketRef.current, key, entry.intentVersion)
       finishQueueEntry()
       if (mounted.current && entry.confirmedCount !== null && entry.habit) {
         applyLocalHabitCount(entry.habit, entry.day, entry.confirmedCount)
@@ -1023,7 +1024,7 @@ export default function App() {
       }
       if (serverToday !== entry.day) {
         entry.phase = 'idle'
-        deletePersistedHabitLogIfMatching(dataSourceRef.current, key, entry.intentVersion)
+        deletePersistedHabitLogIfMatching(habitLogBucketRef.current, key, entry.intentVersion)
         finishQueueEntry()
         if (mounted.current && entry.confirmedCount !== null && entry.habit) {
           applyLocalHabitCount(entry.habit, entry.day, entry.confirmedCount)
@@ -1132,11 +1133,11 @@ export default function App() {
       existing.isReplay = false
       existing.isTodayAction = isTodayAction
       if (existing.confirmedCount !== null && clamped === existing.confirmedCount && existing.phase === 'idle') {
-        deletePersistedHabitLogIfMatching(dataSourceRef.current, key, existing.intentVersion)
+        deletePersistedHabitLogIfMatching(habitLogBucketRef.current, key, existing.intentVersion)
       } else {
         const version = nextIntentVersion()
         existing.intentVersion = version
-        writePersistedHabitLog(dataSourceRef.current, key, {
+        writePersistedHabitLog(habitLogBucketRef.current, key, {
           habitId: habit.id,
           day,
           count: clamped,
@@ -1160,7 +1161,7 @@ export default function App() {
 
     const version = nextIntentVersion()
     if (clamped !== confirmedCount) {
-      writePersistedHabitLog(dataSourceRef.current, key, {
+      writePersistedHabitLog(habitLogBucketRef.current, key, {
         habitId: habit.id,
         day,
         count: clamped,
