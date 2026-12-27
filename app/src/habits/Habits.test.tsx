@@ -198,20 +198,29 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
 
-    // Minimal top bar: no global .topbar, no summary text inside .hl-header
+    // Chromeless top nav: no global .topbar, no drawer .rail, no .hl-header or top-right + button
     expect(query('.topbar')).toBeNull()
-    expect(query('.hl-header')?.textContent?.trim()).toBe('')
+    expect(query('.rail')).toBeNull()
+    expect(query('.hl-header')).toBeNull()
+    expect(query('.hl-add-btn')).toBeNull()
     expect(query('.hl-today-band')).toBeNull()
+    expect(query('.hl-eyebrow')).toBeNull()
 
-    // Masthead eyebrow, large serif title, big counter (1 / 3 scheduled today), and 1.5px gold notch
-    expect(query('.hl-eyebrow')?.textContent).toBe('SAT · WEEK 52')
-    expect(query('.hl-title')?.textContent).toBe('Habits')
-    expect(query('.hl-counter-done')?.textContent).toBe('1')
-    expect(query('.hl-counter-total')?.textContent).toBe('/ 3')
-    expect(query('.hl-masthead-progress')?.style.width).toBe('33.3%')
+    // Masthead displays today's date title, unified subtitle below, plain 1px rule with no X/Y counter or gold progress bar
+    expect(query('.hl-title')?.textContent).toBe('December 26')
+    expect(query('.hl-subtitle')?.textContent).toBe('Saturday · 2026')
+    expect(query('.hl-counter')).toBeNull()
+    expect(query('.hl-masthead-rule')).toBeTruthy()
+    expect(query('.hl-masthead-progress')).toBeNull()
+    expect(query('.hl-overview-label')?.textContent).toBe('OVERVIEW')
+    expect(query('.hl-today-ring')?.getAttribute('data-scheduled')).toBe('3')
+    expect(query('.hl-today-ring')?.getAttribute('data-completed')).toBe('1')
+    expect(queryAll('.hl-today-ring path.hl-ring-seg')).toHaveLength(3)
+    expect(queryAll('.hl-today-ring path.hl-ring-seg.is-done')).toHaveLength(1)
+    expect(query('.hl-ring-dot')?.classList.contains('is-done')).toBe(false)
+    expect(query('.hl-new-habit-row')?.textContent?.trim()).toBe('New habit')
 
     // Compact column header & 7-day ruler with gold dot on Saturday
     expect(query('.hl-col-label')?.textContent).toBe('WEEK')
@@ -270,7 +279,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     const server = setupServer({ habits: [activeHabit, pausedHabit] })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
 
     const swipeLeft = async (el: HTMLElement) => {
@@ -297,11 +305,11 @@ describe('Habits Cover v2 & Precision Ledger', () => {
 
   it('coalesces rapid check-ins with optimistic UI + 400ms trailing debounce, no full heatmap refetch, and suppresses self SSE echo', async () => {
     vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T04:00:00Z'))
     const habit = makeHabit({ id: 'h1', name: '饮水', daily_goal: 5, count: 0 })
     const server = setupServer({ habits: [habit] })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
 
     const initialHeatmapGets = server.calls('GET', '/heatmap').length
@@ -326,6 +334,7 @@ describe('Habits Cover v2 & Precision Ledger', () => {
 
   it('skips PUT if rapid taps revert to baseline and rolls back on 429 error', async () => {
     vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T04:00:00Z'))
     const habit = makeHabit({ id: 'h1', name: '冥想', daily_goal: 1, count: 0 })
     let failWith429 = false
     const server = setupServer({
@@ -334,7 +343,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
 
     await clickButton('Check in 冥想')
@@ -399,7 +407,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
 
     await clickButton('核心力量训练')
@@ -416,7 +423,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
   it('keeps modal header aligned with serif title and enforces CSS invariants', async () => {
     setupServer({ habits: [] })
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
     await clickButton('New habit')
 
@@ -460,6 +466,7 @@ describe('Habits Cover v2 & Precision Ledger', () => {
 
   it('blocks retro check-ins until 365-day history loads, rejects late 14-day overwrite, and clamps editing to the 365-day window', async () => {
     vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T04:00:00Z'))
     const habit = makeHabit({ id: 'h1', name: '力量训练', daily_goal: 4, count: 0 })
     const coverGate = deferred<Response>()
     const detailGate = deferred<Response>()
@@ -469,7 +476,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
     await clickButton('力量训练')
 
@@ -511,6 +517,7 @@ describe('Habits Cover v2 & Precision Ledger', () => {
 
   it('serializes in-flight PUTs, never overlaps concurrent requests, and rolls back to true server baseline when sequential PUTs fail', async () => {
     vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T04:00:00Z'))
     const habit = makeHabit({ id: 'h1', name: '饮水', daily_goal: 5, count: 0 })
     const putGates: Array<ReturnType<typeof deferred<Response>>> = []
     const server = setupServer({
@@ -524,7 +531,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
 
     // First tap -> debounce -> PUT #1(1) in flight
@@ -558,6 +564,7 @@ describe('Habits Cover v2 & Precision Ledger', () => {
 
   it('flushes pending check-ins on Android back, minimizeApp, visibilitychange hidden, and pagehide with keepalive', async () => {
     vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T04:00:00Z'))
     android.platform.mockReturnValue('android')
     const habit = makeHabit({ id: 'h1', name: '拉伸', daily_goal: 4, count: 0 })
     const server = setupServer({ habits: [habit] })
@@ -567,7 +574,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     const triggerBg = () => act(async () => android.listen.mock.calls.findLast(([n]) => n === 'appStateChange')![1]({ isActive: false }))
 
     // 1. Android back from Habits Cover -> Timeline flushes pending check-in immediately
-    await clickButton('Open menu')
     await clickButton('Habits')
     await clickButton('Check in 拉伸')
     expect(server.calls('PUT', '/logs/')).toHaveLength(0)
@@ -575,7 +581,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     expect(server.calls('PUT', '/logs/')).toHaveLength(1)
 
     // 2. Android back minimizing from Timeline flushes with keepalive: true
-    await clickButton('Open menu')
     await clickButton('Habits')
     await clickButton('Check in 拉伸')
     await act(async () => {
@@ -616,14 +621,15 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
-    expect(query('.hl-eyebrow')?.textContent).toBe('SAT · WEEK 52')
+    expect(query('.hl-title')?.textContent).toBe('December 26')
+    expect(query('.hl-subtitle')?.textContent).toBe('Saturday · 2026')
 
     // Cross midnight on server without any focus or SSE event
     server.setToday('2026-12-27')
     await act(async () => { vi.advanceTimersByTime(7000) })
-    expect(query('.hl-eyebrow')?.textContent).toBe('SUN · WEEK 52')
+    expect(query('.hl-title')?.textContent).toBe('December 27')
+    expect(query('.hl-subtitle')?.textContent).toBe('Sunday · 2026')
 
     // Now test pre-PUT server date check: server advances to 2026-12-28 before debounce commits
     await clickButton('Check in 早睡')
@@ -631,12 +637,14 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     server.setToday('2026-12-28')
     await act(async () => { vi.advanceTimersByTime(450) })
     expect(server.calls('PUT', '/logs/2026-12-27')).toHaveLength(0)
-    expect(query('.hl-eyebrow')?.textContent).toBe('MON · WEEK 53')
+    expect(query('.hl-title')?.textContent).toBe('December 28')
+    expect(query('.hl-subtitle')?.textContent).toBe('Monday · 2026')
     expect(query('.notice')?.textContent).toContain('Date updated')
   })
 
   it('preserves existing rest-day check-in counts from heatmap without masking them as 0', async () => {
     vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T04:00:00Z'))
     // Saturday (weekday 6) is a rest day for [1,3,5], yet server already has count=3 logged today
     const restHabit = makeHabit({
       id: 'h-rest',
@@ -653,7 +661,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
 
     // Cover shows 3/4 (not masked as 0 / 今日休息)
@@ -673,6 +680,7 @@ describe('Habits Cover v2 & Precision Ledger', () => {
 
   it('preserves long streaks beyond 14-day Cover and 365-day Detail windows on optimistic check-ins', async () => {
     vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T04:00:00Z'))
     const habit = makeHabit({ id: 'h-long', name: '每日写作', daily_goal: 1, count: 0 })
     const todayDate = parseDate(TODAY)
     const last13Logs = Array.from({ length: 13 }, (_, i) => ({
@@ -693,7 +701,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
 
     // Cover (14-day window): 30-day streak increments to 31 (NOT truncated to 14)
@@ -749,7 +756,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
     await clickButton('新习惯')
 
@@ -759,6 +765,7 @@ describe('Habits Cover v2 & Precision Ledger', () => {
 
   it('does not swallow subsequent external habit_logs SSE updates after a failed PUT', async () => {
     vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T04:00:00Z'))
     const habit = makeHabit({ id: 'h1', name: '冥想', daily_goal: 1, count: 0 })
     const server = setupServer({
       habits: [habit],
@@ -766,7 +773,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
 
     await clickButton('Check in 冥想')
@@ -781,6 +787,7 @@ describe('Habits Cover v2 & Precision Ledger', () => {
 
   it('does not synthesize a fake 1-day streak before first heatmap returns and rejects stale pre-PUT heatmap GET arriving late', async () => {
     vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T04:00:00Z'))
     const habit = makeHabit({ id: 'h-race', name: '每日阅读', daily_goal: 1, count: 0 })
     const todayDate = parseDate(TODAY)
     const last13Logs = Array.from({ length: 13 }, (_, i) => ({
@@ -798,7 +805,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
     expect(heatmapGates).toHaveLength(1)
 
@@ -857,7 +863,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
 
     // Case A: waiting on /api/context (no PUT in flight yet) -> user taps a 2nd time -> pagehide sends single keepalive PUT(2)
@@ -922,6 +927,7 @@ describe('Habits Cover v2 & Precision Ledger', () => {
 
   it('routes startup replay through the unified single-flight queue, preserves newer clicks during replay across crashes, and retries on backoff and online recovery', async () => {
     vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T04:00:00Z'))
     const storageKey = pendingHabitLogsStorageKey(window.location.origin, null, '')
     localStorage.setItem(storageKey, JSON.stringify({
       [`h-replay:${TODAY}`]: {
@@ -948,7 +954,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
 
     // Startup replay PUT(2) is in flight via the unified queue, and Cover overlays 2/5 instead of stale server 0
@@ -1059,19 +1064,20 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
-    expect(query('.hl-eyebrow')?.textContent).toBe('SAT · WEEK 52')
+    expect(query('.hl-title')?.textContent).toBe('December 26')
+    expect(query('.hl-subtitle')?.textContent).toBe('Saturday · 2026')
 
     // First midnight check fails with 503 -> must schedule backoff retry instead of stopping permanently
     failMidnightOnce = true
     server.setToday('2026-12-27')
     await act(async () => { vi.advanceTimersByTime(7000) })
-    expect(query('.hl-eyebrow')?.textContent).toBe('SAT · WEEK 52')
+    expect(query('.hl-title')?.textContent).toBe('December 26')
 
-    // Next backoff retry (+5s) succeeds and rolls Cover over to SUN · WEEK 52
+    // Next backoff retry (+5s) succeeds and rolls Cover over to December 27
     await act(async () => { vi.advanceTimersByTime(5000) })
-    expect(query('.hl-eyebrow')?.textContent).toBe('SUN · WEEK 52')
+    expect(query('.hl-title')?.textContent).toBe('December 27')
+    expect(query('.hl-subtitle')?.textContent).toBe('Sunday · 2026')
 
     // Away from midnight (12:00:00 Asia/Shanghai), repeated 400ms check-ins reuse fresh context (no extra /api/context per PUT)
     vi.setSystemTime(new Date('2026-12-27T04:00:00Z'))
@@ -1094,7 +1100,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     const server = setupServer({ habits })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
     expect(server.calls('GET', '/heatmap')).toHaveLength(6)
 
@@ -1150,7 +1155,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
 
     const heatmapsBefore = server.calls('GET', '/heatmap').length
@@ -1190,7 +1194,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
 
     // Timeline initial load succeeds completely (contextReady = true, store has 0 failed requests)
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
 
     // Heatmap hit 429 -> streak is not shown yet, and 1 failed heatmap request was made
@@ -1230,7 +1233,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
 
     // Tap once -> 400ms debounce fires -> enters checking_context waiting on /api/context
@@ -1295,7 +1297,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
 
     // Tap check-in (debounced 400ms — NOT flushed yet)
@@ -1334,7 +1335,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     })
 
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
 
     // Tap check-in -> 400ms debounce calls /api/context which fails with 503 (not 429)
@@ -1388,7 +1388,13 @@ describe('Habits Cover v2 & Precision Ledger', () => {
         }
         if (url.pathname === '/api/entries') return json([])
         if (url.pathname === '/api/badges') return json({ day: 0, week: 0, month: 0, year: 0 })
-        if (url.pathname.startsWith('/api/focus/')) return json(null)
+        if (url.pathname.startsWith('/api/focus/')) {
+        if (request.method === 'PUT') {
+          const body = JSON.parse(String(request.body)) as { content: string; base_version: number }
+          return json({ date: TODAY, content: body.content, version: body.base_version + 1, user_id: 'owner', updated_at: 0 })
+        }
+        return json(null)
+      }
         if (url.pathname === '/api/habits') {
           return json(isAlice ? [aliceHabit] : isBob ? [bobHabit] : [])
         }
@@ -1415,7 +1421,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
 
     installSharedFetch(false)
     await act(async () => root.render(<App />))
-    await clickButton('Open menu')
     await clickButton('Habits')
 
     // Alice taps check-in -> persists intent, then app unmounts before PUT settles
@@ -1521,7 +1526,13 @@ describe('Habits Cover v2 & Precision Ledger', () => {
       }
       if (url.pathname === '/api/entries') return json([])
       if (url.pathname === '/api/badges') return json({ day: 0, week: 0, month: 0, year: 0 })
-      if (url.pathname.startsWith('/api/focus/')) return json(null)
+      if (url.pathname.startsWith('/api/focus/')) {
+        if (request.method === 'PUT') {
+          const body = JSON.parse(String(request.body)) as { content: string; base_version: number }
+          return json({ date: TODAY, content: body.content, version: body.base_version + 1, user_id: 'owner', updated_at: 0 })
+        }
+        return json(null)
+      }
       if (url.pathname === '/api/habits') {
         return json(isAlice ? [aliceHabit] : isBob ? [bobHabit] : [])
       }
@@ -1557,14 +1568,12 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     expect(localStorage.getItem(legacyFocusDraftKey)).toBe(legacyFocusDraftPayload)
 
     // 2. Alice taps check-in in Habits (debounced, persisted under Alice's u:alice bucket)
-    await clickButton('Open menu')
     await clickButton('Habits')
     await clickButton('Check in Alice读书')
     const aliceUserKey = pendingHabitLogsStorageKey(sharedUrl, 'alice', tokenA)
     expect(localStorage.getItem(aliceUserKey)).toContain('"habitId":"h-alice"')
 
     // 3. Switch in-session via Settings UI from Alice to Bob on the SAME URL (no unmount!)
-    await clickButton('Open menu')
     await clickButton('Connection settings')
     await act(async () => setInputValue(query<HTMLInputElement>('input[type=password]')!, tokenB))
     await clickButton('Save connection')
@@ -1582,11 +1591,162 @@ describe('Habits Cover v2 & Precision Ledger', () => {
 
     // 4. Switch back in-session via Settings UI to Alice -> Alice's pending intent replays cleanly
     holdAlicePut = false
-    await clickButton('Open menu')
     await clickButton('Connection settings')
     await act(async () => setInputValue(query<HTMLInputElement>('input[type=password]')!, tokenA))
     await clickButton('Save connection')
     expect(putsByAuth.filter(p => p.auth === `Bearer ${tokenA}` && p.habitId === 'h-alice' && p.count === 1)).toHaveLength(1)
     expect(localStorage.getItem(aliceUserKey)).toBeNull()
+  })
+
+  it('shows today date and OVERVIEW dual cards on Habits Cover, opens HabitEditorModal from list-end + New habit in empty and populated states, and preserves HabitDetail sticky nav', async () => {
+    // 1. Empty state (0 habits): N=0 dim full ring + 0 days streak; + New habit is clearly clickable and opens HabitEditorModal
+    setupServer({ today: '2026-09-28', habits: [] })
+    await act(async () => root.render(<App />))
+    await clickButton('Habits')
+
+    expect(query('.hl-title')?.textContent).toBe('September 28')
+    expect(query('.hl-subtitle')?.textContent).toBe('Monday · 2026')
+    expect(query('.hl-counter')).toBeNull()
+    expect(query('.hl-today-ring')?.getAttribute('data-scheduled')).toBe('0')
+    expect(query('.hl-today-ring circle.hl-ring-track')).toBeTruthy()
+    expect(query('.hl-ring-dot')?.classList.contains('is-done')).toBe(false)
+    expect(query('.hl-streak-value')?.textContent).toBe('0days')
+    expect(query('.hl-add-btn')).toBeNull()
+    expect(query('.hl-new-habit-row')?.textContent?.trim()).toBe('New habit')
+
+    await clickButton('New habit')
+    expect(query('.hm-header-title')?.textContent).toBe('New habit')
+    await clickButton('Cancel')
+    expect(query('.hm-sheet')).toBeNull()
+
+    // 2. Populated state (N=1, completed=1): single full circle lit + center dot lit + 1 day singular; entering HabitDetail hides chromeless nav and keeps .hd-nav
+    const h1 = makeHabit({ id: 'h-pop', name: 'Reading', daily_goal: 1, count: 1 })
+    setupServer({ today: TODAY, habits: [h1] })
+    await act(async () => { root.unmount() })
+    root = createRoot(container)
+    await act(async () => root.render(<App />))
+    await clickButton('Habits')
+
+    expect(query('.hl-title')?.textContent).toBe('December 26')
+    expect(query('.hl-today-ring')?.getAttribute('data-scheduled')).toBe('1')
+    expect(query('.hl-today-ring')?.getAttribute('data-all-done')).toBe('true')
+    expect(query('.hl-today-ring circle.hl-ring-seg.is-done')).toBeTruthy()
+    expect(query('.hl-ring-dot')?.classList.contains('is-done')).toBe(true)
+    expect(query('.hl-streak-value')?.textContent).toBe('1day')
+    expect(query('.hl-list + .hl-new-habit-row')).toBeTruthy()
+
+    await clickButton('New habit')
+    expect(query('.hm-header-title')?.textContent).toBe('New habit')
+    await clickButton('Cancel')
+
+    await clickButton('Reading')
+    expect(query('.chromeless-nav')).toBeNull()
+    expect(query('.hd-nav')).toBeTruthy()
+    expect(query('.hd-nav-title')?.textContent).toBe('Reading')
+  })
+
+  it('renders OVERVIEW Today segmented ring for N=2/4/all-done and computes Perfect Day Streak across rest days without premature today reset', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T04:00:00Z'))
+    // TODAY = 2026-12-26 (Saturday, weekday 6)
+    // Mon-Fri scheduled (weekday 1-5), Thu 12-24 & Fri 12-25 both perfect, Wed 12-23 rest day (not scheduled!), Tue 12-22 perfect -> 3 perfect days before today!
+    // Today (Sat, weekday 6) has 2 scheduled habits (hA, hB): initially 0/2 done -> streak MUST remain 3 days (not reset to 0!)
+    const hA = makeHabit({ id: 'h-a', name: 'Read', daily_goal: 1, count: 0, repeat_days: '[2,4,5,6]' })
+    const hB = makeHabit({ id: 'h-b', name: 'Run', daily_goal: 1, count: 0, repeat_days: '[2,4,5,6]' })
+    const hPaused = makeHabit({ id: 'h-paused', name: 'Paused Habit', daily_goal: 1, count: 0, archived: 1, repeat_days: '[1,2,3,4,5,6,7]' })
+    setupServer({
+      today: TODAY,
+      habits: [hA, hB, hPaused],
+      heatmaps: {
+        'h-a': { logs: [{ date: '2026-12-22', count: 1 }, { date: '2026-12-24', count: 1 }, { date: '2026-12-25', count: 1 }], streak: 3 },
+        'h-b': { logs: [{ date: '2026-12-22', count: 1 }, { date: '2026-12-24', count: 1 }, { date: '2026-12-25', count: 1 }], streak: 3 },
+      },
+    })
+
+    await act(async () => root.render(<App />))
+    await clickButton('Habits')
+
+    // N = 2 segments, 0 lit, center dot unlit, streak = 3 days (skipping rest day Wed 12-23, ignoring paused habit, not reset by incomplete today)
+    expect(queryAll('.hl-today-ring path.hl-ring-seg')).toHaveLength(2)
+    expect(queryAll('.hl-today-ring path.hl-ring-seg.is-done')).toHaveLength(0)
+    expect(query('.hl-ring-dot')?.classList.contains('is-done')).toBe(false)
+    expect(query('.hl-streak-value')?.textContent).toBe('3days')
+
+    // Check in first habit -> 1/2 lit, center dot still unlit, streak still 3 days
+    await clickButton('Check in Read')
+    expect(queryAll('.hl-today-ring path.hl-ring-seg.is-done')).toHaveLength(1)
+    expect(query('.hl-ring-dot')?.classList.contains('is-done')).toBe(false)
+    expect(query('.hl-streak-value')?.textContent).toBe('3days')
+
+    // Check in second habit -> 2/2 all done -> center dot lights up AND streak increments to 4 days!
+    await clickButton('Check in Run')
+    expect(queryAll('.hl-today-ring path.hl-ring-seg.is-done')).toHaveLength(2)
+    expect(query('.hl-today-ring')?.getAttribute('data-all-done')).toBe('true')
+    expect(query('.hl-ring-dot')?.classList.contains('is-done')).toBe(true)
+    expect(query('.hl-streak-value')?.textContent).toBe('4days')
+
+    // N = 4 segments with 2 completed -> 4 butt-capped paths, 2 lit, center dot unlit
+    const fourHabits = [1, 2, 3, 4].map(i =>
+      makeHabit({ id: `h4-${i}`, name: `H${i}`, daily_goal: 1, count: i <= 2 ? 1 : 0, repeat_days: '[1,2,3,4,5,6,7]' }),
+    )
+    setupServer({ today: TODAY, habits: fourHabits })
+    await act(async () => { root.unmount() })
+    root = createRoot(container)
+    await act(async () => root.render(<App />))
+    await clickButton('Habits')
+
+    const paths = queryAll('.hl-today-ring path.hl-ring-seg')
+    expect(paths).toHaveLength(4)
+    expect(paths.every(p => p.getAttribute('stroke-linecap') === 'butt')).toBe(true)
+    expect(queryAll('.hl-today-ring path.hl-ring-seg.is-done')).toHaveLength(2)
+    expect(query('.hl-ring-dot')?.classList.contains('is-done')).toBe(false)
+    expect(query('.hl-streak-value')?.textContent).toBe('0days')
+  })
+
+  it('preserves Perfect Day Streak beyond the 14-day Cover heatmap window using priorStreakTail', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T04:00:00Z'))
+    const todayDate = parseDate(TODAY)
+    const last13Logs = Array.from({ length: 13 }, (_, i) => ({
+      date: dateKey(addDays(todayDate, -(13 - i))),
+      count: 1,
+    }))
+
+    // Single daily habit with 30-day streak (only 13 past logs returned in 14-day Cover window)
+    const dailyHabit = makeHabit({ id: 'h-30', name: 'Meditation', daily_goal: 1, count: 0, repeat_days: '[1,2,3,4,5,6,7]' })
+    setupServer({
+      today: TODAY,
+      habits: [dailyHabit],
+      onHeatmap: () => json({ logs: last13Logs, streak: 30 }),
+    })
+
+    await act(async () => root.render(<App />))
+    await clickButton('Habits')
+
+    // Before today check-in: 30 days (not truncated to 13)
+    expect(query('.hl-streak-value')?.textContent).toBe('30days')
+    // After today check-in: 31 days (not truncated to 14)
+    await clickButton('Check in Meditation')
+    expect(query('.hl-streak-value')?.textContent).toBe('31days')
+
+    // Multi-habit: daily habit (streak 30) + Mon/Wed/Fri habit (streak 10 -> 6 in 14d window + 4 prior tail)
+    // Walking backward from Fri 2026-12-25: 13 days in window (12-13..12-25) contain 6 M/W/F days;
+    // prior 4 M/W/F days are 12-11(F), 12-09(W), 12-07(M), 12-04(F); miss is 12-02(W) -> continuous perfect days 12-03..12-25 = 23 days!
+    const mwfHabit = makeHabit({ id: 'h-mwf', name: 'Gym', daily_goal: 1, count: 0, repeat_days: '[1,3,5]' })
+    const mwf13Logs = last13Logs.filter(l => [1, 3, 5].includes(parseDate(l.date).getDay() || 7))
+    setupServer({
+      today: TODAY,
+      habits: [makeHabit({ id: 'h-30', name: 'Meditation', daily_goal: 1, count: 0, repeat_days: '[1,2,3,4,5,6,7]' }), mwfHabit],
+      onHeatmap: id => (id === 'h-30' ? json({ logs: last13Logs, streak: 30 }) : json({ logs: mwf13Logs, streak: 10 })),
+    })
+    await act(async () => { root.unmount() })
+    root = createRoot(container)
+    await act(async () => root.render(<App />))
+    await clickButton('Habits')
+
+    expect(query('.hl-streak-value')?.textContent).toBe('23days')
+    // Today (Sat 2026-12-26) only Meditation is scheduled; completing it increments Perfect Day Streak to 24 days
+    await clickButton('Check in Meditation')
+    expect(query('.hl-streak-value')?.textContent).toBe('24days')
   })
 })

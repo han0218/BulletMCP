@@ -24,6 +24,13 @@ const query = <T extends HTMLElement>(selector: string) => container.querySelect
 const button = (name: string) => Array.from(container.querySelectorAll('button')).find(item =>
   !item.closest('[inert]') && (item.textContent === name || item.getAttribute('aria-label') === name))!
 const click = (name: string) => act(async () => { button(name).click() })
+const swipeDate = (direction: -1 | 1) => act(async () => {
+  const timeline = query('main[data-timeline]')
+  const startX = direction > 0 ? 180 : 30
+  const endX = direction > 0 ? 30 : 180
+  timeline.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, clientX: startX, isPrimary: true, bubbles: true, pointerType: 'touch', button: 0 }))
+  timeline.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, clientX: endX, isPrimary: true, bubbles: true, pointerType: 'touch', button: 0 }))
+})
 const shownDate = () => query('main h1').textContent
 const input = (element: HTMLInputElement | HTMLTextAreaElement, value: string) => {
   const prototype = element instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype
@@ -103,7 +110,6 @@ it('pauses a habit without losing it and restores it to Day', async () => {
   }})
   await act(async () => root.render(<App/>))
   for (const action of ['Pause habit','Resume habit']) {
-    await click('Open menu')
     await click('Habits')
     await click(action === 'Pause habit' ? 'Read' : 'ReadPaused')
     await click('Edit habit')
@@ -116,8 +122,7 @@ it('pauses a habit without losing it and restores it to Day', async () => {
       expect(query('.hl-paused-divider')).toBeNull()
       expect(button('Check in Read').disabled).toBe(false)
     }
-    await click('Open menu')
-    await click('Timeline')
+    await click('Journal')
     if (action === 'Pause habit') expect(query('.habits-strip')).toBeNull()
     else expect(query('.habits-strip').textContent).toContain('1 / 2')
   }
@@ -144,7 +149,6 @@ it('edits habits, cancels deletion and removes confirmed habits from both views'
   }})
   await act(async () => root.render(<App/>))
   expect(query('.habits-strip').textContent).toContain('Walk')
-  await click('Open menu')
   await click('Habits')
   await click('Walk')
   await click('Edit habit')
@@ -158,8 +162,7 @@ it('edits habits, cancels deletion and removes confirmed habits from both views'
   await click('Delete habit')
   await click('Delete')
   expect(query('.hl-row')).toBeNull()
-  await click('Open menu')
-  await click('Timeline')
+  await click('Journal')
   expect(query('.habits-strip')).toBeNull()
   // Self-echo from local edits/DELETE is suppressed; after the short echo window, a remote 'habits' event refreshes Timeline
   const habitsCallsBeforeEcho = server.requests('/api/habits').length
@@ -176,16 +179,14 @@ it('shares the stream across dates, scopes and Habits and resyncs today on foreg
   const server = serve()
   await act(async () => root.render(<App/>))
   expect(shownDate()).toBe('December 11')
-  await click('Previous')
+  await swipeDate(-1)
   await click('Month')
   await click('Day')
-  await click('Open menu')
   await click('Habits')
   const before = server.requests('/api/habits').length
   await server.emit('habit_logs')
   expect(server.requests('/api/habits').length).toBeGreaterThan(before)
-  await click('Open menu')
-  await click('Timeline')
+  await click('Journal')
   expect(shownDate()).toBe('December 10')
   server.setToday(nextDay)
   await act(async () => document.dispatchEvent(new Event('visibilitychange')))
@@ -234,32 +235,37 @@ it('ignores a different finger ending or cancelling a date swipe', async () => {
   expect(shownDate()).toBe('December 12')
 })
 
-it('debounces focus drafts, flushes on navigation and preserves new typing during a slow save', async () => {
+it('debounces focus drafts, autosaves after 700ms and preserves new typing during a slow save', async () => {
   vi.useFakeTimers()
-  let completeSave: ((response: Response) => void) | undefined
+  const pendingSaves: Array<(response: Response) => void> = []
   const focus = (content: string, version: number): DailyFocus => ({content,version,date:day,user_id:'owner',updated_at:0})
   const server = serve({route:(url,request) => {
-    if (url.pathname === `/api/focus/${day}` && request.method === 'PUT') return new Promise(resolve => {completeSave = resolve})
+    if (url.pathname === `/api/focus/${day}` && request.method === 'PUT') return new Promise(resolve => {pendingSaves.push(resolve)})
   }})
   await act(async () => root.render(<App/>))
   await act(async () => input(query('#focus'),'First edit'))
+  expect(container.textContent).not.toContain('Save focus')
   await act(async () => vi.advanceTimersByTime(349))
   expect(drafts('focus')).toHaveLength(0)
   await act(async () => vi.advanceTimersByTime(1))
   expect(drafts('focus')).toHaveLength(1)
-  await act(async () => input(query('#focus'),'Saved on navigation'))
-  await click('Next')
-  await click('Previous')
-  expect(query<HTMLTextAreaElement>('#focus').value).toBe('Saved on navigation')
+  expect(server.requests(`/api/focus/${day}`).filter(([, r]) => r?.method === 'PUT')).toHaveLength(0)
 
-  await click('Save focus')
+  await act(async () => input(query('#focus'),'Saved automatically'))
+  await act(async () => vi.advanceTimersByTime(699))
+  expect(server.requests(`/api/focus/${day}`).filter(([, r]) => r?.method === 'PUT')).toHaveLength(0)
+  await act(async () => vi.advanceTimersByTime(1))
+  expect(server.requests(`/api/focus/${day}`).filter(([, r]) => r?.method === 'PUT')).toHaveLength(1)
+
+  // New typing while save #1 is in flight is preserved and saved with base_version: 1
   await act(async () => input(query('#focus'),'New text while saving'))
-  await act(async () => completeSave!(json(focus('Saved on navigation',1))))
+  await act(async () => pendingSaves.shift()!(json(focus('Saved automatically',1))))
   expect(query<HTMLTextAreaElement>('#focus').value).toBe('New text while saving')
-  await click('Save focus')
-  const [, request] = server.requests(`/api/focus/${day}`).filter(([, request]) => request?.method === 'PUT').at(-1)!
-  expect(JSON.parse(request?.body as string)).toEqual({content:'New text while saving',base_version:1})
-  await act(async () => completeSave!(json(focus('New text while saving',2))))
+  await act(async () => vi.advanceTimersByTime(700))
+  const putRequests = server.requests(`/api/focus/${day}`).filter(([, request]) => request?.method === 'PUT')
+  expect(putRequests).toHaveLength(2)
+  expect(JSON.parse(putRequests.at(-1)![1]?.body as string)).toEqual({content:'New text while saving',base_version:1})
+  await act(async () => pendingSaves.shift()!(json(focus('New text while saving',2))))
   expect(drafts('focus')).toHaveLength(0)
   expect(query<HTMLTextAreaElement>('#focus').value).toBe('New text while saving')
 })
@@ -272,8 +278,8 @@ it('does not replace the visible day’s focus when a previous day’s save fini
   }})
   await act(async () => root.render(<App/>))
   await act(async () => input(query('#focus'),'Yesterday’s draft'))
-  await click('Save focus')
-  await click('Next')
+  await swipeDate(1)
+  expect(completeSave).toBeTypeOf('function')
   expect(query<HTMLTextAreaElement>('#focus').value).toBe('Next day focus')
   await act(async () => completeSave!(json({content:'Yesterday’s draft',version:1,date:day})))
   expect(query<HTMLTextAreaElement>('#focus').value).toBe('Next day focus')
@@ -358,13 +364,10 @@ it('handles Android back one layer at a time before minimizing', async () => {
   serve()
   await act(async () => root.render(<App/>))
   const back = () => act(async () => android.listen.mock.calls[0][1]())
-  await click('Open menu')
   await click('Habits')
-  await click('Open menu')
-  await back()
-  expect(query('.menu-open')).toBeNull()
   expect(query('.topbar')).toBeNull()
-  expect(query('.hl-title').textContent).toBe('Habits')
+  expect(query('.rail')).toBeNull()
+  expect(query('.hl-title').textContent).toBe('December 11')
   await back()
   expect(shownDate()).toBe('December 11')
   await click('New entry')
@@ -1000,7 +1003,7 @@ it('uses the task base date (e.g. 2027) for Move Forward Next day and supports W
   await act(async () => root.render(<App />))
   // Navigate to Year 2027 -> June (Month view) where 2027-06-15 task lives while real today stays 2026-12-11
   await click('Year')
-  await click('Next')
+  await swipeDate(1)
   await click('June')
   await swipeMigrate('f1')
 
@@ -1581,7 +1584,6 @@ it('skips in-app update checks and hides Android update controls on web', async 
   await act(async () => root.render(<App />))
   expect(server.requests('/api/app/update')).toHaveLength(0)
 
-  await click('Open menu')
   await click('Connection settings')
   expect(container.querySelector('.settings-update')).toBeNull()
 })
@@ -1680,7 +1682,6 @@ it('shows current version and manual check feedback in Connection settings on An
   await act(async () => { await Promise.resolve() })
   expect(container.querySelector('.update-modal')).toBeNull()
 
-  await click('Open menu')
   await click('Connection settings')
   expect(query('.settings-update').textContent).toContain('v1.3.0 (6)')
 
@@ -1836,8 +1837,8 @@ it('does not use setPointerCapture on touch timeline swipes and recovers first t
     expect(capture).not.toHaveBeenCalled()
     expect(shownDate()).toBe('December 12')
 
-    // 2. First tap on Previous arrow (no native click) works immediately
-    await tapNoClick(button('Previous'), 2)
+    // 2. First tap on Today return pill (no native click) works immediately
+    await tapNoClick(button('Today'), 2)
     expect(shownDate()).toBe('December 11')
 
     // 3. Swipe again, then first tap on bottom nav "Week" (no native click) works immediately
@@ -1867,15 +1868,15 @@ it('debounces rapid consecutive date navigation and reuses short-TTL view cache 
   const initialEntriesRequests = server.requests('/api/entries').length
   expect(initialEntriesRequests).toBeGreaterThanOrEqual(1)
 
-  // First click fetches immediately (December 12)
-  await click('Next')
+  // First swipe fetches immediately (December 12)
+  await swipeDate(1)
   expect(server.requests('/api/entries').length).toBe(initialEntriesRequests + 1)
 
-  // Rapid consecutive clicks within 250ms debounce intermediate day (December 13 skipped!)
+  // Rapid consecutive swipes within 250ms debounce intermediate day (December 13 skipped!)
   await act(async () => { vi.advanceTimersByTime(60) })
-  await click('Next') // December 13
+  await swipeDate(1) // December 13
   await act(async () => { vi.advanceTimersByTime(60) })
-  await click('Next') // December 14
+  await swipeDate(1) // December 14
   expect(server.requests('/api/entries').length).toBe(initialEntriesRequests + 1)
 
   // After 180ms pause, only December 14 is fetched
@@ -1884,14 +1885,14 @@ it('debounces rapid consecutive date navigation and reuses short-TTL view cache 
   expect(new URL(server.requests('/api/entries').at(-1)![0]).searchParams.get('scope_key')).toBe('2026-12-14')
   expect(query<HTMLTextAreaElement>('#focus').value).toBe('Day 14')
 
-  // Clicking back to cached December 12 reuses cache without re-fetching 2026-12-12
+  // Swiping back to cached December 12 reuses cache without re-fetching 2026-12-12
   const day12RequestsBefore = server.requests('/api/entries')
     .filter(([url]) => new URL(url).searchParams.get('scope_key') === '2026-12-12').length
   expect(day12RequestsBefore).toBe(1)
   await act(async () => { vi.advanceTimersByTime(300) })
-  await click('Previous') // December 13
+  await swipeDate(-1) // December 13
   await act(async () => { vi.advanceTimersByTime(60) })
-  await click('Previous') // December 12 (cached!)
+  await swipeDate(-1) // December 12 (cached!)
   expect(query<HTMLTextAreaElement>('#focus').value).toBe('Day 12')
   const day12RequestsAfter = server.requests('/api/entries')
     .filter(([url]) => new URL(url).searchParams.get('scope_key') === '2026-12-12').length
@@ -2317,4 +2318,357 @@ it('does not refetch entry detail after local autosave bumps version, syncs conc
   await server.emit('entries')
   expect(entriesGets).toBe(entriesBeforeEdit + 3)
   expect(detailGets).toBe(2)
+})
+
+it('uses chromeless Journal / Habits italic toggle with no drawer and opens Connection settings from sync indicator in online, offline, and error states', async () => {
+  let failAuth = false
+  let holdEvents = false
+  serve({
+    route: (url) => {
+      if (url.pathname === '/api/events') {
+        if (failAuth) return json({}, 401)
+        if (holdEvents) return new Promise(() => {})
+      }
+      return undefined
+    },
+  })
+
+  await act(async () => root.render(<App />))
+
+  // No drawer, no hamburger, no legacy topbar
+  expect(query('.topbar')).toBeNull()
+  expect(query('.rail')).toBeNull()
+  expect(button('Open menu')).toBeUndefined()
+
+  // Chromeless top nav has Journal (active) and Habits (inactive) direct buttons
+  const journalTab = button('Journal')
+  const habitsTab = button('Habits')
+  expect(journalTab.classList.contains('chromeless-tab')).toBe(true)
+  expect(journalTab.classList.contains('is-active')).toBe(true)
+  expect(journalTab.getAttribute('aria-current')).toBe('page')
+  expect(habitsTab.classList.contains('is-active')).toBe(false)
+  expect(query('.chromeless-sep')?.textContent).toBe('/')
+
+  // Journal masthead displays date title + subtitle below it, with no < > arrow buttons
+  expect(shownDate()).toBe('December 11')
+  expect(query('.date-nav .masthead-subtitle')?.textContent).toBe('Friday · 2026')
+  expect(button('Previous')).toBeUndefined()
+  expect(button('Next')).toBeUndefined()
+  expect(button('Today')).toBeUndefined()
+
+  // Swiping away from today reveals Today return button and tapping it returns to today
+  await swipeDate(1)
+  expect(shownDate()).toBe('December 12')
+  expect(button('Today')).toBeTruthy()
+  await click('Today')
+  expect(shownDate()).toBe('December 11')
+  expect(button('Today')).toBeUndefined()
+
+  // Online sync button on Journal opens Connection settings
+  const syncBtn = button('Connection settings')
+  expect(syncBtn.textContent).toContain('Synced')
+  await click('Connection settings')
+  expect(query('.modal h2')?.textContent).toBe('Connection')
+  await click('Close')
+  expect(query('.modal')).toBeNull()
+
+  // Direct single-click switch to Habits Cover (no drawer)
+  await click('Habits')
+  expect(button('Habits').classList.contains('is-active')).toBe(true)
+  expect(button('Habits').getAttribute('aria-current')).toBe('page')
+  expect(button('Journal').classList.contains('is-active')).toBe(false)
+  expect(query('.hl-title')?.textContent).toBe('December 11')
+  expect(query('.hl-subtitle')?.textContent).toBe('Friday · 2026')
+  expect(query('.hl-add-btn')).toBeNull()
+
+  // Sync button on Habits Cover opens Connection settings and closing keeps Habits active
+  expect(button('Connection settings').textContent).toContain('Synced')
+  await click('Connection settings')
+  expect(query('.modal h2')?.textContent).toBe('Connection')
+  await click('Close')
+  expect(query('.modal')).toBeNull()
+  expect(button('Habits').classList.contains('is-active')).toBe(true)
+
+  // Offline / connecting state: sync button stays clickable on both pages
+  holdEvents = true
+  await click('Connection settings')
+  await act(async () => input(query('input[type=url]'), 'http://offline.example'))
+  await click('Save connection')
+  expect(button('Connection settings').textContent).toContain('Connecting')
+  await click('Connection settings')
+  expect(query('.modal h2')?.textContent).toBe('Connection')
+  await click('Close')
+
+  await click('Journal')
+  expect(button('Connection settings').textContent).toContain('Connecting')
+  await click('Connection settings')
+  expect(query('.modal h2')?.textContent).toBe('Connection')
+
+  // Auth error state: sync button shows Token required and opens Connection settings
+  holdEvents = false
+  failAuth = true
+  await act(async () => input(query('input[type=url]'), 'http://authfail.example'))
+  await click('Save connection')
+  expect(button('Connection settings').textContent).toContain('Token required')
+  await click('Connection settings')
+  expect(query('.modal h2')?.textContent).toBe('Connection')
+})
+
+it('switches between Obsidian, Forest, and Graphite single-row dark themes in Settings, persists to localStorage, and restores on remount', async () => {
+  serve()
+  let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
+  const createdMeta = !meta
+  if (!meta) {
+    meta = document.createElement('meta')
+    meta.name = 'theme-color'
+    meta.content = '#141311'
+    document.head.append(meta)
+  }
+
+  try {
+    await act(async () => root.render(<App />))
+
+    // Default theme is Warm Obsidian (#141311)
+    expect(document.documentElement.dataset.theme).toBe('warm-obsidian')
+    expect(document.documentElement.style.getPropertyValue('--app-bg')).toBe('#141311')
+    expect(meta.getAttribute('content')).toBe('#141311')
+
+    await click('Connection settings')
+    expect(query('.settings-theme-row')).toBeTruthy()
+    expect(query('.theme-swatch')).toBeNull()
+    expect(button('Obsidian').getAttribute('aria-checked')).toBe('true')
+    expect(button('Forest').getAttribute('aria-checked')).toBe('false')
+    expect(button('Graphite').getAttribute('aria-checked')).toBe('false')
+
+    // Switch to Forest (#111614)
+    await click('Forest')
+    expect(document.documentElement.dataset.theme).toBe('forest')
+    expect(document.documentElement.style.getPropertyValue('--app-bg')).toBe('#111614')
+    expect(meta.getAttribute('content')).toBe('#111614')
+    expect(stored.get('bullet.theme')).toBe('forest')
+    expect(button('Forest').getAttribute('aria-checked')).toBe('true')
+
+    // Switch to Graphite (#191919)
+    await click('Graphite')
+    expect(document.documentElement.dataset.theme).toBe('graphite')
+    expect(document.documentElement.style.getPropertyValue('--app-bg')).toBe('#191919')
+    expect(meta.getAttribute('content')).toBe('#191919')
+    expect(stored.get('bullet.theme')).toBe('graphite')
+    expect(button('Graphite').getAttribute('aria-checked')).toBe('true')
+
+    // Remount App -> restores persisted Graphite theme
+    await act(async () => { root.unmount() })
+    document.documentElement.removeAttribute('data-theme')
+    document.documentElement.style.removeProperty('--app-bg')
+    root = createRoot(container)
+    await act(async () => root.render(<App />))
+
+    expect(document.documentElement.dataset.theme).toBe('graphite')
+    expect(document.documentElement.style.getPropertyValue('--app-bg')).toBe('#191919')
+    expect(meta.getAttribute('content')).toBe('#191919')
+  } finally {
+    if (createdMeta) meta.remove()
+  }
+})
+
+it('autosaves focus on blur, skips redundant requests when unchanged, defers during IME composition, and flushes before navigation', async () => {
+  vi.useFakeTimers()
+  let version = 1
+  let storedFocus = 'Initial focus'
+  const server = serve({
+    route: (url, request) => {
+      if (url.pathname === `/api/focus/${day}` && (!request.method || request.method === 'GET')) {
+        return json({ content: storedFocus, version, date: day, user_id: 'owner', updated_at: 0 })
+      }
+      if (url.pathname === `/api/focus/${day}` && request.method === 'PUT') {
+        const body = JSON.parse(request.body as string) as { content: string; base_version: number }
+        version += 1
+        storedFocus = body.content
+        return json({ content: storedFocus, version, date: day, user_id: 'owner', updated_at: 0 })
+      }
+    },
+  })
+  const focusPuts = () => server.requests(`/api/focus/${day}`).filter(([, r]) => r?.method === 'PUT')
+
+  await act(async () => root.render(<App />))
+  const textarea = () => query<HTMLTextAreaElement>('#focus')
+  expect(textarea().value).toBe('Initial focus')
+  expect(container.textContent).not.toContain('Save focus')
+
+  // 1. Unchanged content does not send a PUT on blur or after editing back to saved value
+  await act(async () => {
+    textarea().focus()
+    textarea().blur()
+  })
+  expect(focusPuts()).toHaveLength(0)
+
+  await act(async () => {
+    textarea().focus()
+    input(textarea(), 'Temporary')
+    input(textarea(), 'Initial focus')
+  })
+  await act(async () => vi.advanceTimersByTime(1000))
+  expect(focusPuts()).toHaveLength(0)
+
+  // 2. Blur immediately saves dirty content and clears debounce timer (no double PUT)
+  await act(async () => {
+    textarea().focus()
+    input(textarea(), 'Saved on blur')
+    textarea().blur()
+  })
+  expect(focusPuts()).toHaveLength(1)
+  expect(JSON.parse(focusPuts().at(-1)![1]?.body as string)).toEqual({ content: 'Saved on blur', base_version: 1 })
+  await act(async () => vi.advanceTimersByTime(1000))
+  expect(focusPuts()).toHaveLength(1)
+
+  // 3. IME composition does not save while composing, then autosaves 700ms after compositionEnd
+  await act(async () => {
+    textarea().focus()
+    textarea().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+    input(textarea(), 'zhuan zhu')
+  })
+  await act(async () => vi.advanceTimersByTime(1500))
+  expect(focusPuts()).toHaveLength(1)
+
+  await act(async () => {
+    input(textarea(), '专注')
+    textarea().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }))
+  })
+  await act(async () => vi.advanceTimersByTime(699))
+  expect(focusPuts()).toHaveLength(1)
+  await act(async () => vi.advanceTimersByTime(1))
+  expect(focusPuts()).toHaveLength(2)
+  expect(JSON.parse(focusPuts().at(-1)![1]?.body as string)).toEqual({ content: '专注', base_version: 2 })
+
+  // 4. Switching date immediately flushes pending focus before leaving
+  await act(async () => {
+    textarea().focus()
+    input(textarea(), 'Flush before date switch')
+  })
+  expect(focusPuts()).toHaveLength(2)
+  await swipeDate(1)
+  expect(focusPuts()).toHaveLength(3)
+  expect(JSON.parse(focusPuts().at(-1)![1]?.body as string)).toEqual({ content: 'Flush before date switch', base_version: 3 })
+})
+
+it('renders the FAB with a centered 20x20 rounded-cap SVG plus icon', async () => {
+  serve()
+  await act(async () => root.render(<App />))
+  const fab = query<HTMLButtonElement>('.add-button')
+  expect(fab.getAttribute('aria-label')).toBe('New entry')
+  const svg = fab.querySelector('svg')!
+  expect(svg).toBeTruthy()
+  expect(svg.getAttribute('width')).toBe('20')
+  expect(svg.getAttribute('height')).toBe('20')
+  expect(svg.getAttribute('viewBox')).toBe('0 0 20 20')
+  expect(svg.getAttribute('stroke')).toBe('currentColor')
+  expect(svg.getAttribute('stroke-width')).toBe('2')
+  expect(svg.getAttribute('stroke-linecap')).toBe('round')
+  const lines = Array.from(svg.querySelectorAll('line'))
+  expect(lines).toHaveLength(2)
+  expect([lines[0].getAttribute('x1'), lines[0].getAttribute('y1'), lines[0].getAttribute('x2'), lines[0].getAttribute('y2')]).toEqual(['4', '10', '16', '10'])
+  expect([lines[1].getAttribute('x1'), lines[1].getAttribute('y1'), lines[1].getAttribute('x2'), lines[1].getAttribute('y2')]).toEqual(['10', '4', '10', '16'])
+})
+
+it('preserves reverting focus back to baseline during an in-flight slow save when blurred', async () => {
+  vi.useFakeTimers()
+  const pendingSaves: Array<(response: Response) => void> = []
+  const server = serve({
+    route: (url, request) => {
+      if (url.pathname === `/api/focus/${day}` && (!request.method || request.method === 'GET')) {
+        return json({ content: 'A', version: 1, date: day, user_id: 'owner', updated_at: 0 })
+      }
+      if (url.pathname === `/api/focus/${day}` && request.method === 'PUT') {
+        return new Promise(resolve => { pendingSaves.push(resolve) })
+      }
+    },
+  })
+  const focusPuts = () => server.requests(`/api/focus/${day}`).filter(([, r]) => r?.method === 'PUT')
+
+  await act(async () => root.render(<App />))
+  const textarea = () => query<HTMLTextAreaElement>('#focus')
+  expect(textarea().value).toBe('A')
+
+  // Edit A -> B and let 700ms autosave start (PUT #1 in flight)
+  await act(async () => {
+    textarea().focus()
+    input(textarea(), 'B')
+  })
+  await act(async () => vi.advanceTimersByTime(700))
+  expect(focusPuts()).toHaveLength(1)
+  expect(JSON.parse(focusPuts()[0][1]?.body as string)).toEqual({ content: 'B', base_version: 1 })
+
+  // Before PUT #1 returns, user reverts back to 'A' and blurs immediately
+  await act(async () => {
+    input(textarea(), 'A')
+    textarea().blur()
+  })
+  expect(textarea().value).toBe('A')
+
+  // PUT #1 ('B') resolves -> must NOT lose 'A'; immediately sends PUT #2 ('A', base_version: 2)
+  await act(async () => pendingSaves.shift()!(json({ content: 'B', version: 2, date: day, user_id: 'owner', updated_at: 0 })))
+  expect(focusPuts()).toHaveLength(2)
+  expect(JSON.parse(focusPuts()[1][1]?.body as string)).toEqual({ content: 'A', base_version: 2 })
+
+  // PUT #2 ('A') resolves -> final state is 'A' and draft is cleared
+  await act(async () => pendingSaves.shift()!(json({ content: 'A', version: 3, date: day, user_id: 'owner', updated_at: 0 })))
+  expect(textarea().value).toBe('A')
+  expect(drafts('focus')).toHaveLength(0)
+})
+
+it('recovers failed or persisted focus drafts on restart and offers inline Retry on save failure', async () => {
+  vi.useFakeTimers()
+  let failPut = true
+  let version = 1
+  let storedFocus = 'Server original'
+  const server = serve({
+    route: (url, request) => {
+      if (url.pathname === `/api/focus/${day}` && (!request.method || request.method === 'GET')) {
+        return json({ content: storedFocus, version, date: day, user_id: 'owner', updated_at: 0 })
+      }
+      if (url.pathname === `/api/focus/${day}` && request.method === 'PUT') {
+        if (failPut) return json({ error: 'Offline' }, 503)
+        const body = JSON.parse(request.body as string) as { content: string; base_version: number }
+        version += 1
+        storedFocus = body.content
+        return json({ content: storedFocus, version, date: day, user_id: 'owner', updated_at: 0 })
+      }
+    },
+  })
+  const focusPuts = () => server.requests(`/api/focus/${day}`).filter(([, r]) => r?.method === 'PUT')
+
+  await act(async () => root.render(<App />))
+  await act(async () => input(query('#focus'), 'Offline draft'))
+  await act(async () => vi.advanceTimersByTime(700))
+
+  // First autosave fails -> alert with Retry button shown, draft remains in localStorage
+  expect(focusPuts()).toHaveLength(1)
+  expect(query('.focus-card [role=alert]')?.textContent).toContain('Unable to save daily focus')
+  expect(button('Retry')).toBeTruthy()
+  expect(drafts('focus')).toHaveLength(1)
+
+  // Simulate app restart: app closes while still offline, then reopens once server is reachable
+  await act(async () => { root.unmount() })
+  failPut = false
+  root = createRoot(container)
+  await act(async () => root.render(<App />))
+
+  expect(query<HTMLTextAreaElement>('#focus').value).toBe('Offline draft')
+  const putsBeforeRetry = focusPuts().length
+  await act(async () => vi.advanceTimersByTime(700))
+  expect(focusPuts().length).toBe(putsBeforeRetry + 1)
+  expect(JSON.parse(focusPuts().at(-1)![1]?.body as string)).toEqual({ content: 'Offline draft', base_version: 1 })
+  expect(drafts('focus')).toHaveLength(0)
+  expect(storedFocus).toBe('Offline draft')
+
+  // Explicit Retry button recovers immediately after a transient failure
+  failPut = true
+  await act(async () => input(query('#focus'), 'Needs manual retry'))
+  await act(async () => vi.advanceTimersByTime(700))
+  expect(query('.focus-card [role=alert]')).toBeTruthy()
+  failPut = false
+  await click('Retry')
+  expect(storedFocus).toBe('Needs manual retry')
+  expect(drafts('focus')).toHaveLength(0)
+  expect(container.querySelector('.focus-card [role=alert]')).toBeNull()
 })

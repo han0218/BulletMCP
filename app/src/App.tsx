@@ -1,5 +1,5 @@
 import { useTimelineSwipe } from './useTimelineSwipe'
-import { Menu, ChevronLeft, ChevronRight, Plus, X, BookOpen, ChartNoAxesColumn, Settings2, CalendarDays, CalendarRange, Calendar, LayoutGrid, Sparkle } from 'lucide-react'
+import { Plus, X, CalendarDays, CalendarRange, Calendar, LayoutGrid, Sparkle } from 'lucide-react'
 import {MiniCalendar, Mark, Ring} from './JournalUI'
 import { App as NativeApp } from '@capacitor/app'
 import { Capacitor } from '@capacitor/core'
@@ -10,6 +10,7 @@ import { ApiError } from './lib/storage'
 import type { Api } from './lib/storage'
 import { shortSha256Hex } from './lib/hash'
 import { addDays, dateKey, dateKeyInTimeZone, keyFor, parseDate, weekDays } from './lib/date'
+import { applyTheme, loadTheme, saveTheme, THEMES, type ThemeId } from './lib/theme'
 import type { Connection, DailyFocus, Entry, EntryType, Habit, Heatmap, Scope } from './lib/types'
 import { EntryList } from './EntryList'
 import { DeleteCascadeModal, MoveForwardModal, ReassignConfirmModal } from './MoveForwardModal'
@@ -204,7 +205,15 @@ export default function App() {
   const [page, setPage] = useState<'timeline'|'habits'>('timeline')
   const pageRef = useRef(page)
   pageRef.current = page
-  const [drawer, setDrawer] = useState(false)
+  const [theme, setTheme] = useState<ThemeId>(() => loadTheme())
+  useEffect(() => {
+    applyTheme(theme)
+  }, [theme])
+  const handleSelectTheme = (next: ThemeId) => {
+    setTheme(next)
+    saveTheme(next)
+    applyTheme(next)
+  }
   const [settings, setSettings] = useState(!journal.connection)
   const handleBack = useEffectEvent(() => {
     if (drag.cancel()) return
@@ -212,8 +221,7 @@ export default function App() {
     const close = Array.from(document.querySelectorAll<HTMLButtonElement>('.modal-close, [data-modal-close]')).at(-1)
     if (close) {
       close.click()
-    } else if (drawer) setDrawer(false)
-    else if (page === 'habits' && selectedHabitId) {
+    } else if (page === 'habits' && selectedHabitId) {
       flushAllPendingHabitLogs()
       setSelectedHabitId(null)
     } else if (page !== 'timeline') {
@@ -1323,22 +1331,61 @@ export default function App() {
     journal.setDate(next)
   }
   const swipe = useTimelineSwipe(
-    page === 'timeline' && !drag.preview && !drawer && !settings && !newEntry && !detail && !migrate && !reassignConfirm && !deleteConfirm && !habitEditor && !updateModalOpen,
+    page === 'timeline' && !drag.preview && !settings && !newEntry && !detail && !migrate && !reassignConfirm && !deleteConfirm && !habitEditor && !updateModalOpen,
     scope, date, direction => {
       setOpenSwipe(null)
       moveDate(direction)
     },
   )
   const selectedHabit = selectedHabitId ? allHabits.find(h => h.id === selectedHabitId) ?? null : null
+  const showChromelessNav = page === 'timeline' || !selectedHabit
+  const syncLabel = journal.authError ? 'Token required' : journal.connected ? 'Synced' : 'Connecting'
   const groups: {key:string,label:string,day?:Date}[] = scope === 'week' ? weekDays(date).map(day => ({key:dateKey(day),label:shortDate(day),day})) : scope === 'month' ? Array.from({length:new Date(date.getFullYear(),date.getMonth()+1,0).getDate()},(_,i) => { const day = new Date(date.getFullYear(),date.getMonth(),i+1,12); return {key:dateKey(day),label:shortDate(day),day} }) : scope === 'year' ? Array.from({length:12},(_,i) => ({key:`${date.getFullYear()}-${String(i+1).padStart(2,'0')}`,label:new Date(date.getFullYear(),i,1).toLocaleDateString('en-US',{month:'long'})})) : []
-  return <div className={`app-shell${drawer ? ' menu-open' : ''}${page === 'habits' ? ' is-habits' : ''}`} ref={drag.surfaceRef}>
-    {page !== 'habits' && <header className="topbar"><button className="icon-button" onClick={() => setDrawer(true)} aria-label="Open menu"><Menu/></button><div><div className="eyebrow">My space</div><strong>Journal</strong></div><div className="connection-state"><span className={journal.connected ? 'dot online' : 'dot'} />{journal.authError ? 'Token required' : journal.connected ? 'Synced' : 'Connecting'}</div></header>}
-    {drawer && <div className="overlay shade" onClick={()=>setDrawer(false)}/>}
-    <aside className="rail">
-    <div className="brand"><i>b<Sparkle size={13} fill="currentColor"/></i>Journal<button aria-label="Close menu" onClick={()=>setDrawer(false)}><X/></button></div>
-    <nav className="pages">{(['timeline','habits'] as const).map(item => <button key={item} className={page===item?'active':''} onClick={()=>{if (item !== 'habits') { flushAllPendingHabitLogs(); setSelectedHabitId(null) } setPage(item);setDrawer(false)}}>{item==='timeline'?<BookOpen/>:<ChartNoAxesColumn/>}{title(item)}</button>)}</nav>
-    <div className="rail-footer"><button onClick={()=>{setSettings(true);setDrawer(false)}}><Settings2/>Connection settings</button><div className="connection-state"><span className={journal.connected ? 'dot online' : 'dot'} />{journal.authError ? 'Token required' : journal.connected ? 'Synced' : 'Connecting'}</div></div>
-    </aside>
+  return <div className={`app-shell${page === 'habits' ? ' is-habits' : ''}`} ref={drag.surfaceRef}>
+    {showChromelessNav && (
+      <header className="chromeless-nav">
+        <div className="chromeless-nav-inner">
+          <nav className="chromeless-tabs" aria-label="Views">
+            <button
+              type="button"
+              className={`chromeless-tab${page === 'timeline' ? ' is-active' : ''}`}
+              aria-current={page === 'timeline' ? 'page' : undefined}
+              onClick={() => {
+                if (page !== 'timeline') {
+                  flushAllPendingHabitLogs()
+                  setSelectedHabitId(null)
+                  setPage('timeline')
+                }
+              }}
+            >
+              Journal
+            </button>
+            <span className="chromeless-sep" aria-hidden="true">/</span>
+            <button
+              type="button"
+              className={`chromeless-tab${page === 'habits' ? ' is-active' : ''}`}
+              aria-current={page === 'habits' ? 'page' : undefined}
+              onClick={() => {
+                if (page !== 'habits') {
+                  setPage('habits')
+                }
+              }}
+            >
+              Habits
+            </button>
+          </nav>
+          <button
+            type="button"
+            className="connection-state chromeless-sync-btn"
+            aria-label="Connection settings"
+            onClick={() => setSettings(true)}
+          >
+            <span className={journal.connected ? 'dot online' : 'dot'} aria-hidden="true" />
+            <span>{syncLabel}</span>
+          </button>
+        </div>
+      </header>
+    )}
     {page==='timeline' && <nav className="bottom-nav">{scopes.map(item => <button className={scope === item ? 'active' : ''} aria-current={scope === item ? 'true' : undefined} data-drop-capsule data-drop-scope={item} data-drop-key={keyFor(item,date)} key={item} onClick={() => {journal.setScope(item);setOpenSwipe(null)}}>{({day:<CalendarDays/>,week:<CalendarRange/>,month:<Calendar/>,year:<LayoutGrid/>})[item]}{title(item)}{journal.badges[item] > 0 && <span>{journal.badges[item]}</span>}</button>)}</nav>}
     {journal.authError ? (
       <div className="notice" role="alert"><span>The server rejected the API token. Update it in Settings.</span><button type="button" onClick={() => {clearFailure();setSettings(true)}}>Settings</button></div>
@@ -1348,7 +1395,14 @@ export default function App() {
       <div className="notice is-transient" role="alert"><span>{failure.text}</span><button type="button" className="notice-dismiss" aria-label="Dismiss" onClick={clearFailure}><X size={15}/></button></div>
     )}
     {page === 'timeline' ? <main className={`content ${scope}-view ${scope === 'month' ? 'month-log' : ''}`} data-timeline {...swipe}>
-      <div className="date-nav"><button onClick={() => moveDate(-1)} aria-label="Previous"><ChevronLeft/></button><div><p className="eyebrow">{scope==='day'?date.toLocaleDateString('en-US',{weekday:'long'})+' · '+date.getFullYear():title(scope)+' log'}</p><h1>{scope === 'day' ? date.toLocaleDateString('en-US',{month:'long',day:'numeric'}) : scope === 'week' ? `${shortDate(weekDays(date)[0])} – ${shortDate(weekDays(date)[6])}` : scope === 'month' ? date.toLocaleDateString('en-US',{month:'long',year:'numeric'}) : date.getFullYear()}</h1></div><button onClick={() => moveDate(1)} aria-label="Next"><ChevronRight/></button>{dateKey(date) !== today() && <button className="today-button" onClick={() => journal.setDate(parseDate(today()))}>Today</button>}</div>
+      <section className="date-nav">
+        <div className="date-nav-row">
+          <h1>{scope === 'day' ? date.toLocaleDateString('en-US',{month:'long',day:'numeric'}) : scope === 'week' ? `${shortDate(weekDays(date)[0])} – ${shortDate(weekDays(date)[6])}` : scope === 'month' ? date.toLocaleDateString('en-US',{month:'long',year:'numeric'}) : date.getFullYear()}</h1>
+          {dateKey(date) !== today() && <button type="button" className="today-button" onClick={() => journal.setDate(parseDate(today()))}>Today</button>}
+        </div>
+        <p className="masthead-subtitle">{scope==='day'?date.toLocaleDateString('en-US',{weekday:'long'})+' · '+date.getFullYear():title(scope)+' log'}</p>
+        <div className="masthead-rule" aria-hidden="true" />
+      </section>
       {scope==='day' && <MiniCalendar date={date} today={today()} select={journal.setDate}/> }
       {scope === 'day' && habits.length > 0 && <section className="habits-strip"><div className="section-label">Habits</div><div className="habit-pills">{habits.map(habit => {
         const queued = habitLogQueueRef.current.get(`${habit.id}:${dateKey(date)}`)
@@ -1421,6 +1475,11 @@ export default function App() {
         <HabitsCover
           habits={allHabits}
           heatmaps={heatmaps}
+          heatmapMeta={Object.fromEntries(
+            Object.entries(heatmapRecords)
+              .filter(([, rec]) => rec.windowDays > 0 && rec.windowEnd === today())
+              .map(([id, rec]) => [id, { windowStart: rec.windowStart, priorStreakTail: rec.priorStreakTail }]),
+          )}
           today={today()}
           isHabitTodayReady={habit => {
             if (!journal.contextReady) return false
@@ -1428,7 +1487,6 @@ export default function App() {
             const rec = heatmapRecords[habit.id]
             return !!rec && rec.windowDays > 0 && rec.windowEnd === today()
           }}
-          onOpenMenu={() => setDrawer(true)}
           onCreateHabit={() => setHabitEditor('new')}
           onSelectHabit={habit => setSelectedHabitId(habit.id)}
           onCheckInToday={habit => checkHabit(habit, today(), { isTodayAction: true })}
@@ -1436,7 +1494,7 @@ export default function App() {
         />
       )}
     </main>}
-    {page === 'timeline' && <button className="add-button" onClick={() => setNewEntry(true)} aria-label="New entry"><Plus/></button>}
+    {page === 'timeline' && <button type="button" className="add-button" onClick={() => setNewEntry(true)} aria-label="New entry"><svg width="20" height="20" viewBox="0 0 20 20" stroke="currentColor" strokeWidth={2} strokeLinecap="round" fill="none" aria-hidden="true" style={{display:'block'}}><line x1="4" y1="10" x2="16" y2="10" /><line x1="10" y1="4" x2="10" y2="16" /></svg></button>}
     {drag.preview && <div ref={drag.previewRef} className="drag-preview" aria-hidden="true" style={{width:drag.preview.width,transform:drag.preview.position}}>
       <span className="entry-mark"><Mark entry={drag.preview.entry}/></span>
       <span className="drag-preview-title">{drag.preview.entry.title}</span>
@@ -1452,13 +1510,15 @@ export default function App() {
     {settings && <Settings
       initial={journal.connection}
       api={api}
+      theme={theme}
+      onSelectTheme={handleSelectTheme}
       appVersion={localAppVersion}
       onVersionLoaded={setLocalAppVersion}
       onUpdateAvailable={update => {
         setAvailableUpdate(update)
         setUpdateModalOpen(true)
       }}
-      onClose={() => {setSettings(false);setPage('timeline')}}
+      onClose={() => setSettings(false)}
       onSave={value => {
         checkedUpdateConnectionRef.current = null
         journal.connect(value)
@@ -1668,6 +1728,8 @@ type ManualCheckState =
 function Settings({
   initial,
   api,
+  theme,
+  onSelectTheme,
   appVersion,
   onVersionLoaded,
   onUpdateAvailable,
@@ -1676,6 +1738,8 @@ function Settings({
 }: {
   initial: Connection | null
   api: Api | null
+  theme: ThemeId
+  onSelectTheme: (theme: ThemeId) => void
   appVersion: AppVersionInfo | null
   onVersionLoaded: (info: AppVersionInfo) => void
   onUpdateAvailable: (update: AvailableUpdate) => void
@@ -1737,6 +1801,30 @@ function Settings({
       <label>API token (optional)<input type="password" value={token} onChange={event => setToken(event.target.value)} /></label>
       <button className="primary">Save connection</button>
     </form>
+    <section className="settings-theme" aria-label="Theme">
+      <div className="settings-theme-row">
+        <span className="settings-theme-label">Theme</span>
+        <div className="theme-options" role="radiogroup" aria-label="Background theme">
+          {THEMES.map((option, idx) => {
+            const active = theme === option.id
+            return (
+              <span key={option.id} className="theme-option-group">
+                {idx > 0 && <span className="theme-sep" aria-hidden="true">/</span>}
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  className={`theme-option${active ? ' is-active' : ''}`}
+                  onClick={() => onSelectTheme(option.id)}
+                >
+                  {option.label}
+                </button>
+              </span>
+            )
+          })}
+        </div>
+      </div>
+    </section>
     {updaterSupported && <section className="settings-update" aria-label="App updates">
       <div className="section-label">APP UPDATES</div>
       <div className="settings-update-row">
@@ -1855,44 +1943,197 @@ function UpdateModal({
 const isText = (value: unknown): value is string => typeof value === 'string'
 const message = (error: unknown, action: string) => error instanceof Error ? `${action}: ${error.message}` : action
 
+const FOCUS_AUTOSAVE_DELAY_MS = 700
+
 function FocusCard({draftKey,focus,onSave}:{draftKey:string,focus:DailyFocus|null|undefined,onSave:(content:string,baseVersion:number)=>Promise<DailyFocus>}) {
   const draft = useDraft(draftKey, isText)
   const [saving,setSaving] = useState(false)
   const inFlight = useRef(false)
   const [error,setError] = useState('')
   const [conflict,setConflict] = useState<{latest: DailyFocus | null} | null>(null)
+  const conflictRef = useRef<{latest: DailyFocus | null} | null>(null)
   const [saved,setSaved] = useState<DailyFocus | null>(null)
   const latest = focus && focus.version >= (saved?.version ?? 0) ? focus : saved
-  const save = async (retryVersion?: number) => {
-    const pending = draft.draft
-    if (!pending || inFlight.current || (conflict && retryVersion === undefined)) return
-    inFlight.current = true
-    setSaving(true)
-    setError('')
-    try {
-      const result = await onSave(pending.value, retryVersion ?? pending.baseVersion)
-      setSaved(result)
-      draft.saved(pending, result.version)
-      setConflict(null)
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 409) setConflict({latest:err.current as DailyFocus | null})
-      else setError(message(err,'Unable to save daily focus'))
-    } finally {
-      inFlight.current = false
-      setSaving(false)
+  const latestRef = useRef<DailyFocus | null | undefined>(latest)
+  latestRef.current = latest
+  const onSaveRef = useRef(onSave)
+  onSaveRef.current = onSave
+  const mountedRef = useRef(true)
+  const composingRef = useRef(false)
+  const hasLocalEditRef = useRef(false)
+  const autosaveTimerRef = useRef<number | undefined>(undefined)
+  const flushAfterInFlightRef = useRef(false)
+
+  const clearAutosaveTimer = () => {
+    if (autosaveTimerRef.current !== undefined) {
+      window.clearTimeout(autosaveTimerRef.current)
+      autosaveTimerRef.current = undefined
     }
   }
+
+  const save = async (retryVersion?: number) => {
+    clearAutosaveTimer()
+    const pending = draft.latest()
+    if (!pending) {
+      hasLocalEditRef.current = false
+      return
+    }
+    if (conflictRef.current && retryVersion === undefined) return
+    if (inFlight.current) {
+      flushAfterInFlightRef.current = true
+      return
+    }
+    const savedContent = latestRef.current?.content ?? ''
+    if (retryVersion === undefined && pending.value === savedContent) {
+      hasLocalEditRef.current = false
+      if (mountedRef.current) {
+        draft.clear()
+        setError('')
+      }
+      return
+    }
+    inFlight.current = true
+    if (mountedRef.current) {
+      setSaving(true)
+      setError('')
+    }
+    try {
+      let currentPending: Draft<string> | null = pending
+      let overrideVersion = retryVersion
+      while (currentPending) {
+        if (overrideVersion === undefined && currentPending.value === (latestRef.current?.content ?? '')) {
+          hasLocalEditRef.current = false
+          if (mountedRef.current) draft.clear()
+          break
+        }
+        const submitted = currentPending
+        const result = await onSaveRef.current(submitted.value, overrideVersion ?? submitted.baseVersion)
+        overrideVersion = undefined
+        latestRef.current = result
+        if (mountedRef.current) {
+          setSaved(result)
+          setConflict(null)
+        }
+        conflictRef.current = null
+        draft.saved(submitted, result.version)
+        const nextPending = draft.latest()
+        if (!nextPending) {
+          hasLocalEditRef.current = false
+          flushAfterInFlightRef.current = false
+          break
+        }
+        if (flushAfterInFlightRef.current || !mountedRef.current) {
+          flushAfterInFlightRef.current = false
+          currentPending = nextPending
+          continue
+        }
+        break
+      }
+    } catch (err) {
+      flushAfterInFlightRef.current = false
+      if (mountedRef.current) {
+        if (err instanceof ApiError && err.status === 409) {
+          const nextConflict = {latest: err.current as DailyFocus | null}
+          conflictRef.current = nextConflict
+          setConflict(nextConflict)
+        } else {
+          setError(message(err,'Unable to save daily focus'))
+        }
+      }
+    } finally {
+      inFlight.current = false
+      if (mountedRef.current) setSaving(false)
+    }
+  }
+
+  const scheduleAutosave = () => {
+    clearAutosaveTimer()
+    if (composingRef.current || conflictRef.current) return
+    autosaveTimerRef.current = window.setTimeout(() => {
+      autosaveTimerRef.current = undefined
+      if (!mountedRef.current || composingRef.current || conflictRef.current) return
+      void save()
+    }, FOCUS_AUTOSAVE_DELAY_MS)
+  }
+
+  const saveRef = useRef(save)
+  saveRef.current = save
+  const restoredCheckedRef = useRef(false)
+
+  useEffect(() => {
+    if (restoredCheckedRef.current || focus === undefined) return
+    restoredCheckedRef.current = true
+    if (hasLocalEditRef.current || inFlight.current) return
+    const pending = draft.latest()
+    if (!pending) return
+    if (pending.value === (latestRef.current?.content ?? '')) {
+      draft.clear()
+      return
+    }
+    hasLocalEditRef.current = true
+    scheduleAutosave()
+  }, [focus])
+
+  useEffect(() => {
+    mountedRef.current = true
+    const flushNow = () => {
+      clearAutosaveTimer()
+      composingRef.current = false
+      if (!hasLocalEditRef.current) return
+      void saveRef.current()
+    }
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') flushNow()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    window.addEventListener('pagehide', flushNow)
+    return () => {
+      mountedRef.current = false
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      window.removeEventListener('pagehide', flushNow)
+      flushNow()
+    }
+  }, [draftKey])
+
   return <section className="focus-card"><div className="section-label"><Sparkle/>Daily focus</div><label htmlFor="focus">What's my focus today?</label>
-    <textarea id="focus" placeholder="A thought, a focus, a reflection…" value={draft.draft?.value ?? latest?.content ?? ''} onChange={event => draft.edit(event.target.value,latest?.version ?? 0)} onBlur={event => {
-      if (event.relatedTarget instanceof Node && event.currentTarget.parentElement?.contains(event.relatedTarget)) return
+    <textarea id="focus" placeholder="A thought, a focus, a reflection…" value={draft.draft?.value ?? latest?.content ?? ''} onCompositionStart={() => {
+      composingRef.current = true
+      clearAutosaveTimer()
+    }} onCompositionEnd={event => {
+      composingRef.current = false
+      const nextValue = event.currentTarget.value
+      if (!inFlight.current && nextValue === (latestRef.current?.content ?? '')) {
+        hasLocalEditRef.current = false
+        clearAutosaveTimer()
+        draft.clear()
+        setError('')
+        return
+      }
+      hasLocalEditRef.current = true
+      if (draft.latest()?.value !== nextValue) draft.edit(nextValue, latestRef.current?.version ?? 0)
+      scheduleAutosave()
+    }} onChange={event => {
+      const nextValue = event.target.value
+      if (!composingRef.current && !inFlight.current && nextValue === (latestRef.current?.content ?? '')) {
+        hasLocalEditRef.current = false
+        clearAutosaveTimer()
+        draft.clear()
+        setError('')
+        return
+      }
+      hasLocalEditRef.current = true
+      draft.edit(nextValue, latestRef.current?.version ?? 0)
+      scheduleAutosave()
+    }} onBlur={() => {
+      composingRef.current = false
+      clearAutosaveTimer()
       void save()
     }} />
-    {(draft.draft || saving) && <button className="outlined" disabled={saving || !!conflict} onClick={() => void save()}>{saving ? 'Saving…' : 'Save focus'}</button>}
-    {error && <p className="error" role="alert">{error}</p>}
+    {error && <p className="error" role="alert">{error} <button type="button" className="focus-retry" disabled={saving} onClick={() => void save()}>Retry</button></p>}
     {draft.storageError && <p className="error" role="alert">Local draft storage is unavailable. Keep this page open until you save.</p>}
     {conflict && <div className="conflict"><strong>Daily focus changed on another device.</strong><p>Choose which version to keep.</p>
       <button disabled={saving} onClick={() => void save(conflict.latest?.version ?? 0)}>Overwrite</button>
-      <button disabled={saving} onClick={() => {setSaved(conflict.latest);draft.clear();setConflict(null)}}>Load latest</button>
+      <button disabled={saving} onClick={() => {setSaved(conflict.latest);draft.clear();conflictRef.current = null;setConflict(null)}}>Load latest</button>
     </div>}
   </section>
 }

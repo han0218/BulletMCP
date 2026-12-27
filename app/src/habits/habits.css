@@ -3,22 +3,22 @@
    ========================================================================== */
 
 .app-shell.is-habits {
-  --hl-bg: #141311;
-  --hl-hair: #25231f;
+  --hl-bg: var(--app-bg);
+  --hl-hair: rgba(255, 255, 255, 0.07);
   --hl-text: #f1ece2;
   --hl-muted: #8c867c;
   --hl-dim: #4a463f;
   --hl-rest: #444039;
-  --hl-dark: #141311;
+  --hl-dark: var(--app-bg);
   --hl-gold: #c9a86a;
   --hl-clay: #b5705c;
   --hl-sage: #749982;
-  --hl-deboss-bg: #191815;
-  --hl-deboss-border: #2c2924;
-  --hl-future-bg: #151412;
-  --hl-future-border: #201e1a;
-  --hl-btn-bg: #1b1916;
-  --hl-btn-border: #2e2b26;
+  --hl-deboss-bg: color-mix(in srgb, #ffffff 3%, var(--app-bg));
+  --hl-deboss-border: rgba(255, 255, 255, 0.09);
+  --hl-future-bg: color-mix(in srgb, #ffffff 1.2%, var(--app-bg));
+  --hl-future-border: rgba(255, 255, 255, 0.045);
+  --hl-btn-bg: color-mix(in srgb, #ffffff 3.5%, var(--app-bg));
+  --hl-btn-border: rgba(255, 255, 255, 0.1);
   /* Concentric radii: R_outer = R_inner + padding */
   --hl-r-mark: 4.5px;
   --hl-r-cal-cell: 8px;
@@ -33,9 +33,14 @@
   padding-bottom: calc(48px + env(safe-area-inset-bottom, 0px));
 }
 
-/* Position notice cleanly below safe area and single Habits header */
+/* Match chromeless top nav background to Habits warm obsidian surface */
+.app-shell.is-habits .chromeless-nav {
+  background: var(--hl-bg);
+}
+
+/* Position notice cleanly below safe area and chromeless nav */
 .app-shell.is-habits .notice {
-  top: calc(64px + env(safe-area-inset-top, 0px));
+  top: calc(56px + env(safe-area-inset-top, 0px));
 }
 
 /* ---------- Cover Page (Boxless 4-State Orthogonal Symbols + Swipe Pause/Resume) ---------- */
@@ -48,7 +53,6 @@
   color: var(--hl-text);
 }
 
-.hl-header,
 .hd-nav {
   position: sticky;
   top: 0;
@@ -57,150 +61,159 @@
   padding-top: env(safe-area-inset-top, 0px);
 }
 
-.hl-header-inner {
-  max-width: 680px;
-  margin: 0 auto;
-  height: 50px;
-  padding: 0 22px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.hl-menu-btn {
-  width: 40px;
-  height: 40px;
-  margin-left: -11px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: #969086;
-  border-radius: 10px;
-  touch-action: manipulation;
-}
-
-.hl-add-btn {
-  width: 44px;
-  height: 44px;
-  margin-right: -7px;
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  touch-action: manipulation;
-}
-
-.hl-add-circle {
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-  background: var(--hl-btn-bg);
-  border: 1px solid var(--hl-btn-border);
-  color: #969086;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  transition: border-color 0.16s, color 0.16s;
-}
-
 .hl-body {
-  max-width: 680px;
+  max-width: var(--shell-max-width);
   margin: 0 auto;
-  padding: 8px 22px 40px;
+  padding: 16px var(--shell-pad-x) 40px;
 }
 
-/* Editorial Masthead (Direction 1) */
+/* Unified Masthead (aligned 1:1 with Journal date-nav) */
 .hl-masthead {
-  margin-bottom: 14px;
+  margin-bottom: 0;
 }
 
 .hl-masthead-row {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   justify-content: space-between;
-  gap: 16px;
-}
-
-.hl-masthead-left {
-  min-width: 0;
-}
-
-.hl-eyebrow {
-  font-size: 10.5px;
-  line-height: 1.2;
-  letter-spacing: 0.14em;
-  color: #6c665d;
-  text-transform: uppercase;
-  margin-bottom: 8px;
-  font-variant-numeric: tabular-nums;
+  gap: 12px;
+  min-height: 38px;
 }
 
 .hl-title {
   font-family: var(--font-serif);
-  font-size: 36px;
+  font-style: normal;
+  font-size: clamp(25px, 7.2vw, 34px);
   font-weight: 400;
-  line-height: 1.06;
-  letter-spacing: 0.01em;
+  line-height: 1.08;
+  letter-spacing: -0.02em;
   color: #f3efe7;
-}
-
-.hl-counter {
-  display: inline-flex;
-  align-items: baseline;
-  flex-shrink: 0;
   font-variant-numeric: tabular-nums;
-  line-height: 1;
-}
-
-.hl-counter-done {
-  font-family: var(--font-serif);
-  font-size: 38px;
-  font-weight: 400;
-  line-height: 1;
-  color: #f3efe7;
-}
-
-.hl-counter-total {
-  font-size: 16px;
-  font-weight: 400;
-  color: #6c665d;
-  margin-left: 5px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .hl-masthead-rule {
   position: relative;
   height: 1px;
-  background: #24221e;
+  background: var(--line);
   margin-top: 18px;
 }
 
-.hl-masthead-progress {
-  position: absolute;
-  left: 0;
-  top: -0.25px;
-  height: 1.5px;
-  background: var(--hl-gold);
-  transition: width 0.28s ease;
+/* Overview dual cards (matched 1:1 with Journal HABITS eyebrow + habit-pills geometry) */
+.hl-overview {
+  border-bottom: 1px solid var(--line-subtle);
+  padding-bottom: 22px;
+  margin-bottom: 0;
+}
+
+.hl-overview-label {
+  height: 42px;
+  display: flex;
+  align-items: flex-end;
+  padding: 0 0 12px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.14em;
+  color: #6e6960;
+  text-transform: uppercase;
+}
+
+.hl-overview-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.hl-overview-card {
+  min-width: 0;
+  min-height: 60px;
+  padding: 10px 14px;
+  background: var(--paper);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-pill-card);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hl-overview-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: #7d776e;
+  white-space: nowrap;
+}
+
+.hl-today-ring {
+  display: block;
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+}
+
+.hl-ring-track,
+.hl-ring-seg {
+  stroke: rgba(255, 255, 255, 0.1);
+  transition: stroke 0.2s ease;
+}
+
+.hl-ring-seg.is-done {
+  stroke: #d8c39e;
+}
+
+.hl-ring-dot {
+  fill: #4a463f;
+  transition: fill 0.2s ease;
+}
+
+.hl-ring-dot.is-done {
+  fill: #d8c39e;
+}
+
+.hl-streak-value {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  font-size: 14.5px;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.hl-streak-value strong {
+  font-weight: 500;
+  color: #f3efe7;
+}
+
+.hl-streak-value span {
+  font-weight: 400;
+  color: #7d776e;
 }
 
 .hl-ledger {
   position: relative;
 }
 
-/* Column header: subtle left label + compact right 7-day ruler (112px) */
+/* Column header: subtle left label + compact right 7-day ruler (112px), pixel-aligned with Journal HABITS eyebrow */
 .hl-col-head {
+  height: 42px;
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
-  padding: 6px 0 10px;
-  border-bottom: 1px solid #24221e;
+  padding: 0 0 12px;
+  border-bottom: 1px solid var(--line-subtle);
 }
 
 .hl-col-label {
   font-size: 10.5px;
+  font-weight: 600;
   line-height: 1;
-  letter-spacing: 0.12em;
-  color: #45413b;
+  letter-spacing: 0.14em;
+  color: #6e6960;
 }
 
 .hl-ruler {
@@ -405,7 +418,7 @@
   width: 10px;
   height: 10px;
   border-radius: 2.5px;
-  background: color-mix(in srgb, var(--habit-color) 16%, #1a1815);
+  background: color-mix(in srgb, var(--habit-color) 16%, var(--app-bg));
   overflow: hidden;
   transition: transform 0.14s ease;
 }
@@ -477,25 +490,38 @@
   transform: scale(0.84);
 }
 
-/* Empty state */
-.hl-empty {
-  padding: 72px 16px;
-  text-align: center;
+/* Empty hint & lightweight list-end + New habit row */
+.hl-empty-hint {
+  padding: 18px 0 4px;
+  font-size: 13px;
+  color: #6c665d;
 }
 
-.hl-empty-text {
-  font-size: 14px;
-  color: var(--hl-muted);
-  margin-bottom: 18px;
-}
-
-.hl-empty-btn {
-  padding: 10px 20px;
+.hl-new-habit-row {
+  width: 100%;
+  min-height: 48px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: none;
+  border: 0;
+  color: #7d776e;
   font-size: 13.5px;
-  color: var(--hl-text);
-  background: var(--hl-btn-bg);
-  border: 1px solid var(--hl-btn-border);
-  border-radius: 10px;
+  font-weight: 400;
+  text-align: left;
+  touch-action: manipulation;
+  transition: color 0.16s ease, opacity 0.16s ease;
+}
+
+.hl-new-habit-row svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.hl-new-habit-row:active {
+  opacity: 0.65;
 }
 
 /* Paused habits section */
@@ -905,7 +931,7 @@
 
 /* Partial (daily_goal > 1): bottom-up liquid fill container */
 .hd-day-cell.is-partial .hd-day-box {
-  background: color-mix(in srgb, var(--habit-color) 8%, #141311);
+  background: color-mix(in srgb, var(--habit-color) 8%, var(--app-bg));
   border: 1px solid color-mix(in srgb, var(--habit-color) 52%, transparent);
 }
 
@@ -1058,7 +1084,7 @@
 }
 
 .hd-year-cell.is-partial {
-  background: color-mix(in srgb, var(--habit-color) 32%, #141311);
+  background: color-mix(in srgb, var(--habit-color) 32%, var(--app-bg));
   border: 1px solid color-mix(in srgb, var(--habit-color) 72%, transparent);
 }
 
@@ -1219,8 +1245,8 @@
   max-height: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 32px);
   display: flex;
   flex-direction: column;
-  background: #141311;
-  border: 1px solid #2e2b26;
+  background: var(--app-bg);
+  border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 24px;
   color: #f1ece2;
   overflow: hidden;
@@ -1231,7 +1257,7 @@
   flex-shrink: 0;
   height: 52px;
   padding: 0 16px;
-  border-bottom: 1px solid #25231f;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
   display: grid;
   grid-template-columns: 64px minmax(0, 1fr) 64px;
   align-items: center;
@@ -1292,7 +1318,7 @@
   height: 44px;
   flex-shrink: 0;
   border-radius: 11px;
-  background: #1c1a16;
+  background: color-mix(in srgb, #ffffff 3.5%, var(--app-bg));
   border: 1px solid var(--pick-color);
   display: inline-flex;
   align-items: center;
@@ -1387,8 +1413,8 @@
 .hm-icon-cell {
   height: 44px;
   border-radius: 10px;
-  background: #1b1916;
-  border: 1px solid #2e2b26;
+  background: color-mix(in srgb, #ffffff 3.5%, var(--app-bg));
+  border: 1px solid rgba(255, 255, 255, 0.1);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1397,14 +1423,14 @@
 }
 
 .hm-icon-cell.is-active {
-  background: color-mix(in srgb, var(--pick-color) 12%, #191714);
+  background: color-mix(in srgb, var(--pick-color) 12%, var(--app-bg));
   border-color: var(--pick-color);
 }
 
 /* Daily goal row */
 .hm-divider-row {
   padding: 16px 0;
-  border-top: 1px solid #25231f;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1433,7 +1459,7 @@
 /* Repeat weekdays row (dimmed dark warm circles so they don't dominate) */
 .hm-repeat-section {
   padding: 16px 0 18px;
-  border-top: 1px solid #25231f;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
 }
 
 .hm-repeat-summary {
@@ -1452,8 +1478,8 @@
   height: 36px;
   justify-self: center;
   border-radius: 50%;
-  background: #171614;
-  border: 1px solid #25231f;
+  background: color-mix(in srgb, #ffffff 2%, var(--app-bg));
+  border: 1px solid rgba(255, 255, 255, 0.07);
   color: #4a463f;
   font-size: 12.5px;
   display: inline-flex;
@@ -1464,15 +1490,15 @@
 }
 
 .hm-wk-btn.is-active {
-  background: #25221e;
-  border-color: #575046;
+  background: color-mix(in srgb, #ffffff 8%, var(--app-bg));
+  border-color: rgba(255, 255, 255, 0.22);
   color: #f1ece2;
 }
 
 /* Edit mode footer */
 .hm-danger-row {
   padding-top: 16px;
-  border-top: 1px solid #25231f;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1524,13 +1550,13 @@
 }
 
 .hm-confirm-cancel {
-  background: #1b1916;
-  border: 1px solid #2e2b26;
+  background: color-mix(in srgb, #ffffff 3.5%, var(--app-bg));
+  border: 1px solid rgba(255, 255, 255, 0.1);
   color: #f1ece2;
 }
 
 .hm-confirm-danger {
-  background: color-mix(in srgb, #b5705c 18%, #141311);
+  background: color-mix(in srgb, #b5705c 18%, var(--app-bg));
   border: 1px solid color-mix(in srgb, #b5705c 55%, transparent);
   color: #d89684;
   font-weight: 500;
@@ -1539,14 +1565,15 @@
 /* ---------- Responsive & Hover ---------- */
 
 @media (hover: hover) {
-  .hl-menu-btn:hover,
   .hd-nav-btn:hover,
   .hd-stepper-btn:not(:disabled):hover,
   .hd-month-arrow:not(:disabled):hover {
     color: var(--hl-text);
     background: rgba(241, 236, 226, 0.05);
   }
-  .hl-add-btn:hover .hl-add-circle,
+  .hl-new-habit-row:hover {
+    color: var(--hl-text);
+  }
   .hd-round-btn:not(:disabled):hover,
   .hm-round-btn:not(:disabled):hover {
     border-color: #4a453d;
@@ -1561,13 +1588,6 @@
 }
 
 @media (min-width: 1100px) {
-  .hl-menu-btn {
-    display: none;
-  }
-  .hl-header-inner,
-  .hl-body {
-    max-width: 740px;
-  }
   .hd-nav-inner,
   .hd-body {
     max-width: 680px;
@@ -1590,10 +1610,10 @@
 /* ---------- Progressive Enhancement: Native CSS Squircle ---------- */
 
 @supports (corner-shape: squircle) {
+  .hl-overview-card,
   .hl-stamp-done,
   .hl-stamp-liquid,
   .hl-swipe-btn,
-  .hl-empty-btn,
   .hd-day-box,
   .hd-day-liquid,
   .hd-year-cell,

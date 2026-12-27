@@ -1,4 +1,4 @@
-import { Menu, Plus } from 'lucide-react'
+import { Plus } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type {
   CSSProperties,
@@ -7,18 +7,18 @@ import type {
   ReactNode,
   TouchEvent as ReactTouchEvent,
 } from 'react'
-import { dateKey, parseDate, weekDays, weekKey } from '../lib/date'
+import { dateKey, parseDate, weekDays } from '../lib/date'
 import type { Habit, Heatmap } from '../lib/types'
 import { cancelTouchClickFallback } from '../touchClickFallback'
 import { WEEKDAY_LABELS, resolveMineralColor } from './constants'
-import { buildLogMap, isoWeekday, parseRepeatDays } from './metrics'
+import { buildLogMap, computePerfectDayStreak, isoWeekday, parseRepeatDays, type HeatmapWindowMeta } from './metrics'
 
 export interface HabitsCoverProps {
   habits: Habit[]
   heatmaps: Record<string, Heatmap>
+  heatmapMeta?: Record<string, HeatmapWindowMeta>
   today: string
   isHabitTodayReady?: (habit: Habit) => boolean
-  onOpenMenu: () => void
   onCreateHabit: () => void
   onSelectHabit: (habit: Habit) => void
   onCheckInToday: (habit: Habit) => void
@@ -26,7 +26,6 @@ export interface HabitsCoverProps {
 }
 
 const SWIPE_ACTION_WIDTH = 78
-const WEEKDAY_ABBR_EN = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'] as const
 
 function HabitSwipeRow({
   habitId,
@@ -281,12 +280,102 @@ function StampMark({
   return <span className="hl-dot-future" title={title} aria-hidden={!title} />
 }
 
+function TodaySegmentedRing({
+  scheduled,
+  completed,
+}: {
+  scheduled: number
+  completed: number
+}) {
+  const cx = 18
+  const cy = 18
+  const r = 14
+  const strokeWidth = 4.5
+  const isAllDone = scheduled > 0 && completed >= scheduled
+
+  const polarToCartesian = (deg: number) => {
+    const rad = (deg * Math.PI) / 180
+    return {
+      x: Number((cx + r * Math.cos(rad)).toFixed(3)),
+      y: Number((cy + r * Math.sin(rad)).toFixed(3)),
+    }
+  }
+
+  const renderSegments = () => {
+    if (scheduled === 0) {
+      return (
+        <circle
+          className="hl-ring-track"
+          cx={cx}
+          cy={cy}
+          r={r}
+          fill="none"
+          strokeWidth={strokeWidth}
+        />
+      )
+    }
+    if (scheduled === 1) {
+      return (
+        <circle
+          className={`hl-ring-seg${completed >= 1 ? ' is-done' : ''}`}
+          cx={cx}
+          cy={cy}
+          r={r}
+          fill="none"
+          strokeWidth={strokeWidth}
+        />
+      )
+    }
+    const step = 360 / scheduled
+    const gapDeg = Math.min(10, Math.max(4, 360 / (scheduled * 5)))
+    return Array.from({ length: scheduled }, (_, idx) => {
+      const startDeg = -90 + idx * step + gapDeg / 2
+      const endDeg = -90 + (idx + 1) * step - gapDeg / 2
+      const start = polarToCartesian(startDeg)
+      const end = polarToCartesian(endDeg)
+      const largeArc = endDeg - startDeg > 180 ? 1 : 0
+      const d = `M ${start.x} ${start.y} A ${r} ${r} 0 ${largeArc} 1 ${end.x} ${end.y}`
+      return (
+        <path
+          key={idx}
+          className={`hl-ring-seg${idx < completed ? ' is-done' : ''}`}
+          d={d}
+          fill="none"
+          strokeWidth={strokeWidth}
+          strokeLinecap="butt"
+        />
+      )
+    })
+  }
+
+  return (
+    <svg
+      className="hl-today-ring"
+      viewBox="0 0 36 36"
+      width="36"
+      height="36"
+      aria-hidden="true"
+      data-scheduled={scheduled}
+      data-completed={completed}
+      data-all-done={isAllDone ? 'true' : 'false'}
+    >
+      {renderSegments()}
+      <circle
+        className={`hl-ring-dot${isAllDone ? ' is-done' : ''}`}
+        cx={cx}
+        cy={cy}
+        r={2}
+      />
+    </svg>
+  )
+}
+
 export function HabitsCover({
   habits,
   heatmaps,
+  heatmapMeta,
   today,
   isHabitTodayReady,
-  onOpenMenu,
   onCreateHabit,
   onSelectHabit,
   onCheckInToday,
@@ -301,8 +390,8 @@ export function HabitsCover({
     weekday: isoWeekday(d),
   }))
 
-  const isoWeekNum = Number(weekKey(todayDate).slice(6))
-  const eyebrowText = `${WEEKDAY_ABBR_EN[todayWeekday - 1]} · WEEK ${isoWeekNum}`
+  const todayTitle = todayDate.toLocaleDateString('en-US', { month: 'long', day: 'numeric' })
+  const todaySubtitle = `${todayDate.toLocaleDateString('en-US', { weekday: 'long' })} · ${todayDate.getFullYear()}`
 
   const activeHabits = habits.filter(h => !h.archived)
   const pausedHabits = habits.filter(h => !!h.archived)
@@ -316,57 +405,42 @@ export function HabitsCover({
     const count = h.count ?? buildLogMap(heatmaps[h.id]).get(today) ?? 0
     return count >= Math.max(1, h.daily_goal)
   }).length
-  const progressPct = scheduledToday.length > 0
-    ? Math.round((completedToday / scheduledToday.length) * 1000) / 10
-    : 0
+  const perfectStreak = computePerfectDayStreak(habits, heatmaps, today, 3650, heatmapMeta)
 
   return (
     <div className="hl-screen" onClick={() => { if (openSwipeId) setOpenSwipeId(null) }}>
-      <header className="hl-header">
-        <div className="hl-header-inner">
-          <button
-            type="button"
-            className="hl-menu-btn"
-            onClick={onOpenMenu}
-            aria-label="Open menu"
-          >
-            <Menu size={18} strokeWidth={1.5} />
-          </button>
-          <button
-            type="button"
-            className="hl-add-btn"
-            onClick={onCreateHabit}
-            aria-label="New habit"
-          >
-            <span className="hl-add-circle" aria-hidden="true">
-              <Plus size={15} strokeWidth={1.5} />
-            </span>
-          </button>
-        </div>
-      </header>
-
       <div className="hl-body">
         <section className="hl-masthead" aria-label="Today's overview">
           <div className="hl-masthead-row">
-            <div className="hl-masthead-left">
-              <p className="hl-eyebrow">{eyebrowText}</p>
-              <h1 className="hl-title">Habits</h1>
+            <h1 className="hl-title">{todayTitle}</h1>
+          </div>
+          <p className="masthead-subtitle hl-subtitle">{todaySubtitle}</p>
+          <div className="hl-masthead-rule" aria-hidden="true" />
+        </section>
+
+        <section className="hl-overview" aria-label="Overview">
+          <div className="hl-overview-label">OVERVIEW</div>
+          <div className="hl-overview-grid">
+            <div
+              className="hl-overview-card hl-overview-today"
+              aria-label={`Today: ${completedToday} of ${scheduledToday.length} completed`}
+            >
+              <span className="hl-overview-name">Today</span>
+              <TodaySegmentedRing
+                scheduled={scheduledToday.length}
+                completed={completedToday}
+              />
             </div>
             <div
-              className="hl-counter"
-              aria-label={`${completedToday} of ${scheduledToday.length} completed today`}
+              className="hl-overview-card hl-overview-streak"
+              aria-label={`Streak: ${perfectStreak} ${perfectStreak === 1 ? 'day' : 'days'}`}
             >
-              <span className="hl-counter-done">{completedToday}</span>
-              <span className="hl-counter-total">/ {scheduledToday.length}</span>
+              <span className="hl-overview-name">Streak</span>
+              <span className="hl-streak-value">
+                <strong>{perfectStreak}</strong>
+                <span>{perfectStreak === 1 ? 'day' : 'days'}</span>
+              </span>
             </div>
-          </div>
-          <div className="hl-masthead-rule" aria-hidden="true">
-            {progressPct > 0 && (
-              <span
-                className="hl-masthead-progress"
-                style={{ width: `${progressPct}%` }}
-              />
-            )}
           </div>
         </section>
 
@@ -392,16 +466,7 @@ export function HabitsCover({
           </div>
 
           {activeHabits.length === 0 ? (
-            <div className="hl-empty">
-              <p className="hl-empty-text">No habits yet</p>
-              <button
-                type="button"
-                className="hl-empty-btn"
-                onClick={onCreateHabit}
-              >
-                New habit
-              </button>
-            </div>
+            <p className="hl-empty-hint">No habits yet</p>
           ) : (
             <ul className="hl-list" role="list">
               {orderedActiveHabits.map(habit => {
@@ -534,6 +599,14 @@ export function HabitsCover({
               })}
             </ul>
           )}
+          <button
+            type="button"
+            className="hl-new-habit-row"
+            onClick={onCreateHabit}
+          >
+            <Plus size={14} strokeWidth={1.5} aria-hidden="true" />
+            <span>New habit</span>
+          </button>
         </div>
 
         {pausedHabits.length > 0 && (

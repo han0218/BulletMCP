@@ -104,6 +104,72 @@ export function computePriorStreakTail(
   return info.reachedWindowStart ? Math.max(0, heatmap.streak - info.streak) : 0
 }
 
+/**
+ * Computes consecutive "Perfect Days" across all active (non-paused) habits:
+ * - A day with >= 1 scheduled active habit is perfect iff every scheduled habit meets its daily_goal.
+ * - Full rest days (0 scheduled active habits) are skipped without breaking the streak.
+ * - Today is not prematurely reset if still incomplete: count backward from yesterday, then +1 if today is already perfect.
+ */
+export function computePerfectDayStreak(
+  habits: readonly Habit[],
+  heatmaps: Record<string, Heatmap>,
+  todayStr: string,
+  maxLookbackDays = 3650,
+  heatmapMeta?: Record<string, HeatmapWindowMeta>,
+): number {
+  const active = habits.filter(h => !h.archived)
+  if (active.length === 0) return 0
+
+  const entries = active.map(habit => {
+    const meta = heatmapMeta?.[habit.id]
+    return {
+      habit,
+      goal: Math.max(1, habit.daily_goal),
+      repeatSet: new Set(parseRepeatDays(habit.repeat_days)),
+      logMap: buildLogMap(heatmaps[habit.id]),
+      windowStart: meta?.windowStart,
+      remainingPriorTail: meta?.priorStreakTail ?? 0,
+    }
+  })
+
+  const evaluateDay = (dayStr: string, weekday: number, isToday: boolean): 'perfect' | 'rest' | 'miss' => {
+    let scheduled = 0
+    for (const item of entries) {
+      if (!item.repeatSet.has(weekday)) continue
+      scheduled++
+      if (!isToday && item.windowStart && dayStr < item.windowStart) {
+        if (item.remainingPriorTail > 0) {
+          item.remainingPriorTail--
+          continue
+        }
+        return 'miss'
+      }
+      const count = isToday
+        ? (item.habit.count ?? item.logMap.get(dayStr) ?? 0)
+        : (item.logMap.get(dayStr) ?? 0)
+      if (count < item.goal) return 'miss'
+    }
+    return scheduled === 0 ? 'rest' : 'perfect'
+  }
+
+  const todayDate = parseDate(todayStr)
+  let pastStreak = 0
+  let cursor = addDays(todayDate, -1)
+
+  for (let i = 0; i < maxLookbackDays; i++) {
+    const status = evaluateDay(dateKey(cursor), isoWeekday(cursor), false)
+    if (status === 'perfect') {
+      pastStreak++
+    } else if (status === 'miss') {
+      break
+    }
+    cursor = addDays(cursor, -1)
+  }
+
+  const todayStatus = evaluateDay(todayStr, isoWeekday(todayDate), true)
+  return todayStatus === 'perfect' ? pastStreak + 1 : pastStreak
+}
+
 export interface HeatmapWindowMeta {
   windowStart: string
   priorStreakTail: number
