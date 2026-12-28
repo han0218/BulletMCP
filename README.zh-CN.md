@@ -4,19 +4,40 @@
 
 一款支持 Web 和 Android 的自托管手帐。你可以在桌面规划一周，用手机随手记录，再让智能体从同一本手帐里整理未完成的任务。
 
-[在 GitHub Actions 查看 Android APK 构建记录](https://github.com/han0218/BulletMCP/actions/workflows/build-android-apk.yml)
+[最新版本（APK 下载）](https://github.com/han0218/BulletMCP/releases/latest) · [在 GitHub Actions 查看 Android APK 构建记录](https://github.com/han0218/BulletMCP/actions/workflows/build-android-apk.yml)
 
-## 桌面端
+## 界面预览
 
-<p align="center">
-  <a href="docs/screenshots/desktop.png"><img src="docs/screenshots/desktop.png" width="100%" alt="桌面端日视图，包含每日日志、迷你日历和每日重点"></a>
-</p>
-
-## 手机端
-
-<p align="center">
-  <a href="docs/screenshots/mobile.jpg"><img src="docs/screenshots/mobile.jpg" width="300" alt="手机端日视图，包含两列习惯打卡和每日重点"></a>
-</p>
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/day.jpg"><img src="docs/screenshots/day.jpg" width="240" alt="日视图，包含习惯快捷打卡、每日日志和每日重点"></a><br>
+      <sub><b>Day</b> · 每日日志、习惯快捷区与每日重点</sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/week.jpg"><img src="docs/screenshots/week.jpg" width="240" alt="周视图，展示周一至周日的周日志"></a><br>
+      <sub><b>Week</b> · 周日志（周一至周日）</sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/month.jpg"><img src="docs/screenshots/month.jpg" width="240" alt="月视图，展示整月日志列表"></a><br>
+      <sub><b>Month</b> · 整月日志列表</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/year.jpg"><img src="docs/screenshots/year.jpg" width="240" alt="年视图，展示 12 个月的年度索引"></a><br>
+      <sub><b>Year</b> · 年度索引</sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/habits.jpg"><img src="docs/screenshots/habits.jpg" width="240" alt="习惯视图，包含今日总览、连击统计与周点阵账本"></a><br>
+      <sub><b>Habits</b> · 总览与周点阵账本</sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/habit-detail.jpg"><img src="docs/screenshots/habit-detail.jpg" width="240" alt="习惯详情视图，包含打卡表盘、统计数据与月历"></a><br>
+      <sub><b>Habit Detail</b> · 打卡表盘、统计与月历</sub>
+    </td>
+  </tr>
+</table>
 
 ## 内置 MCP 服务
 
@@ -29,13 +50,13 @@
 
 多用户部署时，可选配置 `EXTRA_API_TOKENS`（仅限 REST API、SSE 与应用更新）和 `EXTRA_MCP_TOKENS`（仅限 `/mcp`），格式为逗号分隔的 `user_id:token`。各用户的手帐数据、事件流配额与 MCP 工具调用按 `user_id` 严格隔离，主令牌、扩展令牌及发布令牌之间必须互不重复。
 
-## 手帐体验 · v1.5.0
+## 手帐体验 · v1.6.0
 
-- **Day / Week / Month / Year** 四级视图都支持跟手横滑和快速轻扫翻页。暖黑底色搭配纸墨质感与同心圆角界面，桌面采用三栏布局，带迷你日历。
-- 记录任务、笔记和事件，详情弹窗支持编辑、失焦或关闭时自动保存。可在父条目下折叠子条目；顶级条目与子条目均支持左右滑动触发单击快捷操作，包括完成、取消、恢复、删除和顺延迁移。
-- 全新顺延（Move Forward v2）面板支持按 **Week / Month / Year** 选定目标日期并保留来源/去向追踪；已顺延条目收纳在 **MOVED FORWARD** 折叠区，子条目同步展示顺延标记，实时反映下游完成或删除状态，支持改派目标与可选级联删除。
+- **Day / Week / Month / Year** 四级视图都支持跟手横滑和快速轻扫翻页。内置三套深色主题（**Obsidian** / **Forest** / **Graphite**），延续纸墨质感与同心圆角界面；桌面采用三栏布局，带迷你日历。
+- 记录任务、笔记和事件，并在统一底部抽屉中支持创建时直接添加子条目，编辑、失焦或关闭时自动保存。可在父条目下折叠子条目；顶级条目与子条目均支持左右滑动触发单击快捷操作，包括完成、取消、恢复、删除和顺延迁移。
+- 顺延迁移支持按 **Week / Month / Year** 选定目标日期并保留来源/去向追踪；已完成、已顺延与已取消条目通过 **Completed · Moved · Cancelled** 入口在统一底部抽屉中查看，子条目同步展示顺延标记，实时反映下游完成或删除状态，支持改派目标与可选级联删除。
 - 长按条目可在当前列表内上下拖拽重排；拖入另一条目的中间热区即可嵌套为两级子条目，子条目也支持内部排序或拖出恢复为顶级条目。拖动时悬停在其他时间胶囊上可切换视图再放置，在 Android 上按返回键可随时取消拖拽。
-- 手机 Day 页的习惯快捷打卡区采用两列布局。在 Habits 页可新建、编辑和取色。暂停后，**PAUSED** 分区会保留历史热力图，可随时恢复。永久删除需二次确认。
+- 在 Day 页可直接通过两列习惯快捷区打卡。**Habits** 页提供每日 **Overview**（完成环与连击）与周点阵账本；进入习惯详情页可使用打卡表盘、查看连击与近 30 天/年度统计，并切换 **Month / Year** 日历视图；新建、编辑、取色、暂停、恢复与删除均在统一底部抽屉内完成。
 
 ## 使用 Docker Compose 部署
 

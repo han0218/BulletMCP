@@ -4,19 +4,40 @@
 
 A self-hosted journal for the web and Android. Plan your week, capture a thought on your phone, and let an agent review open tasks in the same journal.
 
-[Android APK builds on GitHub Actions](https://github.com/han0218/BulletMCP/actions/workflows/build-android-apk.yml)
+[Latest Release (APK)](https://github.com/han0218/BulletMCP/releases/latest) · [Android APK builds on GitHub Actions](https://github.com/han0218/BulletMCP/actions/workflows/build-android-apk.yml)
 
-## Desktop
+## Screenshots
 
-<p align="center">
-  <a href="docs/screenshots/desktop.png"><img src="docs/screenshots/desktop.png" width="100%" alt="Desktop Day view with the daily log, mini calendar and daily focus"></a>
-</p>
-
-## Mobile
-
-<p align="center">
-  <a href="docs/screenshots/mobile.jpg"><img src="docs/screenshots/mobile.jpg" width="300" alt="Mobile Day view with two habit shortcuts and daily focus"></a>
-</p>
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/day.jpg"><img src="docs/screenshots/day.jpg" width="240" alt="Day view with habit shortcuts, daily log and daily focus"></a><br>
+      <sub><b>Day</b> · Daily log, habit shortcuts & Daily Focus</sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/week.jpg"><img src="docs/screenshots/week.jpg" width="240" alt="Week view with Monday to Sunday week log"></a><br>
+      <sub><b>Week</b> · Monday–Sunday week log</sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/month.jpg"><img src="docs/screenshots/month.jpg" width="240" alt="Month view with full month log"></a><br>
+      <sub><b>Month</b> · Full month log</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/year.jpg"><img src="docs/screenshots/year.jpg" width="240" alt="Year view with annual index across 12 months"></a><br>
+      <sub><b>Year</b> · Annual index</sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/habits.jpg"><img src="docs/screenshots/habits.jpg" width="240" alt="Habits view with overview ring, streak and weekly dot-matrix ledger"></a><br>
+      <sub><b>Habits</b> · Overview & weekly dot-matrix ledger</sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/screenshots/habit-detail.jpg"><img src="docs/screenshots/habit-detail.jpg" width="240" alt="Habit Detail view with check-in dial, stats and monthly calendar"></a><br>
+      <sub><b>Habit Detail</b> · Check-in dial, stats & calendar</sub>
+    </td>
+  </tr>
+</table>
 
 ## Agents built in
 
@@ -29,13 +50,13 @@ Set `MCP_READ_ONLY=false` and recreate the service to allow writes. Retry the sa
 
 For multi-user deployments, configure optional `EXTRA_API_TOKENS` (REST API, SSE, and app updates) and `EXTRA_MCP_TOKENS` (`/mcp` only) using `user_id:token` pairs separated by commas. Each user’s journal data, event stream quota, and MCP tool calls are isolated by `user_id`; all tokens across primary, extra, and release-upload pools must be distinct.
 
-## Using the journal · v1.5.0
+## Using the journal · v1.6.0
 
-- Swipe through **Day / Week / Month / Year**. Each page follows your finger and responds to a quick flick. The warm, near-black theme pairs a paper texture, concentric rounded surfaces and ink-like text. Desktop adds a mini calendar in a three-column layout.
-- Capture tasks, notes and events, and open the detail sheet with automatic saving on edit, blur or close. Collapse children under a parent. Swipe both top-level entries and sub-entries either way for single-tap shortcuts to complete, cancel, restore, delete or move forward.
-- Move entries forward (Move Forward v2) through a **Week / Month / Year** picker with origin and destination tracking. Forwarded items stay grouped under **MOVED FORWARD**, show forwarded badges on sub-entries, reflect downstream completion or deletion, and support reassigning targets or optional cascade delete.
+- Swipe through **Day / Week / Month / Year**. Each page follows your finger and responds to a quick flick. Switch between three dark themes (**Obsidian**, **Forest**, and **Graphite**) with a paper-like texture, concentric rounded surfaces, and ink-like text. Desktop adds a mini calendar in a three-column layout.
+- Capture tasks, notes and events—including sub-entries right at creation time—through a unified bottom sheet with automatic saving on edit, blur or close. Collapse children under a parent, and swipe both top-level entries and sub-entries either way for single-tap shortcuts to complete, cancel, restore, delete or move forward.
+- Move entries forward through a **Week / Month / Year** picker with origin and destination tracking. Review completed, moved, and cancelled entries from the inline **Completed · Moved · Cancelled** bar in a unified bottom sheet; forwarded items show badges on sub-entries, reflect downstream completion or deletion, and support reassigning targets or optional cascade delete.
 - Long-press an entry to reorder it within a list, drop it onto another entry’s middle zone to nest it as a two-level sub-entry, or drag sub-entries to reorder them and pull them back out to the top level. Hover over a time tab while dragging to switch views before dropping, or press Back on Android to cancel.
-- Check in from the two-column habit shortcuts on mobile’s Day view. In Habits, create, edit and pick colors. Pause a habit to keep its heatmap under **PAUSED**, then resume it anytime. Permanent deletion requires confirmation.
+- Check in from the two-column habit shortcuts on Day view. The **Habits** view features a daily **Overview** (completion ring and streak) above a weekly dot-matrix ledger. Open any habit’s detail view for a check-in dial, streak and 30-day/yearly stats, and a **Month / Year** calendar; create, edit, pick colors, pause, resume, or delete habits from the unified bottom sheet.
 
 ## Run with Docker Compose
 
