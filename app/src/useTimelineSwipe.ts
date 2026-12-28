@@ -11,10 +11,12 @@ type Gesture = {
   captured: boolean
 }
 
-function excluded(target: Element, main: HTMLElement) {
-  if (target.closest('.entry-container,.entry-row,.swipe-viewport,.swipe-actions,input,textarea,[contenteditable]')) return true
-  for (let el: Element | null = target; el && el !== main; el = el.parentElement) {
-    if (el.scrollWidth > el.clientWidth && /auto|scroll|overlay/.test(getComputedStyle(el).overflowX)) return true
+function excluded(target: EventTarget | null, main: HTMLElement) {
+  const el = target instanceof Element ? target : (target as Node | null)?.parentElement ?? null
+  if (!el) return false
+  if (el.closest('.entry-container,.entry-row,.swipe-viewport,.swipe-actions,input,textarea,[contenteditable]')) return true
+  for (let node: Element | null = el; node && node !== main; node = node.parentElement) {
+    if (node.scrollWidth > node.clientWidth && /auto|scroll|overlay/.test(getComputedStyle(node).overflowX)) return true
   }
   return false
 }
@@ -219,7 +221,7 @@ export function useTimelineSwipe(enabled: boolean, scope: string, date: Date, tu
       clearSuppress()
       if ((event.target as Element | null)?.closest('.swipe-actions')) return
       cancel()
-      if (!enabled || excluded(event.target as Element, event.currentTarget)) return
+      if (!enabled || excluded(event.target, event.currentTarget)) return
       gesture.current = {
         id: event.pointerId,
         pointerType: event.pointerType,

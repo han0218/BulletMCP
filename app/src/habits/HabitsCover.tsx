@@ -18,6 +18,8 @@ export interface HabitsCoverProps {
   heatmaps: Record<string, Heatmap>
   heatmapMeta?: Record<string, HeatmapWindowMeta>
   today: string
+  enterFromRight?: boolean
+  enterMode?: 'from-journal' | 'from-detail' | null
   isHabitTodayReady?: (habit: Habit) => boolean
   onCreateHabit: () => void
   onSelectHabit: (habit: Habit) => void
@@ -375,12 +377,16 @@ export function HabitsCover({
   heatmaps,
   heatmapMeta,
   today,
+  enterFromRight = false,
+  enterMode = null,
   isHabitTodayReady,
   onCreateHabit,
   onSelectHabit,
   onCheckInToday,
   onTogglePause,
 }: HabitsCoverProps) {
+  const isFromJournal = enterMode === 'from-journal' || (enterMode === null && enterFromRight)
+  const isFromDetail = enterMode === 'from-detail'
   const [openSwipeId, setOpenSwipeId] = useState<string | null>(null)
   const todayDate = parseDate(today)
   const todayWeekday = isoWeekday(todayDate)
@@ -408,7 +414,11 @@ export function HabitsCover({
   const perfectStreak = computePerfectDayStreak(habits, heatmaps, today, 3650, heatmapMeta)
 
   return (
-    <div className="hl-screen" onClick={() => { if (openSwipeId) setOpenSwipeId(null) }}>
+    <div
+      className={`hl-screen${isFromDetail ? ' is-pop-from-detail' : ''}`}
+      data-enter-mode={enterMode ?? (isFromJournal ? 'from-journal' : undefined)}
+      onClick={() => { if (openSwipeId) setOpenSwipeId(null) }}
+    >
       <div className="hl-body">
         <section className="hl-masthead" aria-label="Today's overview">
           <div className="hl-masthead-row">
@@ -418,6 +428,10 @@ export function HabitsCover({
           <div className="hl-masthead-rule" aria-hidden="true" />
         </section>
 
+        <div
+          className={`view-stage${isFromJournal ? ' is-enter-from-right' : ''}`}
+          data-view-stage="habits"
+        >
         <section className="hl-overview" aria-label="Overview">
           <div className="hl-overview-label">OVERVIEW</div>
           <div className="hl-overview-grid">
@@ -642,6 +656,7 @@ export function HabitsCover({
             </ul>
           </section>
         )}
+        </div>
       </div>
     </div>
   )

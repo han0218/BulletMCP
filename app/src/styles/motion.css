@@ -1,0 +1,512 @@
+/* ==========================================================================
+   Unified Motion System — All @keyframes & Transition / Animation Rules
+   ========================================================================== */
+
+/* 1. Entry Lifecycle Motion (Tactile Check, In-Place Dissolve, Directional Nudge, Symmetric Restore) */
+/* In-place dissolve (Complete, Cancel, Delete, Restore): scale(0.985) + opacity 1 -> 0 over 210ms */
+.entry-container.is-dissolving,
+.entry-container.is-restore-dissolve {
+  pointer-events: none;
+  animation: entry-dissolve var(--motion-dissolve) var(--ease-dissolve) forwards;
+}
+@keyframes entry-dissolve {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+}
+
+/* Move Future (drawer-triggered): restrained +14px nudge + scale(0.99) + opacity 1 -> 0 over 210ms */
+.entry-container.is-move-future {
+  pointer-events: none;
+  animation: entry-nudge-right var(--motion-dissolve) var(--ease-dissolve) forwards;
+}
+@keyframes entry-nudge-right {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(14px, 0, 0) scale(0.99);
+  }
+}
+
+/* Move Past: restrained -14px nudge + scale(0.99) + opacity 1 -> 0 over 210ms */
+.entry-container.is-move-past {
+  pointer-events: none;
+  animation: entry-nudge-left var(--motion-dissolve) var(--ease-dissolve) forwards;
+}
+@keyframes entry-nudge-left {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(-14px, 0, 0) scale(0.99);
+  }
+}
+
+/* Real horizontal finger swipe past commit threshold: momentum fling off-screen */
+.entry-container.is-swipe-fling-right {
+  pointer-events: none;
+  animation: entry-swipe-fling-right var(--motion-dissolve) var(--ease-dissolve) forwards;
+}
+@keyframes entry-swipe-fling-right {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(100%, 0, 0);
+  }
+}
+
+/* Restore Enter (active list): in-place gentle reveal after 70ms delay */
+.entry-container.is-restore-entering {
+  animation: entry-restore-in var(--motion-restore-enter) var(--ease-spring) var(--motion-restore-delay) both;
+}
+@keyframes entry-restore-in {
+  from {
+    opacity: 0;
+    transform: scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* Symmetric Relay Enter (landing in manually-expanded archive): -14px scale(0.99) -> 0 scale(1), 240ms */
+.entry-container.is-relay-entering {
+  animation: entry-relay-in var(--motion-enter) var(--ease-spring) both;
+}
+@keyframes entry-relay-in {
+  from {
+    opacity: 0;
+    transform: translate3d(-14px, 0, 0) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* Standard New-Entry Enter */
+.entry-container.is-entering {
+  animation: entry-enter var(--motion-enter) var(--ease-spring) both;
+}
+@keyframes entry-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* Tactile checkbox micro-bounce (1 -> 0.84 -> 1.09 -> 1) + SVG checkmark stroke draw */
+.entry-row.is-check-pop .entry-mark {
+  animation: check-tactile-pop 220ms var(--ease-tactile) both;
+}
+@keyframes check-tactile-pop {
+  0% {
+    transform: scale(1);
+  }
+  30% {
+    transform: scale(0.84);
+  }
+  68% {
+    transform: scale(1.09);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+.entry-row.is-check-pop .entry-mark .lucide-square-check path {
+  stroke-dasharray: 20;
+  stroke-dashoffset: 20;
+  animation: check-stroke-draw 200ms var(--ease-tactile) 20ms forwards;
+}
+@keyframes check-stroke-draw {
+  from {
+    stroke-dashoffset: 20;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+.entry-row.is-completing .entry-mark,
+.entry-row.is-completing .entry-text,
+.entry-row.is-cancelling .entry-mark,
+.entry-row.is-cancelling .entry-text {
+  color: var(--soft);
+  opacity: 0.62;
+  transition:
+    color 160ms var(--ease-spring),
+    opacity 160ms var(--ease-spring);
+}
+.entry-row.is-completing .entry-text span,
+.entry-row.is-cancelling .entry-text span {
+  text-decoration: line-through;
+}
+
+/* 2. Archive Bar, Slot Switch, Year Detail Reveal & Digit Roll */
+.archive-tab.is-fold-appearing {
+  animation: fold-appear var(--motion-enter) var(--ease-spring) both;
+}
+@keyframes fold-appear {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.year-month-detail,
+.month-archive-slot {
+  animation: fold-body-in var(--motion-fast) var(--ease-spring) both;
+}
+@keyframes fold-body-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes archive-slot-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+@keyframes archive-switch-from-right {
+  from {
+    opacity: 0.38;
+    transform: translate3d(10px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+@keyframes archive-switch-from-left {
+  from {
+    opacity: 0.38;
+    transform: translate3d(-10px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+.archive-slot {
+  animation: archive-slot-in 160ms ease-out both;
+}
+
+.fold-count-slot.is-rolling-up::before,
+.fold-count-slot.is-rolling-down::before {
+  content: attr(data-prev-count);
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  pointer-events: none;
+}
+.fold-count-slot.is-rolling-up .fold-count-num {
+  animation: fold-digit-in-up var(--motion-digit) var(--ease-spring) both;
+}
+.fold-count-slot.is-rolling-up::before {
+  animation: fold-digit-out-up var(--motion-digit) var(--ease-spring) both;
+}
+.fold-count-slot.is-rolling-down .fold-count-num {
+  animation: fold-digit-in-down var(--motion-digit) var(--ease-spring) both;
+}
+.fold-count-slot.is-rolling-down::before {
+  animation: fold-digit-out-down var(--motion-digit) var(--ease-spring) both;
+}
+@keyframes fold-digit-in-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 100%, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+@keyframes fold-digit-out-up {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, -100%, 0);
+  }
+}
+@keyframes fold-digit-in-down {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -100%, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+@keyframes fold-digit-out-down {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, 100%, 0);
+  }
+}
+
+/* 3. Journal Habit Pill Tap Motion */
+.habit-pills button:active {
+  transform: scale(0.975);
+}
+.habit-pills button.is-tapped {
+  animation: habit-pill-press 220ms var(--ease-spring);
+}
+@keyframes habit-pill-press {
+  0% {
+    transform: scale(1);
+  }
+  35% {
+    transform: scale(0.975);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+/* 4. Journal <-> Habits & Scope Anchored View Transitions */
+@keyframes view-enter-from-right {
+  from {
+    opacity: 0;
+    transform: translate3d(12px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+@keyframes view-enter-from-left {
+  from {
+    opacity: 0;
+    transform: translate3d(-12px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+.view-stage.is-enter-from-right {
+  animation: view-enter-from-right var(--motion-view) var(--ease-spring) both;
+}
+.view-stage.is-enter-from-left {
+  animation: view-enter-from-left var(--motion-view) var(--ease-spring) both;
+}
+/* Archive slot directional switch overrides generic .view-stage */
+.archive-slot.view-stage.is-enter-from-right {
+  animation: archive-switch-from-right 200ms var(--ease-spring) both;
+}
+.archive-slot.view-stage.is-enter-from-left {
+  animation: archive-switch-from-left 200ms var(--ease-spring) both;
+}
+@media (min-width: 1100px) {
+  .day-view > .view-stage {
+    display: contents;
+  }
+  .day-view > .view-stage.is-enter-from-left > .mini,
+  .day-view > .view-stage.is-enter-from-left > .habits-strip,
+  .day-view > .view-stage.is-enter-from-left .log,
+  .day-view > .view-stage.is-enter-from-left .focus-card {
+    animation: view-enter-from-left var(--motion-view) var(--ease-spring) both;
+  }
+  .day-view > .view-stage.is-enter-from-right > .mini,
+  .day-view > .view-stage.is-enter-from-right > .habits-strip,
+  .day-view > .view-stage.is-enter-from-right .log,
+  .day-view > .view-stage.is-enter-from-right .focus-card {
+    animation: view-enter-from-right var(--motion-view) var(--ease-spring) both;
+  }
+}
+
+/* 5. Overlays, Bottom Drawer, Confirm Dialog, Toast & Update Progress */
+.modal-overlay {
+  animation: appear 0.18s ease-out;
+}
+@keyframes appear {
+  from {
+    opacity: 0;
+  }
+}
+
+.drawer-overlay {
+  animation: none;
+}
+.drawer-backdrop {
+  animation: drawer-backdrop-in var(--motion-sheet-in) var(--ease-spring) both;
+}
+.drawer-overlay.is-dragging .drawer-backdrop {
+  animation: none;
+  transition: none;
+}
+.drawer-overlay.is-closing .drawer-backdrop {
+  animation: drawer-backdrop-out var(--motion-sheet-out) var(--ease-dissolve) both;
+}
+@keyframes drawer-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes drawer-backdrop-out {
+  from {
+    opacity: var(--backdrop-start-opacity, 1);
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+.bottom-drawer {
+  animation: drawer-sheet-in var(--motion-sheet-in) var(--ease-spring) both;
+}
+.bottom-drawer.is-dragging {
+  animation: none;
+  transition: none;
+}
+.bottom-drawer.is-closing {
+  opacity: 1;
+  animation: drawer-sheet-out var(--motion-sheet-out) var(--ease-dissolve) both;
+  pointer-events: none;
+}
+@keyframes drawer-sheet-in {
+  from {
+    transform: translate3d(0, 100%, 0);
+  }
+  to {
+    transform: translate3d(0, 0, 0);
+  }
+}
+@keyframes drawer-sheet-out {
+  from {
+    transform: translate3d(0, var(--drawer-start-y, 0px), 0);
+    opacity: 1;
+  }
+  to {
+    transform: translate3d(0, 100%, 0);
+    opacity: 1;
+  }
+}
+
+.confirm-overlay {
+  animation: drawer-backdrop-in var(--motion-fast) var(--ease-spring) both;
+}
+.confirm-overlay.is-closing {
+  animation: drawer-backdrop-out var(--motion-confirm-out) ease-out both;
+  pointer-events: none;
+}
+.confirm-modal {
+  animation: confirm-modal-in var(--motion-fast) var(--ease-spring) both;
+}
+.confirm-overlay.is-closing .confirm-modal {
+  animation: confirm-modal-out var(--motion-confirm-out) ease-out both;
+}
+@keyframes confirm-modal-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes confirm-modal-out {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
+.toast {
+  animation: toast-in var(--motion-fast) var(--ease-spring) both;
+}
+.toast.is-closing {
+  animation: toast-out var(--motion-fast) var(--ease-spring) both;
+  pointer-events: none;
+}
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translate3d(-50%, 10px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+@keyframes toast-out {
+  from {
+    opacity: 1;
+    transform: translate3d(-50%, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(-50%, 10px, 0);
+  }
+}
+
+.update-progress-fill.is-indeterminate {
+  animation: update-indeterminate 1.2s ease-in-out infinite;
+}
+@keyframes update-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+/* Reduced Motion Preference */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::after,
+  *::before {
+    transition: none !important;
+    animation: none !important;
+  }
+}

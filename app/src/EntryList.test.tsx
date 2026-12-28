@@ -159,7 +159,7 @@ it.each(['capture failure','visibilitychange','pagehide'])('releases global scro
   }
 })
 
-it('hides MOVED FORWARD group when empty, groups migrated/scheduled entries separately, and shows forwarded tracking badges without counting in COMPLETED', () => {
+it('keeps archive bar persistent with dimmed disabled 0-count tabs, groups migrated/scheduled entries separately, and shows forwarded tracking badges without counting in COMPLETED', () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   container = document.createElement('div')
   document.body.append(container)
@@ -171,11 +171,19 @@ it('hides MOVED FORWARD group when empty, groups migrated/scheduled entries sepa
     ...overrides,
   })
 
-  // 1. No migrated/scheduled entries -> strictly no MOVED FORWARD fold rendered
+  // 1. No archived entries -> all 3 tabs still rendered without "0", dimmed & disabled, non-expandable
   act(() => root.render(
     <EntryList {...actions} entries={[make({ id: 'open1', title: 'Open' })]} openSwipe={null} setOpenSwipe={vi.fn()} />,
   ))
-  expect(container.querySelector('.fold-moved')).toBeNull()
+  const emptyTabs = Array.from(container.querySelectorAll<HTMLButtonElement>('.archive-tab'))
+  expect(emptyTabs.map(t => t.textContent)).toEqual(['Completed', 'Moved', 'Cancelled'])
+  expect(container.querySelectorAll('.archive-sep')).toHaveLength(2)
+  for (const tab of emptyTabs) {
+    expect(tab.disabled).toBe(true)
+    expect(tab.classList.contains('is-empty')).toBe(true)
+    act(() => tab.click())
+  }
+  expect(container.querySelector('.archive-slot')).toBeNull()
   expect(container.querySelectorAll('.entry-list .entry-container')).toHaveLength(1)
 
   // 2. With migrated (open target), scheduled (completed target), scheduled (deleted target), and completed entry
@@ -203,30 +211,34 @@ it('hides MOVED FORWARD group when empty, groups migrated/scheduled entries sepa
     />,
   ))
   expect(container.querySelectorAll('.entry-list > .entry-container')).toHaveLength(1)
-  const folds = Array.from(container.querySelectorAll('details.fold'))
-  expect(folds.map(f => f.querySelector('summary')?.textContent)).toEqual(['1 COMPLETED', '3 MOVED FORWARD'])
-  const movedFold = container.querySelector<HTMLDetailsElement>('.fold-moved')!
-  expect(movedFold.open).toBe(false)
-  const badges = Array.from(movedFold.querySelectorAll('.forwarded-badge')).map(el => ({
+  const tabs = Array.from(container.querySelectorAll<HTMLButtonElement>('.archive-tab'))
+  // Order strictly Completed · Moved · Cancelled (all 3 persistent; 0-count Cancelled hides "0" and stays dimmed/disabled)
+  expect(tabs.map(t => t.textContent)).toEqual(['Completed1', 'Moved3', 'Cancelled'])
+  expect(container.querySelector<HTMLButtonElement>('.archive-tab-cancelled')!.disabled).toBe(true)
+  const movedTab = container.querySelector<HTMLButtonElement>('.archive-tab-moved')!
+  expect(movedTab.getAttribute('aria-selected')).toBe('false')
+  expect(container.querySelector('.archive-slot')).toBeNull()
+
+  // Expanding Moved shows plain-text left-aligned rows (no prefix icons) with muted target date text
+  act(() => movedTab.click())
+  expect(movedTab.getAttribute('aria-selected')).toBe('true')
+  const movedSlot = container.querySelector<HTMLElement>('.archive-slot-moved')!
+  expect(movedSlot.querySelectorAll('.entry-mark')).toHaveLength(0)
+  const targets = Array.from(movedSlot.querySelectorAll('.forwarded-target')).map(el => ({
     text: el.textContent,
     completed: el.classList.contains('is-completed'),
     open: el.classList.contains('is-open'),
     deleted: el.classList.contains('is-deleted'),
   }))
-  expect(badges).toEqual([
-    { text: '→ W02', completed: false, open: true, deleted: false },
-    { text: '✓ Jan 5', completed: true, open: false, deleted: false },
+  expect(targets).toEqual([
+    { text: 'W02', completed: false, open: true, deleted: false },
+    { text: 'Jan 5', completed: true, open: false, deleted: false },
     { text: 'Deleted', completed: false, open: false, deleted: true },
   ])
-  // Completed forwarded target displays checked checkbox (SquareCheck)
-  const doneRow = movedFold.querySelector('[data-entry-id="mov2"]')!
+  const doneRow = movedSlot.querySelector('[data-entry-id="mov2"]')!
   expect(doneRow.querySelector('.entry-row')?.classList.contains('is-forwarded-done')).toBe(true)
-  expect(doneRow.querySelector('.entry-mark .lucide-square-check')).not.toBeNull()
-  // Deleted forwarded target displays unboxed X mark + strikethrough class + Deleted pill
-  const deletedRow = movedFold.querySelector('[data-entry-id="mov3"]')!
+  const deletedRow = movedSlot.querySelector('[data-entry-id="mov3"]')!
   expect(deletedRow.querySelector('.entry-row')?.classList.contains('is-forwarded-deleted')).toBe(true)
-  expect(deletedRow.querySelector('.entry-mark .mark-deleted')).not.toBeNull()
-  expect(deletedRow.querySelector('.entry-mark .lucide-square')).toBeNull()
 })
 
 it('switches the second right-swipe action to Restore for cancelled entries and restores to open on click', () => {
@@ -245,9 +257,9 @@ it('switches the second right-swipe action to Restore for cancelled entries and 
     return <EntryList entries={[cancelledEntry]} openSwipe={open} setOpenSwipe={setOpen} {...actions} />
   }
   act(() => root.render(<Example />))
-  const fold = container.querySelector<HTMLDetailsElement>('details.fold-cancelled')!
-  fold.open = true
-  const row = fold.querySelector<HTMLElement>('.gesture-row')!
+  act(() => container.querySelector<HTMLButtonElement>('.archive-tab-cancelled')!.click())
+  const slot = container.querySelector<HTMLElement>('.archive-slot-cancelled')!
+  const row = slot.querySelector<HTMLElement>('.gesture-row')!
   const pointer = (target: EventTarget, type: string, x: number) => {
     const e = new MouseEvent(type, { bubbles: true, button: 0, clientX: x, clientY: 0 })
     Object.defineProperty(e, 'pointerId', { value: 1 })
@@ -285,9 +297,9 @@ it('switches the first right-swipe action to Restore for completed entries and t
     return <EntryList entries={[completedEntry]} openSwipe={open} setOpenSwipe={setOpen} {...actions} />
   }
   act(() => root.render(<Example />))
-  const fold = container.querySelector<HTMLDetailsElement>('details.fold-completed')!
-  fold.open = true
-  const row = fold.querySelector<HTMLElement>('.gesture-row')!
+  act(() => container.querySelector<HTMLButtonElement>('.archive-tab-completed')!.click())
+  const slot = container.querySelector<HTMLElement>('.archive-slot-completed')!
+  const row = slot.querySelector<HTMLElement>('.gesture-row')!
   const pointer = (target: EventTarget, type: string, x: number) => {
     const e = new MouseEvent(type, { bubbles: true, button: 0, clientX: x, clientY: 0 })
     Object.defineProperty(e, 'pointerId', { value: 1 })
@@ -626,7 +638,6 @@ it('triggers Delete, Migrate, Complete, Cancel and Restore via global touchClick
       return <EntryList entries={[openItem, doneItem, cancelledItem]} openSwipe={open} setOpenSwipe={setOpen} {...actions} />
     }
     act(() => root.render(<Example />))
-    container.querySelectorAll<HTMLDetailsElement>('details.fold').forEach(fold => { fold.open = true })
 
     const dispatchPointer = (target: EventTarget, type: string, x: number, y = 10, pointerId = 10) => {
       target.dispatchEvent(new PointerEvent(type, {
@@ -655,8 +666,6 @@ it('triggers Delete, Migrate, Complete, Cancel and Restore via global touchClick
     }
 
     const openRow = container.querySelector<HTMLElement>('[data-entry-id="p-open"] .gesture-row')!
-    const doneRow = container.querySelector<HTMLElement>('[data-entry-id="p-done"] .gesture-row')!
-    const cancelledRow = container.querySelector<HTMLElement>('[data-entry-id="p-cancel"] .gesture-row')!
 
     // 1. Delete via touchClickFallback (does NOT fire synchronously on pointerup; fires once after 100ms), late click deduped
     swipeRow(openRow, 200, 110, 1)
@@ -709,6 +718,8 @@ it('triggers Delete, Migrate, Complete, Cancel and Restore via global touchClick
     expect(openRow.style.transform).toBe('translateX(0px)')
 
     // 5. Restore (completed entry) via touchClickFallback
+    act(() => container.querySelector<HTMLButtonElement>('.archive-tab-completed')!.click())
+    const doneRow = container.querySelector<HTMLElement>('[data-entry-id="p-done"] .gesture-row')!
     swipeRow(doneRow, 100, 190, 9)
     const restoreDoneBtn = doneRow.parentElement!.querySelector<HTMLButtonElement>('.swipe-actions-left .action-restore')!
     tapWithoutClick(restoreDoneBtn, 10, 0, 0)
@@ -718,6 +729,8 @@ it('triggers Delete, Migrate, Complete, Cancel and Restore via global touchClick
     expect(doneRow.style.transform).toBe('translateX(0px)')
 
     // 6. Restore (cancelled entry) via touchClickFallback
+    act(() => container.querySelector<HTMLButtonElement>('.archive-tab-cancelled')!.click())
+    const cancelledRow = container.querySelector<HTMLElement>('[data-entry-id="p-cancel"] .gesture-row')!
     swipeRow(cancelledRow, 100, 190, 11)
     const restoreCancelBtn = cancelledRow.parentElement!.querySelector<HTMLButtonElement>('.swipe-actions-left .action-restore')!
     tapWithoutClick(restoreCancelBtn, 12, 0, 0)
@@ -765,4 +778,106 @@ it('triggers Delete, Migrate, Complete, Cancel and Restore via global touchClick
   } finally {
     cleanupFallback()
   }
+})
+
+it('preserves exact row index during fast LAN delete dissolve, triggers swipe-fling only past full-swipe threshold, and rolls fold counter down on restore', () => {
+  vi.useFakeTimers()
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  container = document.createElement('div')
+  document.body.append(container)
+  root = createRoot(container)
+  const make = (id: string, status: Entry['status'] = 'open'): Entry => ({
+    ...entry(id),
+    parent_id: null,
+    status,
+    scope: 'day',
+    scope_key: '2026-12-20',
+  })
+
+  function Harness() {
+    const [items, setItems] = useState<Entry[]>([
+      make('a1', 'open'),
+      make('a2', 'open'),
+      make('a3', 'open'),
+      make('d1', 'completed'),
+      make('d2', 'completed'),
+    ])
+    const [openSwipe, setOpenSwipe] = useState<string | null>(null)
+    return (
+      <EntryList
+        entries={items}
+        openSwipe={openSwipe}
+        setOpenSwipe={setOpenSwipe}
+        onOpen={vi.fn()}
+        onStatus={(target, status) => {
+          setItems(prev => prev.map(item => (item.id === target.id ? { ...item, status: status as Entry['status'] } : item)))
+        }}
+        onDelete={target => {
+          // Simulate instant LAN delete returning before 210ms dissolve finishes
+          setItems(prev => prev.filter(item => item.id !== target.id))
+        }}
+        onMigrate={vi.fn()}
+        onDragStart={vi.fn()}
+        draggedEntryId={undefined}
+      />
+    )
+  }
+
+  act(() => root.render(<Harness />))
+  const pointer = (target: EventTarget, type: string, x: number) => {
+    const e = new MouseEvent(type, { bubbles: true, button: 0, clientX: x, clientY: 10 })
+    Object.defineProperty(e, 'pointerId', { value: 1 })
+    target.dispatchEvent(e)
+  }
+
+  // 1. Delete first row ('a1'): even though server removed it immediately, frozen snapshot holds it at index 0 (never teleports to end)
+  const firstRow = container.querySelector<HTMLElement>('[data-entry-id="a1"] .gesture-row')!
+  act(() => {
+    pointer(firstRow, 'pointerdown', 200)
+    pointer(document, 'pointermove', 120)
+    pointer(document, 'pointerup', 120)
+  })
+  act(() => {
+    container.querySelector<HTMLButtonElement>('[data-entry-id="a1"] .action-delete')!.click()
+  })
+  const idsDuringDelete = Array.from(container.querySelectorAll<HTMLElement>('.entry-list > .entry-container')).map(el => el.dataset.entryId)
+  expect(idsDuringDelete).toEqual(['a1', 'a2', 'a3'])
+  expect(container.querySelector<HTMLElement>('[data-entry-id="a1"]')?.dataset.exiting).toBe('deleting')
+  act(() => { vi.advanceTimersByTime(210) })
+  expect(Array.from(container.querySelectorAll<HTMLElement>('.entry-list > .entry-container')).map(el => el.dataset.entryId)).toEqual(['a2', 'a3'])
+
+  // 2. Real horizontal swipe past full-swipe threshold (>=160px) triggers swipe-fling-right
+  const secondRow = container.querySelector<HTMLElement>('[data-entry-id="a2"] .gesture-row')!
+  act(() => {
+    pointer(secondRow, 'pointerdown', 20)
+    pointer(document, 'pointermove', 200)
+    pointer(document, 'pointerup', 200)
+  })
+  expect(container.querySelector<HTMLElement>('[data-entry-id="a2"]')?.dataset.exiting).toBe('swipe-fling-right')
+  act(() => { vi.advanceTimersByTime(210) })
+  expect(container.querySelector('.archive-tab-completed')?.textContent).toBe('Completed3')
+
+  // 3. Restoring one of 3 completed items snaps back (150ms restore-hold), dissolves (210ms), and rolls fold counter down (-1)
+  act(() => container.querySelector<HTMLButtonElement>('.archive-tab-completed')!.click())
+  const completedSlot = container.querySelector<HTMLElement>('.archive-slot-completed')!
+  const doneRow = completedSlot.querySelector<HTMLElement>('[data-entry-id="d1"] .gesture-row')!
+  act(() => {
+    pointer(doneRow, 'pointerdown', 40)
+    pointer(document, 'pointermove', 120)
+    pointer(document, 'pointerup', 120)
+  })
+  act(() => {
+    completedSlot.querySelector<HTMLButtonElement>('[data-entry-id="d1"] .action-restore')!.click()
+  })
+  expect(completedSlot.querySelector<HTMLElement>('[data-entry-id="d1"]')?.dataset.exiting).toBe('restore-hold')
+  act(() => { vi.advanceTimersByTime(150) })
+  expect(completedSlot.querySelector<HTMLElement>('[data-entry-id="d1"]')?.dataset.exiting).toBe('restore-dissolve')
+  act(() => { vi.advanceTimersByTime(210) })
+  expect(container.querySelector('.archive-tab-completed')?.textContent).toBe('Completed2')
+  expect(container.querySelector('.archive-tab-completed .fold-count-slot')?.classList.contains('is-rolling-down')).toBe(true)
+  const restoredNode = container.querySelector<HTMLElement>('.entry-list [data-entry-id="d1"]')!
+  expect(restoredNode.dataset.restoreEnter).toBe('true')
+  expect(restoredNode.classList.contains('is-restore-entering')).toBe(true)
+  act(() => { vi.advanceTimersByTime(290) })
+  expect(container.querySelector<HTMLElement>('.entry-list [data-entry-id="d1"]')?.dataset.restoreEnter).toBeUndefined()
 })

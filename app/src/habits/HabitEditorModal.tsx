@@ -1,5 +1,7 @@
 import { Minus, Plus } from 'lucide-react'
-import { useEffect, useEffectEvent, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
+import type { CSSProperties } from 'react'
+import { BottomDrawer, type BottomDrawerHandle } from '../BottomDrawer'
 import type { Habit } from '../lib/types'
 import {
   DEFAULT_HABIT_COLOR,
@@ -28,7 +30,6 @@ export interface HabitEditorModalProps {
   onSubmit: (value: HabitFormPayload | null) => Promise<void>
 }
 
-const handledModalEsc = new WeakSet<Event>()
 const COLLAPSED_ICON_COUNT = 5
 
 export function HabitEditorModal({
@@ -54,32 +55,28 @@ export function HabitEditorModal({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
-  const closeRef = useRef<HTMLButtonElement>(null)
+  const drawerRef = useRef<BottomDrawerHandle>(null)
   const nameInputRef = useRef<HTMLInputElement>(null)
 
-  const handleSafeClose = useEffectEvent(() => {
+  const handleBeforeClose = () => {
+    if (busy) return false
+    setError('')
+    if (confirmingDelete) {
+      setConfirmingDelete(false)
+      return false
+    }
+    return true
+  }
+
+  const handleCancelClick = () => {
     if (busy) return
     setError('')
-    if (confirmingDelete) setConfirmingDelete(false)
-    else onClose()
-  })
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.isComposing || handledModalEsc.has(event)) return
-      const topClose = Array.from(document.querySelectorAll<HTMLButtonElement>('.modal-close, [data-modal-close]')).at(-1)
-      if (!closeRef.current || topClose !== closeRef.current) return
-      handledModalEsc.add(event)
-      event.preventDefault()
-      handleSafeClose()
+    if (confirmingDelete) {
+      setConfirmingDelete(false)
+      return
     }
-    document.addEventListener('keydown', onKeyDown)
-    window.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.removeEventListener('keydown', onKeyDown)
-      window.removeEventListener('keydown', onKeyDown)
-    }
-  }, [])
+    drawerRef.current?.requestClose()
+  }
 
   const runSubmit = async (payload: HabitFormPayload | null) => {
     if (busy) return
@@ -133,89 +130,90 @@ export function HabitEditorModal({
 
   if (habit && confirmingDelete) {
     return (
-      <div className="overlay hm-overlay" onClick={handleSafeClose}>
-        <div
-          className="hm-sheet hm-confirm"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="hm-delete-title"
-          onClick={event => event.stopPropagation()}
-        >
-          <div className="hm-header">
-            <button
-              ref={closeRef}
-              type="button"
-              className="hm-header-btn"
-              data-modal-close
-              disabled={busy}
-              onClick={handleSafeClose}
-            >
-              Cancel
-            </button>
-            <h2 id="hm-delete-title" className="hm-header-title">Delete habit</h2>
-            <span className="hm-header-spacer" aria-hidden="true" />
-          </div>
-          <div className="hm-confirm-body">
-            <p>"{habit.name}" and all check-in logs will be permanently deleted.</p>
-            {error && <p className="hm-error" role="alert">{error}</p>}
-            <div className="hm-confirm-actions">
-              <button
-                type="button"
-                className="hm-confirm-cancel"
-                disabled={busy}
-                onClick={handleSafeClose}
-              >
-                Keep
-              </button>
-              <button
-                type="button"
-                className="hm-confirm-danger"
-                disabled={busy}
-                onClick={() => void runSubmit(null)}
-              >
-                {busy ? 'Deleting…' : 'Delete'}
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    )
-  }
-
-  return (
-    <div className="overlay hm-overlay" onClick={handleSafeClose}>
-      <div
-        className="hm-sheet"
+      <BottomDrawer
+        ref={drawerRef}
+        onClose={onClose}
+        onBeforeClose={handleBeforeClose}
+        className="hm-sheet hm-drawer hm-confirm"
+        hideCloseButton
         role="dialog"
-        aria-modal="true"
-        aria-labelledby="hm-modal-title"
-        style={{ '--pick-color': color } as React.CSSProperties}
-        onClick={event => event.stopPropagation()}
+        ariaModal
+        ariaLabelledBy="hm-delete-title"
       >
         <div className="hm-header">
           <button
-            ref={closeRef}
             type="button"
             className="hm-header-btn"
             data-modal-close
             disabled={busy}
-            onClick={handleSafeClose}
+            onClick={handleCancelClick}
           >
             Cancel
           </button>
-          <h2 id="hm-modal-title" className="hm-header-title">
-            {habit ? 'Edit habit' : 'New habit'}
-          </h2>
-          <button
-            type="button"
-            className="hm-header-save"
-            style={{ color }}
-            disabled={!canSave}
-            onClick={handleSave}
-          >
-            {busy ? 'Saving…' : 'Save'}
-          </button>
+          <h2 id="hm-delete-title" className="hm-header-title">Delete habit</h2>
+          <span className="hm-header-spacer" aria-hidden="true" />
         </div>
+        <div className="hm-confirm-body">
+          <p>"{habit.name}" and all check-in logs will be permanently deleted.</p>
+          {error && <p className="hm-error" role="alert">{error}</p>}
+          <div className="hm-confirm-actions">
+            <button
+              type="button"
+              className="hm-confirm-cancel"
+              disabled={busy}
+              onClick={handleCancelClick}
+            >
+              Keep
+            </button>
+            <button
+              type="button"
+              className="hm-confirm-danger"
+              disabled={busy}
+              onClick={() => void runSubmit(null)}
+            >
+              {busy ? 'Deleting…' : 'Delete'}
+            </button>
+          </div>
+        </div>
+      </BottomDrawer>
+    )
+  }
+
+  return (
+    <BottomDrawer
+      ref={drawerRef}
+      onClose={onClose}
+      onBeforeClose={handleBeforeClose}
+      className="hm-sheet hm-drawer"
+      style={{ '--pick-color': color } as CSSProperties}
+      hideCloseButton
+      role="dialog"
+      ariaModal
+      ariaLabelledBy="hm-modal-title"
+    >
+      <div className="hm-header">
+        <button
+          type="button"
+          className="hm-header-btn"
+          data-modal-close
+          disabled={busy}
+          onClick={handleCancelClick}
+        >
+          Cancel
+        </button>
+        <h2 id="hm-modal-title" className="hm-header-title">
+          {habit ? 'Edit habit' : 'New habit'}
+        </h2>
+        <button
+          type="button"
+          className="hm-header-save"
+          style={{ color }}
+          disabled={!canSave}
+          onClick={handleSave}
+        >
+          {busy ? 'Saving…' : 'Save'}
+        </button>
+      </div>
 
         <form
           className="hm-body"
@@ -378,7 +376,6 @@ export function HabitEditorModal({
             </div>
           )}
         </form>
-      </div>
-    </div>
+    </BottomDrawer>
   )
 }

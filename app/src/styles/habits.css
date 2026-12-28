@@ -1,0 +1,146 @@
+/* Journal-Embedded Habits Strip & Luminous Progress Ring
+   (Full-page Habits Cover, Detail & Editor styles live in app/src/habits/habits.css) */
+
+.habits-strip {
+  border-bottom: 1px solid var(--line-subtle);
+  padding-bottom: 22px;
+  margin-bottom: 0;
+}
+.habits-strip > .section-label {
+  height: 42px;
+  display: flex;
+  align-items: flex-end;
+  padding: 0 0 12px;
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1;
+  letter-spacing: 0.14em;
+  color: #6e6960;
+}
+.habit-pills {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.habit-pills button {
+  min-width: 0;
+  min-height: 60px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  white-space: nowrap;
+  padding: 10px 14px;
+  background: var(--pill-surface);
+  border: 0;
+  border-radius: 12px;
+  text-align: left;
+  font-size: 14px;
+  touch-action: manipulation;
+  transition:
+    transform var(--motion-fast) var(--ease-spring),
+    background-color var(--motion-fast) var(--ease-spring);
+}
+.habit-pills button > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.habit-pills small {
+  display: block;
+  color: var(--soft);
+  margin-top: 4px;
+}
+
+/* Progress Ring (r=16 geometry, centered icon, 340ms luminous arc) */
+.ring {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  font-size: 14px;
+}
+.ring > svg:first-child,
+.ring > svg.ring-svg {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  stroke: currentColor;
+  fill: none;
+}
+.ring-track {
+  stroke: #343029;
+  stroke-width: 2.5;
+  fill: none;
+}
+.ring-progress {
+  stroke: currentColor;
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  fill: none;
+  transition:
+    stroke-dashoffset var(--motion-ring) var(--ease-spring),
+    opacity 200ms ease;
+}
+.ring-progress.is-empty {
+  opacity: 0;
+}
+.ring-icon {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  line-height: 1;
+  pointer-events: none;
+  color: var(--soft);
+  opacity: 0.78;
+  transform: scale(1);
+  transition:
+    color var(--motion-fast) var(--ease-spring),
+    opacity var(--motion-fast) var(--ease-spring),
+    transform var(--motion-fast) var(--ease-spring);
+}
+.ring-icon svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+.ring-icon.is-complete {
+  color: currentColor;
+  opacity: 1;
+}
+
+@media (hover: hover) {
+  .habit-pills button:hover {
+    background: #ffffff0c;
+    color: var(--ink);
+  }
+}
+
+@media (min-width: 1100px) {
+  .habits-strip {
+    grid-area: 4/2;
+    margin-top: 30px;
+    border: 0;
+  }
+  .habit-pills {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+  .habit-pills button {
+    background: none;
+    padding: 10px 5px;
+    border-radius: var(--radius-rail-item);
+  }
+}
+
+/* Continuous curvature (Squircle) progressive enhancement — Habits Strip */
+@supports (corner-shape: squircle) {
+  .habit-pills button {
+    corner-shape: squircle;
+  }
+}

@@ -1,18 +1,20 @@
 import { useTimelineSwipe } from './useTimelineSwipe'
-import { Plus, X, CalendarDays, CalendarRange, Calendar, LayoutGrid, Sparkle } from 'lucide-react'
-import {MiniCalendar, Mark, Ring} from './JournalUI'
+import { Plus, X, CalendarDays, CalendarRange, Calendar, LayoutGrid } from 'lucide-react'
+import {MiniCalendar, Mark, Ring, resolveRingColor} from './JournalUI'
 import { App as NativeApp } from '@capacitor/app'
 import { Capacitor } from '@capacitor/core'
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
-import type { FocusEvent as ReactFocusEvent } from 'react'
+import type { CSSProperties, FocusEvent as ReactFocusEvent } from 'react'
+import { BottomDrawer, type BottomDrawerHandle } from './BottomDrawer'
+import { MOTION, prefersReducedMotion, scheduleFlip } from './motion'
 import { useJournal } from './store'
 import { ApiError } from './lib/storage'
 import type { Api } from './lib/storage'
 import { shortSha256Hex } from './lib/hash'
-import { addDays, dateKey, dateKeyInTimeZone, keyFor, parseDate, weekDays } from './lib/date'
+import { addDays, dateKey, dateKeyInTimeZone, entryBaseDate, keyFor, parseDate, weekDays } from './lib/date'
 import { applyTheme, loadTheme, saveTheme, THEMES, type ThemeId } from './lib/theme'
 import type { Connection, DailyFocus, Entry, EntryType, Habit, Heatmap, Scope } from './lib/types'
-import { EntryList } from './EntryList'
+import { EntryList, type ExternalMoveExit } from './EntryList'
 import { DeleteCascadeModal, MoveForwardModal, ReassignConfirmModal } from './MoveForwardModal'
 import { useEntryDrag, type MoveTarget } from './useEntryDrag'
 import { useDraft, type Draft } from './useDraft'
@@ -29,9 +31,13 @@ import {
   type AppVersionInfo,
   type AvailableUpdate,
   type DownloadProgress,
+  type UpdateCheckResult,
 } from './appUpdater'
+import pkg from '../package.json'
 import './style.css'
 import './habits/habits.css'
+
+const FALLBACK_APP_VERSION = pkg.version
 
 const HABIT_CHECKIN_DEBOUNCE_MS = 400
 const COVER_HEATMAP_DAYS = 14
@@ -61,6 +67,42 @@ export function pendingHabitLogsStorageKey(
 ): string {
   const bucket = habitLogStorageBucket(serverUrl, userId, token)
   return bucket ? `${PENDING_HABIT_LOGS_KEY_PREFIX}${bucket}` : ''
+}
+
+function tokenFallbackHabitLogBucket(serverUrl: string, token: string): string {
+  const normalizedUrl = serverUrl.replace(/\/$/, '')
+  if (!normalizedUrl || !token) return ''
+  return `${normalizedUrl}|t:${shortSha256Hex(token, 16)}`
+}
+
+function migratePersistedHabitLogBucket(fromBucket: string, toBucket: string): number {
+  if (!fromBucket || !toBucket || fromBucket === toBucket) return 0
+  const fromEntries = readPersistedHabitLogs(fromBucket)
+  const keys = Object.keys(fromEntries)
+  if (keys.length === 0) return 0
+  try {
+    const merged = readPersistedHabitLogs(toBucket)
+    for (const [key, intent] of Object.entries(fromEntries)) {
+      const existing = merged[key]
+      if (!existing || intent.updatedAt > existing.updatedAt) {
+        merged[key] = intent
+      }
+    }
+    localStorage.setItem(`${PENDING_HABIT_LOGS_KEY_PREFIX}${toBucket}`, JSON.stringify(merged))
+    localStorage.removeItem(`${PENDING_HABIT_LOGS_KEY_PREFIX}${fromBucket}`)
+    return keys.length
+  } catch {
+    return 0
+  }
+}
+
+function clearPersistedHabitLogBucket(bucket: string) {
+  if (!bucket) return
+  try {
+    localStorage.removeItem(`${PENDING_HABIT_LOGS_KEY_PREFIX}${bucket}`)
+  } catch {
+    // Ignore storage quota or private browsing errors.
+  }
 }
 
 interface PersistedHabitLogIntent {
@@ -163,8 +205,9 @@ interface HabitLogQueueEntry {
   retryCount: number
   timer?: number
   flushRequested?: boolean
-  drainPromise?: Promise<void>
-  resolveDrain?: () => void
+  abortOnDefer?: boolean
+  drainPromise?: Promise<boolean>
+  resolveDrain?: (flushed: boolean) => void
 }
 
 interface SetHabitCountOptions {
@@ -194,6 +237,23 @@ function sameEntryChildren(a?: Entry[], b?: Entry[]): boolean {
 }
 
 const scopes: Scope[] = ['day','week','month','year']
+const SCOPE_RANK: Record<Scope, number> = { day: 0, week: 1, month: 2, year: 3 }
+const TOAST_EXIT_MS = MOTION.TOAST_EXIT_MS
+
+export function getMoveDirection(
+  fromScope: Scope,
+  fromKey: string,
+  toScope: Scope,
+  toKey: string,
+  fallbackToday: string,
+): 'future' | 'past' {
+  const fromTime = entryBaseDate({ scope: fromScope, scope_key: fromKey }, fallbackToday).getTime()
+  const toTime = entryBaseDate({ scope: toScope, scope_key: toKey }, fallbackToday).getTime()
+  if (toTime > fromTime) return 'future'
+  if (toTime < fromTime) return 'past'
+  return SCOPE_RANK[toScope] >= SCOPE_RANK[fromScope] ? 'future' : 'past'
+}
+
 const title = (value: string) => value[0].toUpperCase()+value.slice(1)
 const shortDate = (date: Date) => date.toLocaleDateString('en-US',{month:'short',day:'numeric',weekday:'short'})
 const weekdays = ['S','M','T','W','T','F','S']
@@ -203,8 +263,35 @@ export default function App() {
   const today = () => journal.today
   const { api, scope, date, entries, habits, focus } = journal
   const [page, setPage] = useState<'timeline'|'habits'>('timeline')
+  const [journalEnterDir, setJournalEnterDir] = useState<'left' | 'right' | null>(null)
+  const [habitsCoverEnterMode, setHabitsCoverEnterMode] = useState<'from-journal' | 'from-detail' | null>(null)
   const pageRef = useRef(page)
   pageRef.current = page
+  const [tappedHabitId, setTappedHabitId] = useState<string | null>(null)
+  const tappedHabitTimerRef = useRef<number | undefined>(undefined)
+  const changeScope = (nextScope: Scope) => {
+    if (nextScope !== scope) {
+      setJournalEnterDir(SCOPE_RANK[nextScope] > SCOPE_RANK[scope] ? 'right' : 'left')
+    }
+    journal.setScope(nextScope)
+  }
+  const closeHabitDetail = () => {
+    flushAllPendingHabitLogs()
+    setHabitsCoverEnterMode('from-detail')
+    setSelectedHabitId(null)
+  }
+  const navigatePage = (next: 'timeline' | 'habits') => {
+    if (next === pageRef.current) return
+    if (next === 'timeline') {
+      flushAllPendingHabitLogs()
+      setSelectedHabitId(null)
+      setHabitsCoverEnterMode(null)
+      setJournalEnterDir('left')
+    } else {
+      setHabitsCoverEnterMode('from-journal')
+    }
+    setPage(next)
+  }
   const [theme, setTheme] = useState<ThemeId>(() => loadTheme())
   useEffect(() => {
     applyTheme(theme)
@@ -222,11 +309,9 @@ export default function App() {
     if (close) {
       close.click()
     } else if (page === 'habits' && selectedHabitId) {
-      flushAllPendingHabitLogs()
-      setSelectedHabitId(null)
+      closeHabitDetail()
     } else if (page !== 'timeline') {
-      flushAllPendingHabitLogs()
-      setPage('timeline')
+      navigatePage('timeline')
     } else {
       flushAllPendingHabitLogs({ urgent: true })
       void NativeApp.minimizeApp()
@@ -248,7 +333,10 @@ export default function App() {
   const [newEntry, setNewEntry] = useState(false)
   const [detail, setDetail] = useState<Entry | null>(null)
   const [migrate, setMigrate] = useState<Entry | null>(null)
+  const moveDrawerRef = useRef<BottomDrawerHandle>(null)
   const [reassignConfirm, setReassignConfirm] = useState<{ entry: Entry; scope: Scope; key: string } | null>(null)
+  const [reassignClosing, setReassignClosing] = useState(false)
+  const reassignExitTimerRef = useRef<number | undefined>(undefined)
   const [reassignBusy, setReassignBusy] = useState(false)
   const [deleteConfirm, setDeleteConfirm] = useState<{ entry: Entry; onDone?: () => void } | null>(null)
   const [deleteBusy, setDeleteBusy] = useState(false)
@@ -257,9 +345,44 @@ export default function App() {
   const [updateModalOpen, setUpdateModalOpen] = useState(false)
   const dismissedUpdateCodeRef = useRef<number | null>(null)
   const checkedUpdateConnectionRef = useRef<string | null>(null)
+  const updateCheckSeqRef = useRef(0)
+  const runUpdateCheck = async (
+    targetApi: Api,
+    mode: 'auto' | 'manual',
+  ): Promise<
+    | { stale: true }
+    | { stale: false; result: UpdateCheckResult }
+    | { stale: false; error: unknown }
+  > => {
+    const seq = ++updateCheckSeqRef.current
+    const checkKey = `${targetApi.connection.url.replace(/\/$/, '')}|${targetApi.connection.token}`
+    try {
+      const result = await checkForAppUpdate(targetApi)
+      if (updateCheckSeqRef.current !== seq) return { stale: true }
+      if (result.status === 'up_to_date' || result.status === 'available') {
+        checkedUpdateConnectionRef.current = checkKey
+        setLocalAppVersion(result.local)
+      }
+      if (result.status === 'available') {
+        if (mode === 'manual' || dismissedUpdateCodeRef.current !== result.update.versionCode) {
+          setAvailableUpdate(result.update)
+          setUpdateModalOpen(true)
+        }
+      }
+      return { stale: false, result }
+    } catch (error) {
+      if (updateCheckSeqRef.current !== seq) return { stale: true }
+      return { stale: false, error }
+    }
+  }
   const [toast, setToast] = useState<{ entry: Entry; cascadedIds?: string[]; deletedAt?: number } | null>(null)
+  const [toastClosing, setToastClosing] = useState(false)
   const toastTimerRef = useRef<number | undefined>(undefined)
+  const toastExitTimerRef = useRef<number | undefined>(undefined)
   const activeToast = useRef<{ entry: Entry; cascadedIds?: string[]; deletedAt?: number } | null>(null)
+  const [exitingMoves, setExitingMoves] = useState<Record<string, ExternalMoveExit>>({})
+  const moveExitTimersRef = useRef<Map<string, { tDelay?: number; tAnim?: number }>>(new Map())
+  const pendingMoveAfterCloseRef = useRef<{ entry: Entry; scope: Scope; key: string } | null>(null)
   const mounted = useRef(false)
   const [failure, setFailure] = useState<{ id: number; text: string } | null>(null)
   const failureIdRef = useRef(0)
@@ -297,6 +420,7 @@ export default function App() {
     : ''
   const habitLogBucketRef = useRef(habitLogBucket)
   habitLogBucketRef.current = habitLogBucket
+  const [legacyPendingCount, setLegacyPendingCount] = useState(0)
 
   const trackHeatmapRequestStart = (habitId: string, seq: number) => {
     let set = inFlightHeatmapSeqsRef.current.get(habitId)
@@ -321,16 +445,18 @@ export default function App() {
     return false
   }
 
-  const run = async (action: () => Promise<unknown>) => {
+  const run = async (action: () => Promise<unknown>): Promise<boolean> => {
     const mutation = journal.beginResourceMutation('entries')
     try {
       await action()
       mutation.succeed()
       await journal.refresh({ force: true, resources: ['entries', 'badges'] })
       clearFailure()
+      return true
     } catch (error) {
       mutation.fail()
       reportFailure(error instanceof Error ? error.message : 'Something went wrong')
+      return false
     }
   }
   useEffect(() => {
@@ -343,7 +469,10 @@ export default function App() {
   useEffect(() => {
     for (const entry of habitLogQueueRef.current.values()) {
       window.clearTimeout(entry.timer)
-      entry.resolveDrain?.()
+      const resolve = entry.resolveDrain
+      entry.drainPromise = undefined
+      entry.resolveDrain = undefined
+      resolve?.(false)
     }
     habitLogQueueRef.current.clear()
     heatmapMinSeqRef.current.clear()
@@ -352,11 +481,24 @@ export default function App() {
     lastHabitHardRevisionRef.current = -1
     lastHabitFetchTodayRef.current = ''
     setHeatmapRecords({})
+    setLegacyPendingCount(0)
   }, [api])
 
   const hydrateAndReplayPersistedHabitLogs = useEffectEvent((resetRetries = false) => {
     const source = habitLogBucketRef.current
     if (!api || !source || !journal.contextReady || journal.authError) return
+    if (journal.userId?.trim() && api.connection.token) {
+      const fallbackBucket = tokenFallbackHabitLogBucket(api.connection.url, api.connection.token)
+      if (fallbackBucket && fallbackBucket !== source) {
+        migratePersistedHabitLogBucket(fallbackBucket, source)
+      }
+    }
+    const legacyBucket = api.connection.url.replace(/\/$/, '')
+    if (legacyBucket && legacyBucket !== source) {
+      setLegacyPendingCount(Object.keys(readPersistedHabitLogs(legacyBucket)).length)
+    } else {
+      setLegacyPendingCount(0)
+    }
     const persisted = readPersistedHabitLogs(source)
     for (const [key, intent] of Object.entries(persisted)) {
       if (intent.day > todayRef.current) {
@@ -683,21 +825,8 @@ export default function App() {
     if (!isAndroidUpdaterSupported() || !api || !journal.connected || journal.authError) return
     const checkKey = `${api.connection.url.replace(/\/$/, '')}|${api.connection.token}`
     if (checkedUpdateConnectionRef.current === checkKey) return
-    let active = true
-    void checkForAppUpdate(api)
-      .then(result => {
-        if (!active) return
-        if (result.status === 'up_to_date' || result.status === 'available') {
-          checkedUpdateConnectionRef.current = checkKey
-          setLocalAppVersion(result.local)
-        }
-        if (result.status === 'available' && dismissedUpdateCodeRef.current !== result.update.versionCode) {
-          setAvailableUpdate(result.update)
-          setUpdateModalOpen(true)
-        }
-      })
-      .catch(() => {})
-    return () => { active = false }
+    void runUpdateCheck(api, 'auto')
+    return () => { updateCheckSeqRef.current += 1 }
   }, [api, journal.connected, journal.authError])
   const applyLocalHabitCount = (habit: Habit, day: string, nextCount: number) => {
     const currentToday = todayRef.current
@@ -763,11 +892,18 @@ export default function App() {
 
   const dispatchHabitLogPut = useEffectEvent(async (key: string, entry: HabitLogQueueEntry): Promise<void> => {
     if (!api) return
+    const settleDrain = (flushed: boolean) => {
+      const resolve = entry.resolveDrain
+      entry.drainPromise = undefined
+      entry.resolveDrain = undefined
+      entry.abortOnDefer = false
+      resolve?.(flushed)
+    }
     const finishQueueEntry = () => {
       if (habitLogQueueRef.current.get(key) === entry) {
         habitLogQueueRef.current.delete(key)
       }
-      entry.resolveDrain?.()
+      settleDrain(true)
     }
 
     const sentCount = entry.desiredCount
@@ -838,7 +974,10 @@ export default function App() {
 
       if (!mounted.current) {
         // Preserve persisted intent in localStorage when a request aborts during unload/unmount.
-        finishQueueEntry()
+        if (habitLogQueueRef.current.get(key) === entry) {
+          habitLogQueueRef.current.delete(key)
+        }
+        settleDrain(false)
         return
       }
 
@@ -865,6 +1004,7 @@ export default function App() {
           entry.timer = window.setTimeout(() => {
             void flushHabitLogKey(key)
           }, retryDelayMs)
+          if (entry.abortOnDefer) settleDrain(false)
         }
         return
       }
@@ -880,6 +1020,9 @@ export default function App() {
             entry.timer = undefined
             void flushHabitLogKey(key)
           }, backoffMs)
+          if (entry.abortOnDefer) settleDrain(false)
+        } else {
+          settleDrain(false)
         }
         return
       }
@@ -915,23 +1058,31 @@ export default function App() {
 
   const flushHabitLogKey = useEffectEvent(async (
     key: string,
-    options?: { urgent?: boolean },
-  ): Promise<void> => {
+    options?: { urgent?: boolean; abortIfDeferred?: boolean },
+  ): Promise<boolean> => {
     const entry = habitLogQueueRef.current.get(key)
-    if (!entry) return
+    if (!entry) return true
     if (entry.timer !== undefined) {
       window.clearTimeout(entry.timer)
       entry.timer = undefined
     }
-    if (!api) return
+    if (!api) return false
+    if (options?.abortIfDeferred) entry.abortOnDefer = true
     if (!entry.drainPromise) {
-      entry.drainPromise = new Promise<void>(resolve => { entry.resolveDrain = resolve })
+      entry.drainPromise = new Promise<boolean>(resolve => { entry.resolveDrain = resolve })
+    }
+    const settleDrain = (flushed: boolean) => {
+      const resolve = entry.resolveDrain
+      entry.drainPromise = undefined
+      entry.resolveDrain = undefined
+      entry.abortOnDefer = false
+      resolve?.(flushed)
     }
     const finishQueueEntry = () => {
       if (habitLogQueueRef.current.get(key) === entry) {
         habitLogQueueRef.current.delete(key)
       }
-      entry.resolveDrain?.()
+      settleDrain(true)
     }
 
     if (entry.phase === 'putting') {
@@ -947,7 +1098,7 @@ export default function App() {
       entry.contextCheckToken++
       deletePersistedHabitLogIfMatching(habitLogBucketRef.current, key, entry.intentVersion)
       finishQueueEntry()
-      return
+      return true
     }
 
     // Never bypass an active 429 cooldown even on urgent background/pagehide flushes:
@@ -962,6 +1113,10 @@ export default function App() {
         entry.timer = undefined
         void flushHabitLogKey(key)
       }, waitMs)
+      if (options?.abortIfDeferred || entry.abortOnDefer) {
+        settleDrain(false)
+        return false
+      }
       return entry.drainPromise
     }
 
@@ -978,10 +1133,10 @@ export default function App() {
             reportFailure('Date updated. Please confirm today’s check-in.')
           }
           void journal.syncContext()
-          return
+          return true
         }
         await dispatchHabitLogPut(key, entry)
-        return
+        return !habitLogQueueRef.current.has(key)
       }
       entry.flushRequested = true
       return entry.drainPromise
@@ -996,7 +1151,7 @@ export default function App() {
         reportFailure('Date updated. Please confirm today’s check-in.')
       }
       void journal.syncContext()
-      return
+      return true
     }
 
     // Confirm server's current date before committing a "today" check-in when not in urgent unload flush.
@@ -1005,7 +1160,7 @@ export default function App() {
       const myToken = ++entry.contextCheckToken
       const serverToday = await journal.confirmServerToday()
       if (entry.contextCheckToken !== myToken) {
-        return entry.drainPromise
+        return entry.drainPromise ?? !habitLogQueueRef.current.has(key)
       }
       if (!serverToday) {
         entry.phase = 'idle'
@@ -1015,6 +1170,10 @@ export default function App() {
             entry.timer = undefined
             void flushHabitLogKey(key)
           }, waitMs)
+          if (options?.abortIfDeferred || entry.abortOnDefer) {
+            settleDrain(false)
+            return false
+          }
         } else if (
           mounted.current
           && navigator.onLine
@@ -1027,8 +1186,15 @@ export default function App() {
             entry.timer = undefined
             void flushHabitLogKey(key)
           }, backoffMs)
+          if (options?.abortIfDeferred || entry.abortOnDefer) {
+            settleDrain(false)
+            return false
+          }
+        } else {
+          settleDrain(false)
+          return false
         }
-        return entry.drainPromise
+        return entry.drainPromise ?? false
       }
       if (serverToday !== entry.day) {
         entry.phase = 'idle'
@@ -1038,7 +1204,7 @@ export default function App() {
           applyLocalHabitCount(entry.habit, entry.day, entry.confirmedCount)
           reportFailure('Date updated. Please confirm today’s check-in.')
         }
-        return
+        return true
       }
       entry.retryCount = 0
       if (api.isRateLimited()) {
@@ -1048,11 +1214,16 @@ export default function App() {
           entry.timer = undefined
           void flushHabitLogKey(key)
         }, waitMs)
-        return entry.drainPromise
+        if (options?.abortIfDeferred || entry.abortOnDefer) {
+          settleDrain(false)
+          return false
+        }
+        return entry.drainPromise ?? false
       }
     }
 
     await dispatchHabitLogPut(key, entry)
+    return !habitLogQueueRef.current.has(key)
   })
 
   const flushAllPendingHabitLogs = useEffectEvent((options?: { urgent?: boolean }) => {
@@ -1077,6 +1248,14 @@ export default function App() {
       flushAllPendingHabitLogs({ urgent: true })
       mounted.current = false
       window.clearTimeout(toastTimerRef.current)
+      window.clearTimeout(toastExitTimerRef.current)
+      window.clearTimeout(reassignExitTimerRef.current)
+      window.clearTimeout(tappedHabitTimerRef.current)
+      for (const timers of moveExitTimersRef.current.values()) {
+        window.clearTimeout(timers.tDelay)
+        window.clearTimeout(timers.tAnim)
+      }
+      moveExitTimersRef.current.clear()
     }
   }, [])
   useEffect(() => {
@@ -1212,12 +1391,14 @@ export default function App() {
     setHabitCountOptimistic(habit, day, nextCount, options)
   }
 
-  const flushHabitLogsForHabit = async (habitId: string) => {
+  const flushHabitLogsForHabit = async (habitId: string): Promise<boolean> => {
     for (const key of [...habitLogQueueRef.current.keys()]) {
       if (key.startsWith(`${habitId}:`)) {
-        await flushHabitLogKey(key)
+        const flushed = await flushHabitLogKey(key, { abortIfDeferred: true })
+        if (!flushed) return false
       }
     }
+    return true
   }
 
   const toggleHabitPause = (habit: Habit) => {
@@ -1225,7 +1406,11 @@ export default function App() {
     const nextArchived = habit.archived ? 0 : 1
     void (async () => {
       if (nextArchived === 1) {
-        await flushHabitLogsForHabit(habit.id)
+        const flushed = await flushHabitLogsForHabit(habit.id)
+        if (!flushed) {
+          reportFailure('Could not sync pending check-in before pausing. Please try again.')
+          return
+        }
       }
       setAllHabits(prev => prev.map(item => item.id === habit.id ? { ...item, archived: nextArchived } : item))
       const mutation = journal.beginResourceMutation('habits')
@@ -1247,22 +1432,131 @@ export default function App() {
       }
     })()
   }
+  const openReassignConfirm = (next: { entry: Entry; scope: Scope; key: string }) => {
+    window.clearTimeout(reassignExitTimerRef.current)
+    reassignExitTimerRef.current = undefined
+    setReassignClosing(false)
+    setReassignConfirm(next)
+  }
+  const closeReassignConfirm = (afterClose?: () => void) => {
+    window.clearTimeout(reassignExitTimerRef.current)
+    reassignExitTimerRef.current = undefined
+    if (prefersReducedMotion()) {
+      setReassignClosing(false)
+      setReassignConfirm(null)
+      afterClose?.()
+      return
+    }
+    setReassignClosing(true)
+    reassignExitTimerRef.current = window.setTimeout(() => {
+      reassignExitTimerRef.current = undefined
+      setReassignClosing(false)
+      setReassignConfirm(null)
+      afterClose?.()
+    }, MOTION.CONFIRM_EXIT_MS)
+  }
   const clearToast = () => {
     window.clearTimeout(toastTimerRef.current)
+    window.clearTimeout(toastExitTimerRef.current)
     activeToast.current = null
-    setToast(null)
+    if (prefersReducedMotion()) {
+      setToastClosing(false)
+      setToast(null)
+      return
+    }
+    setToastClosing(true)
+    toastExitTimerRef.current = window.setTimeout(() => {
+      toastExitTimerRef.current = undefined
+      setToastClosing(false)
+      setToast(null)
+    }, TOAST_EXIT_MS)
   }
   const showDeleted = (entry: Entry, cascadedIds?: string[], deletedAt?: number) => {
     if (!mounted.current) return
     window.clearTimeout(toastTimerRef.current)
+    window.clearTimeout(toastExitTimerRef.current)
     const next = {
       entry,
       ...(cascadedIds?.length ? { cascadedIds } : {}),
       ...(deletedAt ? { deletedAt } : {}),
     }
     activeToast.current = next
+    setToastClosing(false)
     setToast(next)
     toastTimerRef.current = window.setTimeout(clearToast, 5000)
+  }
+  const clearExitingMove = (entryId: string, withFlip = true) => {
+    const timers = moveExitTimersRef.current.get(entryId)
+    if (timers) {
+      window.clearTimeout(timers.tDelay)
+      window.clearTimeout(timers.tAnim)
+      moveExitTimersRef.current.delete(entryId)
+    }
+    if (withFlip) scheduleFlip()
+    setExitingMoves(prev => {
+      if (!(entryId in prev)) return prev
+      const next = { ...prev }
+      delete next[entryId]
+      return next
+    })
+  }
+  const startRelayMigrate = (targetEntry: Entry, targetScope: Scope, targetKey: string) => {
+    if (prefersReducedMotion()) {
+      void run(async () => {
+        await api!.request(`/api/entries/${targetEntry.id}/migrate`, 'POST', { scope: targetScope, scope_key: targetKey })
+      })
+      return
+    }
+    const existingTimers = moveExitTimersRef.current.get(targetEntry.id)
+    if (existingTimers) {
+      window.clearTimeout(existingTimers.tDelay)
+      window.clearTimeout(existingTimers.tAnim)
+    }
+    const direction = getMoveDirection(targetEntry.scope, targetEntry.scope_key, targetScope, targetKey, today())
+    const kind = direction === 'future' ? 'move-future' : 'move-past'
+    const snapshot: Entry = { ...targetEntry }
+    const sourceListKey = `${targetEntry.scope}:${targetEntry.scope_key}`
+    const timers: { tDelay?: number; tAnim?: number } = {}
+    moveExitTimersRef.current.set(targetEntry.id, timers)
+
+    timers.tDelay = window.setTimeout(() => {
+      timers.tDelay = undefined
+      let animDone = false
+      let postSucceeded = false
+      let settled = false
+      const finishRelay = () => {
+        if (settled || !animDone || !postSucceeded) return
+        settled = true
+        setExitingMoves(prev => (
+          prev[targetEntry.id]
+            ? { ...prev, [targetEntry.id]: { ...prev[targetEntry.id], readyToClear: true } }
+            : prev
+        ))
+        scheduleFlip()
+        void journal.refresh({ force: true, resources: ['entries', 'badges'] }).finally(() => {
+          clearExitingMove(targetEntry.id, false)
+        })
+      }
+      setExitingMoves(prev => ({ ...prev, [targetEntry.id]: { kind, snapshot, sourceListKey } }))
+      timers.tAnim = window.setTimeout(() => {
+        timers.tAnim = undefined
+        animDone = true
+        finishRelay()
+      }, MOTION.DISSOLVE_MS)
+      const mutation = journal.beginResourceMutation('entries')
+      void api!.request(`/api/entries/${targetEntry.id}/migrate`, 'POST', { scope: targetScope, scope_key: targetKey })
+        .then(() => {
+          mutation.succeed()
+          clearFailure()
+          postSucceeded = true
+          finishRelay()
+        })
+        .catch(error => {
+          mutation.fail()
+          clearExitingMove(targetEntry.id, false)
+          reportFailure(error instanceof Error ? error.message : 'Something went wrong')
+        })
+    }, MOTION.MOVE_AFTER_DRAWER_MS)
   }
   const hasActiveForwardedTarget = (entry: Entry) =>
     (entry.status === 'migrated' || entry.status === 'scheduled')
@@ -1273,12 +1567,36 @@ export default function App() {
       setDeleteConfirm({ entry })
       return
     }
-    void run(async () => { await api!.request(`/api/entries/${entry.id}`,'DELETE'); showDeleted(entry) })
+    return run(async () => { await api!.request(`/api/entries/${entry.id}`,'DELETE'); showDeleted(entry) })
   }
   const editStatus = (entry: Entry, status: string) => run(() => api!.request(`/api/entries/${entry.id}`,'PATCH',{status}))
   const items = (filter: (entry: Entry) => boolean) => entries.filter(filter)
   const [openSwipe, setOpenSwipe] = useState<string | null>(null)
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set())
+  const [expandedMonthDays, setExpandedMonthDays] = useState<Set<string>>(() => new Set())
+  const [expandedYearMonth, setExpandedYearMonth] = useState<string | null>(null)
+  const yearDetailRef = useRef<HTMLElement>(null)
+  const currentPeriodKey = keyFor(scope, date)
+  useEffect(() => {
+    setExpandedMonthDays(new Set())
+    setExpandedYearMonth(null)
+  }, [scope, currentPeriodKey])
+  useEffect(() => {
+    if (!expandedYearMonth) return
+    const frame = window.requestAnimationFrame(() => {
+      yearDetailRef.current?.scrollIntoView({
+        behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+        block: 'nearest',
+      })
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [expandedYearMonth])
+  const toggleMonthDayArchived = (dayKey: string) => setExpandedMonthDays(prev => {
+    const next = new Set(prev)
+    if (next.has(dayKey)) next.delete(dayKey)
+    else next.add(dayKey)
+    return next
+  })
   const toggleExpand = (id: string) => setExpandedIds(prev => {
     const next = new Set(prev)
     if (next.has(id)) next.delete(id)
@@ -1319,8 +1637,31 @@ export default function App() {
       }
     })()
   }
-  const drag = useEntryDrag(move, journal.setScope)
-  const renderRows = (list: Entry[], listScope: Scope, listKey: string) => <EntryList entries={list} dropIndicator={drag.indicator?.scope === listScope && drag.indicator.key === listKey ? drag.indicator : null} expandedIds={expandedIds} onToggleExpand={toggleExpand} openSwipe={openSwipe} setOpenSwipe={setOpenSwipe} onOpen={setDetail} onStatus={editStatus} onDelete={remove} onMigrate={setMigrate} onDragStart={drag.start} draggedEntryId={drag.preview?.entry.id} />
+  const drag = useEntryDrag(move, changeScope)
+  const renderRows = (
+    list: Entry[],
+    listScope: Scope,
+    listKey: string,
+    extra?: {
+      archiveMode?: 'bar' | 'month-inline'
+      monthArchivedExpanded?: boolean
+      onToggleMonthArchived?: () => void
+    },
+  ) => {
+    const fullListKey = `${listScope}:${listKey}`
+    let scopedMoves: Record<string, ExternalMoveExit> | undefined
+    for (const [id, info] of Object.entries(exitingMoves)) {
+      if (info.sourceListKey === fullListKey) {
+        if (info.readyToClear) {
+          const refreshed = entries.find(e => e.id === id)
+          if (!refreshed || refreshed.status !== 'open') continue
+        }
+        if (!scopedMoves) scopedMoves = {}
+        scopedMoves[id] = info
+      }
+    }
+    return <EntryList entries={list} listKey={fullListKey} exitingMoves={scopedMoves} archiveMode={extra?.archiveMode} monthArchivedExpanded={extra?.monthArchivedExpanded} onToggleMonthArchived={extra?.onToggleMonthArchived} dropIndicator={drag.indicator?.scope === listScope && drag.indicator.key === listKey ? drag.indicator : null} expandedIds={expandedIds} onToggleExpand={toggleExpand} openSwipe={openSwipe} setOpenSwipe={setOpenSwipe} onOpen={setDetail} onStatus={editStatus} onDelete={remove} onMigrate={setMigrate} onDragStart={drag.start} draggedEntryId={drag.preview?.entry.id} />
+  }
   const periodEntries = items(entry => entry.scope === scope && entry.scope_key === keyFor(scope,date))
   const moveDate = (direction: number) => {
     const next = new Date(date)
@@ -1338,25 +1679,34 @@ export default function App() {
     },
   )
   const selectedHabit = selectedHabitId ? allHabits.find(h => h.id === selectedHabitId) ?? null : null
+  const effectiveHabitsCoverEnterMode = selectedHabitId && !selectedHabit ? 'from-detail' : habitsCoverEnterMode
+  useEffect(() => {
+    if (selectedHabitId && !selectedHabit) {
+      setHabitsCoverEnterMode('from-detail')
+      setSelectedHabitId(null)
+    }
+  }, [selectedHabitId, selectedHabit])
   const showChromelessNav = page === 'timeline' || !selectedHabit
-  const syncLabel = journal.authError ? 'Token required' : journal.connected ? 'Synced' : 'Connecting'
+  const [navScrolled, setNavScrolled] = useState(false)
+  useEffect(() => {
+    const onScroll = () => setNavScrolled(window.scrollY > 8)
+    onScroll()
+    window.addEventListener('scroll', onScroll, { passive: true })
+    return () => window.removeEventListener('scroll', onScroll)
+  }, [])
+  const isCalmSynced = journal.connected && !journal.authError && !journal.error
+  const syncLabel = journal.authError ? 'Token required' : !navigator.onLine ? 'Offline' : journal.connected ? 'Synced' : 'Connecting'
   const groups: {key:string,label:string,day?:Date}[] = scope === 'week' ? weekDays(date).map(day => ({key:dateKey(day),label:shortDate(day),day})) : scope === 'month' ? Array.from({length:new Date(date.getFullYear(),date.getMonth()+1,0).getDate()},(_,i) => { const day = new Date(date.getFullYear(),date.getMonth(),i+1,12); return {key:dateKey(day),label:shortDate(day),day} }) : scope === 'year' ? Array.from({length:12},(_,i) => ({key:`${date.getFullYear()}-${String(i+1).padStart(2,'0')}`,label:new Date(date.getFullYear(),i,1).toLocaleDateString('en-US',{month:'long'})})) : []
   return <div className={`app-shell${page === 'habits' ? ' is-habits' : ''}`} ref={drag.surfaceRef}>
     {showChromelessNav && (
-      <header className="chromeless-nav">
+      <header className={`chromeless-nav${navScrolled ? ' is-scrolled' : ''}`}>
         <div className="chromeless-nav-inner">
           <nav className="chromeless-tabs" aria-label="Views">
             <button
               type="button"
               className={`chromeless-tab${page === 'timeline' ? ' is-active' : ''}`}
               aria-current={page === 'timeline' ? 'page' : undefined}
-              onClick={() => {
-                if (page !== 'timeline') {
-                  flushAllPendingHabitLogs()
-                  setSelectedHabitId(null)
-                  setPage('timeline')
-                }
-              }}
+              onClick={() => navigatePage('timeline')}
             >
               Journal
             </button>
@@ -1365,28 +1715,44 @@ export default function App() {
               type="button"
               className={`chromeless-tab${page === 'habits' ? ' is-active' : ''}`}
               aria-current={page === 'habits' ? 'page' : undefined}
-              onClick={() => {
-                if (page !== 'habits') {
-                  setPage('habits')
-                }
-              }}
+              onClick={() => navigatePage('habits')}
             >
               Habits
             </button>
           </nav>
           <button
             type="button"
-            className="connection-state chromeless-sync-btn"
+            className={`connection-state chromeless-sync-btn${isCalmSynced ? ' is-calm' : ''}`}
             aria-label="Connection settings"
             onClick={() => setSettings(true)}
           >
-            <span className={journal.connected ? 'dot online' : 'dot'} aria-hidden="true" />
-            <span>{syncLabel}</span>
+            {isCalmSynced ? (
+              <svg className="chromeless-menu-icon" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" aria-hidden="true">
+                <line x1="3" y1="5" x2="15" y2="5" />
+                <line x1="3" y1="9" x2="15" y2="9" />
+                <line x1="7" y1="13" x2="15" y2="13" />
+              </svg>
+            ) : (
+              <>
+                <span className={journal.connected ? 'dot online' : 'dot'} aria-hidden="true" />
+                <span>{syncLabel}</span>
+              </>
+            )}
           </button>
         </div>
       </header>
     )}
-    {page==='timeline' && <nav className="bottom-nav">{scopes.map(item => <button className={scope === item ? 'active' : ''} aria-current={scope === item ? 'true' : undefined} data-drop-capsule data-drop-scope={item} data-drop-key={keyFor(item,date)} key={item} onClick={() => {journal.setScope(item);setOpenSwipe(null)}}>{({day:<CalendarDays/>,week:<CalendarRange/>,month:<Calendar/>,year:<LayoutGrid/>})[item]}{title(item)}{journal.badges[item] > 0 && <span>{journal.badges[item]}</span>}</button>)}</nav>}
+    <div className={`bottom-scrim${page !== 'timeline' ? ' is-hidden' : ''}`} aria-hidden="true" />
+    <BottomNav
+      scope={scope}
+      date={date}
+      badges={journal.badges}
+      hidden={page !== 'timeline'}
+      onSelect={item => {
+        changeScope(item)
+        setOpenSwipe(null)
+      }}
+    />
     {journal.authError ? (
       <div className="notice" role="alert"><span>The server rejected the API token. Update it in Settings.</span><button type="button" onClick={() => {clearFailure();setSettings(true)}}>Settings</button></div>
     ) : journal.error ? (
@@ -1394,22 +1760,84 @@ export default function App() {
     ) : failure && (
       <div className="notice is-transient" role="alert"><span>{failure.text}</span><button type="button" className="notice-dismiss" aria-label="Dismiss" onClick={clearFailure}><X size={15}/></button></div>
     )}
+    {!journal.authError && legacyPendingCount > 0 && habitLogBucket && (
+      <div className="notice" role="status">
+        <span>Found {legacyPendingCount} unsynced habit check-in{legacyPendingCount === 1 ? '' : 's'} from a previous version.</span>
+        <button
+          type="button"
+          onClick={() => {
+            const legacyBucket = api?.connection.url.replace(/\/$/, '') ?? ''
+            migratePersistedHabitLogBucket(legacyBucket, habitLogBucketRef.current)
+            setLegacyPendingCount(0)
+            hydrateAndReplayPersistedHabitLogs(true)
+          }}
+        >
+          Sync to this account
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            clearPersistedHabitLogBucket(api?.connection.url.replace(/\/$/, '') ?? '')
+            setLegacyPendingCount(0)
+          }}
+        >
+          Discard
+        </button>
+      </div>
+    )}
     {page === 'timeline' ? <main className={`content ${scope}-view ${scope === 'month' ? 'month-log' : ''}`} data-timeline {...swipe}>
       <section className="date-nav">
         <div className="date-nav-row">
           <h1>{scope === 'day' ? date.toLocaleDateString('en-US',{month:'long',day:'numeric'}) : scope === 'week' ? `${shortDate(weekDays(date)[0])} – ${shortDate(weekDays(date)[6])}` : scope === 'month' ? date.toLocaleDateString('en-US',{month:'long',year:'numeric'}) : date.getFullYear()}</h1>
           {dateKey(date) !== today() && <button type="button" className="today-button" onClick={() => journal.setDate(parseDate(today()))}>Today</button>}
         </div>
-        <p className="masthead-subtitle">{scope==='day'?date.toLocaleDateString('en-US',{weekday:'long'})+' · '+date.getFullYear():title(scope)+' log'}</p>
+        <p className="masthead-subtitle">{scope==='day'?date.toLocaleDateString('en-US',{weekday:'long'})+' · '+date.getFullYear():scope==='year'?'Annual index':title(scope)+' log'}</p>
         <div className="masthead-rule" aria-hidden="true" />
       </section>
+      <div
+        key={scope}
+        className={`view-stage${journalEnterDir === 'right' ? ' is-enter-from-right' : journalEnterDir === 'left' ? ' is-enter-from-left' : ''}`}
+        data-view-stage="journal"
+        data-scope={scope}
+      >
       {scope==='day' && <MiniCalendar date={date} today={today()} select={journal.setDate}/> }
       {scope === 'day' && habits.length > 0 && <section className="habits-strip"><div className="section-label">Habits</div><div className="habit-pills">{habits.map(habit => {
         const queued = habitLogQueueRef.current.get(`${habit.id}:${dateKey(date)}`)
         const displayHabit = queued ? { ...habit, count: queued.desiredCount } : habit
-        return <button key={habit.id} onClick={() => checkHabit(displayHabit, dateKey(date), { knownBaselineCount: habit.count ?? 0, isTodayAction: dateKey(date) === today() })}><Ring habit={displayHabit}/><span>{displayHabit.name}<small>{displayHabit.count ?? 0} / {displayHabit.daily_goal}</small></span></button>
+        const pillComplete = (displayHabit.count ?? 0) >= Math.max(1, displayHabit.daily_goal)
+        const pillClassName = [
+          tappedHabitId === habit.id ? 'is-tapped' : '',
+          pillComplete ? 'is-complete' : '',
+        ].filter(Boolean).join(' ') || undefined
+        return <button
+          key={habit.id}
+          className={pillClassName}
+          style={{ '--pill-color': resolveRingColor(displayHabit.color) } as CSSProperties}
+          onClick={() => {
+            window.clearTimeout(tappedHabitTimerRef.current)
+            setTappedHabitId(habit.id)
+            tappedHabitTimerRef.current = window.setTimeout(() => {
+              tappedHabitTimerRef.current = undefined
+              setTappedHabitId(current => (current === habit.id ? null : current))
+            }, 220)
+            checkHabit(displayHabit, dateKey(date), { knownBaselineCount: habit.count ?? 0, isTodayAction: dateKey(date) === today() })
+          }}
+        ><Ring habit={displayHabit} dayKey={dateKey(date)}/><span>{displayHabit.name}<small>{displayHabit.count ?? 0} / {displayHabit.daily_goal}</small></span></button>
       })}</div></section>}
-      {scope !== 'day' && <section className="pool drop-zone" data-drop-scope={scope} data-drop-key={keyFor(scope,date)}><div className="section-label">ALL {scope.toUpperCase()}</div>{renderRows(periodEntries, scope, keyFor(scope,date))}</section>}
+      {scope !== 'day' && (
+        <section
+          className={`pool drop-zone${periodEntries.length === 0 && !drag.preview ? ' is-collapsed' : ''}`}
+          data-drop-scope={scope}
+          data-drop-key={keyFor(scope, date)}
+        >
+          {(periodEntries.length > 0 || !!drag.preview) && (
+            <>
+              <div className="section-label">ALL {scope.toUpperCase()}</div>
+              {renderRows(periodEntries, scope, keyFor(scope, date))}
+            </>
+          )}
+        </section>
+      )}
       {scope === 'day' ? <section className="day-entries drop-zone" data-drop-scope="day" data-drop-key={dateKey(date)}><div className="log"><div className="section-label">Daily log</div>{renderRows(periodEntries, 'day', dateKey(date))}<button className="inline-add" onClick={()=>setNewEntry(true)}><Plus/>New entry</button></div><FocusCard key={JSON.stringify([dataSource,dateKey(date)])} draftKey={`bullet.draft.focus:${JSON.stringify([dataSource,dateKey(date)])}`} focus={focus} onSave={async (content,base_version) => {
         const mutation = journal.beginResourceMutation('daily_focus')
         try {
@@ -1421,25 +1849,112 @@ export default function App() {
           mutation.fail()
           throw error
         }
-      }} /></section> : groups.map((group,index) => {
+      }} /></section> : scope === 'year' ? (() => {
+        const currentMonthKey = today().slice(0, 7)
+        const selectedYearGroup = expandedYearMonth ? groups.find(g => g.key === expandedYearMonth) ?? null : null
+        const selectedYearEntries = selectedYearGroup
+          ? items(item => item.scope === 'month' && item.scope_key === selectedYearGroup.key)
+          : []
+        return (
+          <div className="year-index">
+            <div className="year-index-grid">
+              {groups.map((group, index) => {
+                const monthItems = items(item => item.scope === 'month' && item.scope_key === group.key)
+                const isCurrentMonth = group.key === currentMonthKey
+                const isSelected = expandedYearMonth === group.key
+                const shortMonth = new Date(date.getFullYear(), index, 1, 12).toLocaleDateString('en-US', { month: 'short' })
+                const drillToMonth = () => {
+                  journal.setDate(parseDate(`${group.key}-01`))
+                  changeScope('month')
+                  setOpenSwipe(null)
+                }
+                const handleCellClick = () => {
+                  if (drag.preview) return
+                  if (monthItems.length > 0 && !isSelected) {
+                    setExpandedYearMonth(group.key)
+                  } else {
+                    drillToMonth()
+                  }
+                }
+                return (
+                  <button
+                    type="button"
+                    key={group.key}
+                    data-drop-scope="month"
+                    data-drop-key={group.key}
+                    aria-label={group.label}
+                    aria-current={isCurrentMonth ? 'date' : undefined}
+                    aria-expanded={monthItems.length > 0 ? isSelected : undefined}
+                    className={`year-month-cell drop-zone${monthItems.length > 0 ? ' has-entries' : ''}${isCurrentMonth ? ' is-current-month' : ''}${isSelected ? ' is-expanded' : ''}`}
+                    onClick={handleCellClick}
+                  >
+                    <span className="year-month-top">
+                      <span className="year-month-num">{String(index + 1).padStart(2, '0')}</span>
+                      {monthItems.length > 0 && <span className="year-month-count">{monthItems.length}</span>}
+                    </span>
+                    <span className="year-month-name">{shortMonth}</span>
+                  </button>
+                )
+              })}
+            </div>
+            {selectedYearGroup && (
+              <section ref={yearDetailRef} className="year-month-detail" data-year-month-detail={selectedYearGroup.key}>
+                <div className="year-month-detail-head">
+                  <span className="section-label">{selectedYearGroup.label}</span>
+                  <button
+                    type="button"
+                    className="drawer-text-action"
+                    onClick={() => {
+                      journal.setDate(parseDate(`${selectedYearGroup.key}-01`))
+                      changeScope('month')
+                      setOpenSwipe(null)
+                    }}
+                  >
+                    Open {selectedYearGroup.label}
+                  </button>
+                </div>
+                {renderRows(selectedYearEntries, 'month', selectedYearGroup.key)}
+              </section>
+            )}
+          </div>
+        )
+      })() : groups.map((group,index) => {
         const isToday = group.key === today()
         const monthDay = scope === 'month' ? group.day : undefined
         const weekStart = monthDay?.getDay() === 1 && index > 0
-        const childScope = scope === 'year' ? 'month' : 'day'
+        const childScope = 'day' as const
+        const groupItems = items(item => item.scope === childScope && item.scope_key === group.key)
+        const hasInlineArchived = groupItems.some(item => item.status !== 'open')
         const drillDown = () => {
           journal.setDate(group.day ?? parseDate(`${group.key}-01`))
-          journal.setScope(childScope)
+          changeScope(childScope)
           setOpenSwipe(null)
         }
         return <section key={group.key} data-drop-scope={childScope} data-drop-key={group.key}
-          className={`date-group drop-zone${monthDay ? ' month-group' : ''}${weekStart ? ' week-start' : ''}${isToday ? ' is-today' : ''}`}
-          onClick={event => {if (scope === 'year' && !drag.preview && !(event.target as HTMLElement).closest('button, .entry-container, summary')) drillDown()}}>
+          className={`date-group drop-zone${monthDay ? ' month-group' : ''}${weekStart ? ' week-start' : ''}${isToday ? ' is-today' : ''}${hasInlineArchived ? ' has-archived' : ''}`}
+          onClick={event => {
+            if (drag.preview || !hasInlineArchived) return
+            if ((event.target as HTMLElement).closest('button, .entry-container, summary')) return
+            toggleMonthDayArchived(group.key)
+          }}>
           <button className="group-label" onClick={drillDown} aria-current={isToday ? 'date' : undefined} aria-label={monthDay ? group.label : undefined}>
-            {monthDay ? <><span>{monthDay.getDate()}</span><span>{weekdays[monthDay.getDay()]}</span></> : <>{group.label}{isToday && <span> TODAY</span>}</>}
+            {monthDay ? <><span>{monthDay.getDate()}</span><span>{weekdays[monthDay.getDay()]}</span></> : <><span className="week-day-label">{group.label}</span>{isToday && <span className="week-today-tag">TODAY</span>}</>}
           </button>
-          <div className="date-group-entries">{renderRows(items(item => item.scope === childScope && item.scope_key === group.key), childScope, group.key)}</div>
+          <div className="date-group-entries">
+            {renderRows(
+              groupItems,
+              childScope,
+              group.key,
+              {
+                archiveMode: 'month-inline',
+                monthArchivedExpanded: expandedMonthDays.has(group.key),
+                onToggleMonthArchived: () => toggleMonthDayArchived(group.key),
+              },
+            )}
+          </div>
         </section>
       })}
+      </div>
     </main> : <main className="habits-main">
       {selectedHabit ? (() => {
         const selectedRecord = heatmapRecords[selectedHabit.id]
@@ -1458,10 +1973,7 @@ export default function App() {
             priorStreakTail={recordMatchesToday ? selectedRecord.priorStreakTail : 0}
             todayReady={todayReady}
             fullHistoryStart={fullHistoryStart}
-            onBack={() => {
-              flushAllPendingHabitLogs()
-              setSelectedHabitId(null)
-            }}
+            onBack={closeHabitDetail}
             onEdit={habit => setHabitEditor(habit)}
             onSetCount={(habit, day, nextCount) =>
               setHabitCountOptimistic(habit, day, nextCount, {
@@ -1481,6 +1993,7 @@ export default function App() {
               .map(([id, rec]) => [id, { windowStart: rec.windowStart, priorStreakTail: rec.priorStreakTail }]),
           )}
           today={today()}
+          enterMode={effectiveHabitsCoverEnterMode}
           isHabitTodayReady={habit => {
             if (!journal.contextReady) return false
             if (habit.count !== undefined) return true
@@ -1494,12 +2007,19 @@ export default function App() {
         />
       )}
     </main>}
-    {page === 'timeline' && <button type="button" className="add-button" onClick={() => setNewEntry(true)} aria-label="New entry"><svg width="20" height="20" viewBox="0 0 20 20" stroke="currentColor" strokeWidth={2} strokeLinecap="round" fill="none" aria-hidden="true" style={{display:'block'}}><line x1="4" y1="10" x2="16" y2="10" /><line x1="10" y1="4" x2="10" y2="16" /></svg></button>}
+    <button
+      type="button"
+      className={`add-button${page !== 'timeline' ? ' is-hidden' : ''}`}
+      inert={page !== 'timeline'}
+      aria-hidden={page !== 'timeline' || undefined}
+      onClick={() => setNewEntry(true)}
+      aria-label="New entry"
+    ><svg width="20" height="20" viewBox="0 0 20 20" stroke="currentColor" strokeWidth={2} strokeLinecap="round" fill="none" aria-hidden="true" style={{display:'block'}}><line x1="4" y1="10" x2="16" y2="10" /><line x1="10" y1="4" x2="10" y2="16" /></svg></button>
     {drag.preview && <div ref={drag.previewRef} className="drag-preview" aria-hidden="true" style={{width:drag.preview.width,transform:drag.preview.position}}>
       <span className="entry-mark"><Mark entry={drag.preview.entry}/></span>
       <span className="drag-preview-title">{drag.preview.entry.title}</span>
     </div>}
-    {toast && <div className="toast">Entry deleted <button onClick={() => run(async () => {
+    {toast && <div className={`toast${toastClosing ? ' is-closing' : ''}`} data-toast-state={toastClosing ? 'closing' : 'open'}>Entry deleted <button onClick={() => run(async () => {
       await api!.request(`/api/entries/${toast.entry.id}`,'PATCH',{
         deleted_at:null,
         ...(toast.cascadedIds?.length ? { restore_ids: toast.cascadedIds } : {}),
@@ -1510,19 +2030,23 @@ export default function App() {
     {settings && <Settings
       initial={journal.connection}
       api={api}
+      connected={journal.connected}
+      authError={journal.authError}
+      syncError={journal.error}
       theme={theme}
       onSelectTheme={handleSelectTheme}
+      onSyncNow={async () => {
+        await journal.syncContext()
+        await journal.refresh({ force: true })
+      }}
       appVersion={localAppVersion}
       onVersionLoaded={setLocalAppVersion}
-      onUpdateAvailable={update => {
-        setAvailableUpdate(update)
-        setUpdateModalOpen(true)
-      }}
+      onCheckUpdates={targetApi => runUpdateCheck(targetApi, 'manual')}
       onClose={() => setSettings(false)}
       onSave={value => {
+        updateCheckSeqRef.current += 1
         checkedUpdateConnectionRef.current = null
         journal.connect(value)
-        setSettings(false)
       }}
     />}
     {updateModalOpen && availableUpdate && api && <UpdateModal
@@ -1533,43 +2057,99 @@ export default function App() {
         setUpdateModalOpen(false)
       }}
     />}
-    {newEntry && <NewEntry scope={scope} date={date} onClose={() => setNewEntry(false)} onSave={(value) => run(async () => {await api!.request('/api/entries','POST',value);setNewEntry(false)})} />}
-    {detail && <Detail key={JSON.stringify([dataSource,detail.id])} draftKey={`bullet.draft.entry:${JSON.stringify([dataSource,detail.id])}`} entry={detail} api={api!} onClose={() => setDetail(null)} onChanged={() => void journal.refresh({ force: true, resources: ['entries', 'badges'] })} beginEntryMutation={() => journal.beginResourceMutation('entries')} onOpenChild={setDetail} onDeleted={showDeleted} onRequestCascadeDelete={latest => setDeleteConfirm({ entry: latest, onDone: () => setDetail(null) })} />}
-    {migrate && <MoveForwardModal key={migrate.id} entry={migrate} todayKey={journal.today} onClose={() => {setMigrate(null);setReassignConfirm(null)}} onSelect={(targetScope,key) => {
-      if (migrate.status === 'migrated' || migrate.status === 'scheduled') {
-        setReassignConfirm({ entry: migrate, scope: targetScope, key })
-        return
+    {newEntry && <NewEntry scope={scope} date={date} onClose={() => setNewEntry(false)} onSave={async (value, subItems, existingParent) => {
+      const mutation = journal.beginResourceMutation('entries')
+      let parent = existingParent
+      const createdChildIds: string[] = []
+      try {
+        if (!parent) {
+          const created = await api!.request<Entry>('/api/entries', 'POST', value)
+          if (!created?.id) throw new Error('Failed to create entry')
+          parent = {
+            id: created.id,
+            scope: created.scope ?? scope,
+            scopeKey: created.scope_key ?? keyFor(scope, date),
+          }
+        }
+        for (const item of subItems) {
+          await api!.request('/api/entries', 'POST', {
+            title: item.title,
+            type: 'task',
+            scope: parent.scope,
+            scope_key: parent.scopeKey,
+            parent_id: parent.id,
+          })
+          createdChildIds.push(item.id)
+        }
+        mutation.succeed()
+        await journal.refresh({ force: true, resources: ['entries', 'badges'] })
+        clearFailure()
+        return { ok: true, parent, createdChildIds }
+      } catch (error) {
+        const partial = (!existingParent && !!parent) || createdChildIds.length > 0
+        if (partial) {
+          mutation.succeed()
+          await journal.refresh({ force: true, resources: ['entries', 'badges'] })
+        } else {
+          mutation.fail()
+        }
+        const baseMsg = error instanceof Error ? error.message : 'Something went wrong'
+        reportFailure(
+          parent && subItems.length > createdChildIds.length
+            ? `Entry saved, but some sub-entries failed: ${baseMsg}`
+            : baseMsg,
+        )
+        return { ok: false, parent, createdChildIds }
       }
-      void run(async () => {
-        await api!.request(`/api/entries/${migrate.id}/migrate`,'POST',{scope:targetScope,scope_key:key})
-        setMigrate(null)
-      })
+    }} />}
+    {detail && <Detail key={JSON.stringify([dataSource,detail.id])} draftKey={`bullet.draft.entry:${JSON.stringify([dataSource,detail.id])}`} entry={detail} api={api!} onClose={() => setDetail(null)} onChanged={() => void journal.refresh({ force: true, resources: ['entries', 'badges'] })} beginEntryMutation={() => journal.beginResourceMutation('entries')} onOpenChild={setDetail} />}
+    {migrate && <MoveForwardModal ref={moveDrawerRef} key={migrate.id} entry={migrate} todayKey={journal.today} onClose={() => {
+      const closingId = migrate.id
+      const pending = pendingMoveAfterCloseRef.current
+      pendingMoveAfterCloseRef.current = null
+      setMigrate(prev => (prev?.id === closingId ? null : prev))
+      if (pending) {
+        startRelayMigrate(pending.entry, pending.scope, pending.key)
+      }
+    }} onSelect={(targetScope,key) => {
+      if (migrate.status === 'migrated' || migrate.status === 'scheduled') {
+        openReassignConfirm({ entry: migrate, scope: targetScope, key })
+        return 'keep'
+      }
+      pendingMoveAfterCloseRef.current = { entry: migrate, scope: targetScope, key }
+      return 'close'
     }} />}
     {reassignConfirm && <ReassignConfirmModal
       entry={reassignConfirm.entry}
       targetScope={reassignConfirm.scope}
       targetKey={reassignConfirm.key}
       busy={reassignBusy}
-      onCancel={() => setReassignConfirm(null)}
+      closing={reassignClosing}
+      onCancel={() => closeReassignConfirm()}
       onConfirm={() => {
-        if (reassignBusy) return
+        if (reassignBusy || reassignClosing) return
         setReassignBusy(true)
+        const targetEntry = reassignConfirm.entry
+        const targetScope = reassignConfirm.scope
+        const targetKey = reassignConfirm.key
         void (async () => {
           const mutation = journal.beginResourceMutation('entries')
           try {
-            await api!.request(`/api/entries/${reassignConfirm.entry.id}/migrate`, 'POST', {
-              scope: reassignConfirm.scope,
-              scope_key: reassignConfirm.key,
+            await api!.request(`/api/entries/${targetEntry.id}/migrate`, 'POST', {
+              scope: targetScope,
+              scope_key: targetKey,
               reassign: true,
             })
             mutation.succeed()
-            setReassignConfirm(null)
-            setMigrate(null)
-            await journal.refresh({ force: true, resources: ['entries', 'badges'] })
             clearFailure()
+            moveDrawerRef.current?.close()
+            closeReassignConfirm(() => {
+              scheduleFlip()
+              void journal.refresh({ force: true, resources: ['entries', 'badges'] })
+            })
           } catch (error) {
             mutation.fail()
-            setReassignConfirm(null)
+            closeReassignConfirm()
             reportFailure(error instanceof Error ? error.message : 'Something went wrong')
           } finally {
             setReassignBusy(false)
@@ -1610,7 +2190,10 @@ export default function App() {
       onClose={() => setHabitEditor(null)}
       onSubmit={async value => {
         if (habitEditor !== 'new' && value?.archived === 1) {
-          await flushHabitLogsForHabit(habitEditor.id)
+          const flushed = await flushHabitLogsForHabit(habitEditor.id)
+          if (!flushed) {
+            throw new Error('Could not sync pending check-in before pausing. Please try again.')
+          }
         }
         const mutation = journal.beginResourceMutation('habits')
         try {
@@ -1674,7 +2257,13 @@ export default function App() {
               mutation.succeed()
               const removedId = habitEditor.id
               setAllHabits(items => items.filter(item => item.id !== removedId))
-              setSelectedHabitId(current => current === removedId ? null : current)
+              setSelectedHabitId(current => {
+                if (current === removedId) {
+                  setHabitsCoverEnterMode('from-detail')
+                  return null
+                }
+                return current
+              })
               setHeatmapRecords(prev => {
                 if (!(removedId in prev)) return prev
                 const next = { ...prev }
@@ -1693,6 +2282,52 @@ export default function App() {
         }
       }} />}
   </div>
+}
+
+function BottomNav({
+  scope,
+  date,
+  badges,
+  hidden,
+  onSelect,
+}: {
+  scope: Scope
+  date: Date
+  badges: Record<Scope, number>
+  hidden: boolean
+  onSelect: (item: Scope) => void
+}) {
+  const activeIndex = Math.max(0, scopes.indexOf(scope))
+
+  return (
+    <nav
+      className={`bottom-nav has-indicator${hidden ? ' is-hidden' : ''}`}
+      inert={hidden}
+      aria-hidden={hidden || undefined}
+    >
+      <span
+        className="bottom-nav-indicator"
+        aria-hidden="true"
+        data-active-index={activeIndex}
+        style={{ transform: `translateX(${activeIndex * 100}%)` }}
+      />
+      {scopes.map(item => (
+        <button
+          key={item}
+          className={scope === item ? 'active' : ''}
+          aria-current={scope === item ? 'true' : undefined}
+          data-drop-capsule
+          data-drop-scope={item}
+          data-drop-key={keyFor(item, date)}
+          onClick={() => onSelect(item)}
+        >
+          {({ day: <CalendarDays />, week: <CalendarRange />, month: <Calendar />, year: <LayoutGrid /> })[item]}
+          {title(item)}
+          {badges[item] > 0 && <span>{badges[item]}</span>}
+        </button>
+      ))}
+    </nav>
+  )
 }
 
 const handledEscapeEvents = new WeakSet<Event>()
@@ -1723,34 +2358,58 @@ type ManualCheckState =
   | { kind: 'checking' }
   | { kind: 'up_to_date' }
   | { kind: 'available'; version: string }
+  | { kind: 'unsupported' }
   | { kind: 'error'; message: string }
 
 function Settings({
   initial,
   api,
+  connected,
+  authError,
+  syncError,
   theme,
   onSelectTheme,
+  onSyncNow,
   appVersion,
   onVersionLoaded,
-  onUpdateAvailable,
+  onCheckUpdates,
   onClose,
   onSave,
 }: {
   initial: Connection | null
   api: Api | null
+  connected: boolean
+  authError: boolean
+  syncError: string
   theme: ThemeId
   onSelectTheme: (theme: ThemeId) => void
+  onSyncNow: () => Promise<void>
   appVersion: AppVersionInfo | null
   onVersionLoaded: (info: AppVersionInfo) => void
-  onUpdateAvailable: (update: AvailableUpdate) => void
+  onCheckUpdates: (targetApi: Api) => Promise<
+    | { stale: true }
+    | { stale: false; result: UpdateCheckResult }
+    | { stale: false; error: unknown }
+  >
   onClose: () => void
   onSave: (value: Connection) => void
 }) {
   const [url, setUrl] = useState(initial?.url ?? window.location.origin)
   const [token, setToken] = useState(initial?.token ?? '')
+  const [syncing, setSyncing] = useState(false)
   const [checkState, setCheckState] = useState<ManualCheckState>({ kind: 'idle' })
   const updaterSupported = isAndroidUpdaterSupported()
   const mountedRef = useRef(true)
+  const drawerRef = useRef<BottomDrawerHandle>(null)
+  const statusText = authError ? 'Token required' : !navigator.onLine ? 'Offline' : syncError ? 'Sync issue' : connected ? 'Synced' : 'Connecting'
+
+  const handleSyncNow = () => {
+    if (!api || syncing) return
+    setSyncing(true)
+    void onSyncNow().finally(() => {
+      if (mountedRef.current) setSyncing(false)
+    })
+  }
 
   useEffect(() => {
     mountedRef.current = true
@@ -1768,38 +2427,59 @@ function Settings({
 
   const handleCheckUpdates = () => {
     if (!api || checkState.kind === 'checking') return
+    if (!updaterSupported) {
+      setCheckState({ kind: 'unsupported' })
+      return
+    }
     setCheckState({ kind: 'checking' })
-    void checkForAppUpdate(api)
-      .then(result => {
+    void onCheckUpdates(api)
+      .then(outcome => {
         if (!mountedRef.current) return
-        if (result.status === 'unsupported') {
-          setCheckState({ kind: 'idle' })
+        if (outcome.stale) {
+          setCheckState(current => (current.kind === 'checking' ? { kind: 'idle' } : current))
           return
         }
-        onVersionLoaded(result.local)
+        if ('error' in outcome) {
+          setCheckState({
+            kind: 'error',
+            message: outcome.error instanceof Error ? outcome.error.message : 'Unable to check for updates',
+          })
+          return
+        }
+        const { result } = outcome
+        if (result.status === 'unsupported') {
+          setCheckState({ kind: 'unsupported' })
+          return
+        }
         if (result.status === 'available') {
           setCheckState({ kind: 'available', version: result.update.version })
-          onUpdateAvailable(result.update)
         } else {
           setCheckState({ kind: 'up_to_date' })
         }
       })
-      .catch(error => {
-        if (!mountedRef.current) return
-        setCheckState({
-          kind: 'error',
-          message: error instanceof Error ? error.message : 'Unable to check for updates',
-        })
-      })
   }
 
-  return <Modal onClose={onClose}>
-    <h2>Connection</h2>
-    <p className="muted">Connect your journal to your server.</p>
-    <form onSubmit={event => {event.preventDefault();onSave({url,token})}}>
-      <label>Server address<input type="url" value={url} onChange={event => setUrl(event.target.value)} required /></label>
-      <label>API token (optional)<input type="password" value={token} onChange={event => setToken(event.target.value)} /></label>
-      <button className="primary">Save connection</button>
+  const displayVersion = appVersion ? `v${appVersion.versionName}` : `v${FALLBACK_APP_VERSION}`
+
+  return <BottomDrawer ref={drawerRef} className="settings-drawer" hideCloseButton srCloseButton onClose={onClose}>
+    <div className="drawer-topbar is-symmetric settings-topbar">
+      <button type="button" className="drawer-text-cancel" onClick={() => drawerRef.current?.requestClose()}>Cancel</button>
+      <h2 className="drawer-title-serif">Connection</h2>
+      <button type="submit" form="connection-form" className="drawer-text-action">Save</button>
+    </div>
+    <p className="muted settings-intro">Connect your journal to your server.</p>
+    <div className="settings-status-row">
+      <span className="settings-status-meta">
+        <span className={connected && !authError && !syncError ? 'dot online' : 'dot'} aria-hidden="true" />
+        <span>{statusText}</span>
+      </span>
+      <button type="button" className="drawer-text-action settings-sync-btn" disabled={!api || syncing} onClick={handleSyncNow}>
+        {syncing ? 'Syncing…' : 'Sync now'}
+      </button>
+    </div>
+    <form id="connection-form" className="editorial-form settings-form" onSubmit={event => {event.preventDefault();onSave({url,token});drawerRef.current?.close()}}>
+      <label className="editorial-field">Server address<input type="url" value={url} onChange={event => setUrl(event.target.value)} required /></label>
+      <label className="editorial-field">API token (optional)<input type="password" placeholder="Paste token if enabled" value={token} onChange={event => setToken(event.target.value)} /></label>
     </form>
     <section className="settings-theme" aria-label="Theme">
       <div className="settings-theme-row">
@@ -1825,29 +2505,27 @@ function Settings({
         </div>
       </div>
     </section>
-    {updaterSupported && <section className="settings-update" aria-label="App updates">
-      <div className="section-label">APP UPDATES</div>
+    <section className="settings-update" aria-label="App updates">
       <div className="settings-update-row">
-        <div>
-          <strong>Current version</strong>
-          <p className="muted">
-            {appVersion ? `v${appVersion.versionName} (${appVersion.versionCode})` : 'Loading…'}
-          </p>
+        <div className="settings-version-meta">
+          <span className="settings-version-label">Version</span>
+          <span className="settings-version-num">{displayVersion}</span>
         </div>
         <button
           type="button"
-          className="outlined"
+          className="drawer-text-action settings-update-btn"
           disabled={!api || checkState.kind === 'checking'}
           onClick={handleCheckUpdates}
         >
-          {checkState.kind === 'checking' ? 'Checking…' : 'Check for updates'}
+          {checkState.kind === 'checking' ? 'Checking…' : 'Check updates'}
         </button>
       </div>
       {checkState.kind === 'up_to_date' && <p className="update-status is-ok">Up to date</p>}
       {checkState.kind === 'available' && <p className="update-status is-available">Version {checkState.version} available</p>}
+      {checkState.kind === 'unsupported' && <p className="update-status is-muted">In-app updates are available on Android.</p>}
       {checkState.kind === 'error' && <p className="error" role="alert">{checkState.message}</p>}
-    </section>}
-  </Modal>
+    </section>
+  </BottomDrawer>
 }
 
 function UpdateModal({
@@ -2095,7 +2773,7 @@ function FocusCard({draftKey,focus,onSave}:{draftKey:string,focus:DailyFocus|nul
     }
   }, [draftKey])
 
-  return <section className="focus-card"><div className="section-label"><Sparkle/>Daily focus</div><label htmlFor="focus">What's my focus today?</label>
+  return <section className="focus-card"><div className="section-label">Daily focus</div><label htmlFor="focus">What's my focus today?</label>
     <textarea id="focus" placeholder="A thought, a focus, a reflection…" value={draft.draft?.value ?? latest?.content ?? ''} onCompositionStart={() => {
       composingRef.current = true
       clearAutosaveTimer()
@@ -2137,9 +2815,215 @@ function FocusCard({draftKey,focus,onSave}:{draftKey:string,focus:DailyFocus|nul
     </div>}
   </section>
 }
-function NewEntry({scope,date,onClose,onSave}:{scope:Scope,date:Date,onClose:()=>void,onSave:(entry:object)=>void}) {
-  const [text,setText] = useState(''), [type,setType] = useState<EntryType>('task')
-  return <Modal onClose={onClose}><p className="eyebrow">{title(scope)} · {keyFor(scope,date)}</p><h2>New entry</h2><form onSubmit={event => {event.preventDefault();onSave({title:text,type,scope,scope_key:keyFor(scope,date)})}}><label>Title<input value={text} onChange={event => setText(event.target.value)} autoFocus required /></label><div className="segmented">{(['task','note','event'] as EntryType[]).map(item => <button type="button" className={type===item?'active':''} onClick={() => setType(item)} key={item}>{title(item)}</button>)}</div><button className="primary">Add entry</button></form></Modal>
+const ENTRY_TYPES: readonly EntryType[] = ['task', 'note', 'event']
+
+function TypeSegmented({
+  value,
+  disabled,
+  skipBlurSave,
+  onChange,
+}: {
+  value: EntryType
+  disabled?: boolean
+  skipBlurSave?: boolean
+  onChange: (next: EntryType) => void
+}) {
+  const activeIndex = Math.max(0, ENTRY_TYPES.indexOf(value))
+  return (
+    <div
+      className="segmented has-indicator"
+      style={{ '--seg-index': activeIndex } as CSSProperties}
+    >
+      <span className="segmented-indicator" aria-hidden="true" data-seg-index={activeIndex} />
+      {ENTRY_TYPES.map(item => (
+        <button
+          type="button"
+          key={item}
+          data-skip-blur-save={skipBlurSave ? '' : undefined}
+          disabled={disabled}
+          className={value === item ? 'active' : ''}
+          aria-pressed={value === item}
+          onClick={() => onChange(item)}
+        >
+          {title(item)}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+type CreatedParent = { id: string; scope: Scope; scopeKey: string }
+type PendingChild = { id: string; title: string }
+type NewEntrySaveResult = { ok: boolean; parent: CreatedParent | null; createdChildIds: string[] }
+
+function NewEntry({scope,date,onClose,onSave}:{scope:Scope,date:Date,onClose:()=>void,onSave:(entry:object, subItems: PendingChild[], existingParent: CreatedParent | null)=>Promise<NewEntrySaveResult>}) {
+  const [text,setText] = useState(''), [note,setNote] = useState(''), [type,setType] = useState<EntryType>('task')
+  const [pendingChildren, setPendingChildren] = useState<PendingChild[]>([])
+  const [childDraft, setChildDraft] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+  const [emptyHint, setEmptyHint] = useState(false)
+  const [createdParent, setCreatedParent] = useState<CreatedParent | null>(null)
+  const drawerRef = useRef<BottomDrawerHandle>(null)
+  const titleInputRef = useRef<HTMLInputElement>(null)
+  const pendingChildSeqRef = useRef(0)
+  const submittingRef = useRef(false)
+  const completedRef = useRef(false)
+  const createdParentRef = useRef<CreatedParent | null>(null)
+  const trimmed = text.trim()
+  const addPendingChild = () => {
+    const nextTitle = childDraft.trim()
+    if (!nextTitle) return
+    setPendingChildren(prev => [...prev, { id: `pending-${++pendingChildSeqRef.current}`, title: nextTitle }])
+    setChildDraft('')
+  }
+  const removePendingChild = (id: string) => {
+    setPendingChildren(prev => prev.filter(item => item.id !== id))
+  }
+  const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (submittingRef.current || completedRef.current) return
+    if (!createdParentRef.current && !trimmed) {
+      setEmptyHint(true)
+      titleInputRef.current?.focus()
+      return
+    }
+    const draftTitle = childDraft.trim()
+    let subItems = pendingChildren
+    if (draftTitle) {
+      const nextChild = { id: `pending-${++pendingChildSeqRef.current}`, title: draftTitle }
+      subItems = [...pendingChildren, nextChild]
+      setPendingChildren(subItems)
+      setChildDraft('')
+    }
+    if (createdParentRef.current && subItems.length === 0) {
+      completedRef.current = true
+      submittingRef.current = true
+      setSubmitting(true)
+      drawerRef.current?.close()
+      return
+    }
+    submittingRef.current = true
+    setSubmitting(true)
+    try {
+      const payload: Record<string, unknown> = { title: trimmed, type, scope, scope_key: keyFor(scope, date) }
+      if (note.trim()) payload.content_md = note
+      const result = await onSave(payload, subItems, createdParentRef.current)
+      if (result.parent) {
+        createdParentRef.current = result.parent
+        setCreatedParent(result.parent)
+      }
+      if (result.createdChildIds.length > 0) {
+        const done = new Set(result.createdChildIds)
+        setPendingChildren(prev => prev.filter(item => !done.has(item.id)))
+      }
+      if (result.ok) {
+        completedRef.current = true
+        drawerRef.current?.close()
+        return
+      }
+    } finally {
+      if (!completedRef.current) {
+        submittingRef.current = false
+        setSubmitting(false)
+      }
+    }
+  }
+  const hasPendingSubs = pendingChildren.length > 0 || !!childDraft.trim()
+  return (
+    <BottomDrawer
+      ref={drawerRef}
+      className="entry-drawer new-entry-drawer"
+      hideCloseButton
+      srCloseButton
+      onBeforeClose={() => !submittingRef.current}
+      onClose={onClose}
+    >
+      <div className="entry-drawer-head">
+        <TypeSegmented value={type} disabled={submitting || !!createdParent} onChange={setType} />
+      </div>
+      <div className="entry-drawer-body">
+        <form id="new-entry-form" className="editorial-form" noValidate onSubmit={event => void handleSubmit(event)}>
+          <input
+            ref={titleInputRef}
+            className={`detail-title editorial-title-input${emptyHint ? ' is-invalid-quiet' : ''}`}
+            aria-label="Title"
+            aria-invalid={emptyHint || undefined}
+            placeholder="Write an entry…"
+            value={text}
+            disabled={submitting || !!createdParent}
+            onChange={event => { setText(event.target.value); if (emptyHint && event.target.value.trim()) setEmptyHint(false) }}
+            autoFocus
+          />
+          <textarea
+            className="body-editor"
+            aria-label="Note"
+            placeholder="Write a note..."
+            value={note}
+            disabled={submitting || !!createdParent}
+            onChange={event => setNote(event.target.value)}
+          />
+        </form>
+        <div className="section-label detail-section">SUB-ENTRIES</div>
+        {pendingChildren.map(item => (
+          <div className="entry-row detail-sub-row" key={item.id}>
+            <span className="entry-mark" aria-hidden="true">
+              <Mark entry={{ type: 'task', status: 'open' } as Entry} />
+            </span>
+            <span className="entry-text"><span>{item.title}</span></span>
+            <button
+              type="button"
+              className="drawer-sub-remove"
+              aria-label={`Remove ${item.title}`}
+              disabled={submitting}
+              onClick={() => removePendingChild(item.id)}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        ))}
+        <div className="inline-form detail-sub-form">
+          <input
+            placeholder="+ Add sub-entry"
+            value={childDraft}
+            disabled={submitting}
+            onChange={event => setChildDraft(event.target.value)}
+            onKeyDown={event => {
+              if (event.key === 'Enter' && !event.nativeEvent.isComposing && childDraft.trim()) {
+                event.preventDefault()
+                addPendingChild()
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="drawer-text-action"
+            disabled={submitting || !childDraft.trim()}
+            onClick={addPendingChild}
+          >
+            Add
+          </button>
+        </div>
+      </div>
+      <div className="entry-drawer-footer">
+        <button
+          type="button"
+          className="drawer-footer-cancel"
+          disabled={submitting}
+          onClick={() => drawerRef.current?.requestClose()}
+        >
+          Cancel
+        </button>
+        <button
+          type="submit"
+          form="new-entry-form"
+          className="drawer-footer-save"
+          disabled={submitting || (!createdParent && !trimmed)}
+        >
+          {submitting ? 'Adding…' : createdParent ? (hasPendingSubs ? 'Retry' : 'Done') : 'Add'}
+        </button>
+      </div>
+    </BottomDrawer>
+  )
 }
 type EntryText = {title: string, content: string}
 const isEntryText = (value: unknown): value is EntryText =>
@@ -2151,10 +3035,10 @@ const DETAIL_SAVED_FEEDBACK_MS = 1800
 const isSameEntryText = (draftValue: EntryText, entry: Pick<Entry, 'title' | 'content_md'>) =>
   draftValue.title === entry.title && draftValue.content === entry.content_md
 
-function Detail({draftKey,entry,api,onClose,onChanged,beginEntryMutation,onOpenChild,onDeleted,onRequestCascadeDelete}:{
+function Detail({draftKey,entry,api,onClose,onChanged,beginEntryMutation,onOpenChild}:{
   draftKey:string, entry:Entry, api:Api, onClose:()=>void, onChanged:()=>void,
   beginEntryMutation:() => { succeed: () => void; fail: () => void },
-  onOpenChild:(entry:Entry)=>void, onDeleted:(entry:Entry)=>void, onRequestCascadeDelete:(latest:Entry)=>void
+  onOpenChild:(entry:Entry)=>void
 }) {
   const [data,setData] = useState(entry)
   const dataRef = useRef(data)
@@ -2181,6 +3065,7 @@ function Detail({draftKey,entry,api,onClose,onChanged,beginEntryMutation,onOpenC
   const mountedRef = useRef(true)
   const loadSequence = useRef(0)
   const loadedEntryIdRef = useRef<string | null>(null)
+  const drawerRef = useRef<BottomDrawerHandle>(null)
   const draft = useDraft(draftKey,isEntryText)
   const child = useDraft(`${draftKey}:child`,isText)
   const {title:heading,content} = draft.draft?.value ?? {title:data.title,content:data.content_md}
@@ -2408,33 +3293,39 @@ function Detail({draftKey,entry,api,onClose,onChanged,beginEntryMutation,onOpenC
       }
     })
   }
-  const closeAndRun = (action: () => void) => {
-    if (closingRef.current) return
+  const prepareClose = (): boolean | Promise<boolean> => {
+    if (closingRef.current) return false
     clearAutosaveTimer()
     const pending = draft.latest()
     const dirty = !!pending && !isSameEntryText(pending.value, dataRef.current)
     if (!flushPromiseRef.current && !dirty) {
-      if (inFlight.current) return
+      if (inFlight.current) return false
       if (pending) draft.clear()
-      action()
-      return
+      return true
     }
     if (!flushPromiseRef.current && closeFailedForDraftRef.current && pending === closeFailedForDraftRef.current) {
-      if (inFlight.current) return
+      if (inFlight.current) return false
       draft.flush()
-      action()
+      return true
+    }
+    if (inFlight.current && !flushPromiseRef.current) return false
+    closingRef.current = true
+    return flushTextSave(undefined, { drainAll: true }).then(ok => {
+      closingRef.current = false
+      if (ok) return true
+      closeFailedForDraftRef.current = draft.latest()
+      draft.flush()
+      return false
+    })
+  }
+  const closeAndRun = (action: () => void) => {
+    const result = prepareClose()
+    if (typeof result === 'boolean') {
+      if (result) action()
       return
     }
-    if (inFlight.current && !flushPromiseRef.current) return
-    closingRef.current = true
-    void flushTextSave(undefined, { drainAll: true }).then(ok => {
-      closingRef.current = false
-      if (ok) {
-        action()
-      } else {
-        closeFailedForDraftRef.current = draft.latest()
-        draft.flush()
-      }
+    void result.then(ok => {
+      if (ok) action()
     })
   }
   const changeType = (item: EntryType) => {
@@ -2448,27 +3339,6 @@ function Detail({draftKey,entry,api,onClose,onChanged,beginEntryMutation,onOpenC
       await perform('Unable to change entry type', async () => {
         const next = await api.request<Entry>(path,'PATCH',{type:item})
         setLatest(next)
-      })
-    })()
-  }
-  const handleDelete = () => {
-    if (actionInFlightRef.current || closingRef.current) return
-    clearAutosaveTimer()
-    void (async () => {
-      if (flushPromiseRef.current) {
-        await flushPromiseRef.current
-      }
-      if (!mountedRef.current || closingRef.current) return
-      const current = dataRef.current
-      if ((current.status === 'migrated' || current.status === 'scheduled') && current.forwarded_to && current.forwarded_to.status !== 'deleted') {
-        onRequestCascadeDelete(current)
-        return
-      }
-      await perform('Unable to delete entry', async () => {
-        await api.request(path,'DELETE')
-        draft.clear()
-        onDeleted(current)
-        onClose()
       })
     })()
   }
@@ -2487,23 +3357,53 @@ function Detail({draftKey,entry,api,onClose,onChanged,beginEntryMutation,onOpenC
       setData(current => ({...current,children:[...(current.children ?? []).filter(item => item.id !== added.id),added]}))
     })
   }
-  return <Modal onClose={() => closeAndRun(onClose)}><p className="eyebrow">{title(data.scope)} · {data.scope_key}</p>
-    <input className="detail-title" value={heading} disabled={busy === 'action'} onChange={event => editText({title:event.target.value,content})} onBlur={handleFieldBlur} aria-label="Title"/>
-    <textarea className="body-editor" placeholder="Write a note…" value={content} disabled={busy === 'action'} onChange={event => editText({title:heading,content:event.target.value})} onBlur={handleFieldBlur} />
-    <button type="button" className="primary" data-skip-blur-save disabled={!canSave} onClick={() => save()}>{manualSaving ? 'Saving…' : justSaved ? 'Saved' : 'Save'}</button>
-    {error && <p className="error" role="alert">{error}</p>}
-    {(draft.storageError || child.storageError) && <p className="error" role="alert">Local draft storage is unavailable. Keep this entry open until you save.</p>}
-    {conflict && <div className="conflict"><strong>This entry changed on another device.</strong><p>Choose which version to keep.</p><button type="button" data-skip-blur-save disabled={controlsBusy} onClick={() => save(conflict.version)}>Overwrite</button><button type="button" data-skip-blur-save disabled={controlsBusy} onClick={() => {setLatest(conflict);draft.clear();updateConflict(null);closeFailedForDraftRef.current = null;setNeedsManualSave(false);everAutosavedRef.current = false}}>Load latest</button></div>}
-    <div className="section-label detail-section">SUB-ENTRIES</div>
-    {data.children?.map(item => <div className="entry-row" key={item.id}>
-      <button type="button" className="entry-mark" data-skip-blur-save aria-label={item.status==='completed'?'Reopen sub-entry':'Complete sub-entry'} disabled={controlsBusy} onClick={() => toggleChild(item)}><Mark entry={item} /></button>
-      <button type="button" className="entry-text" data-skip-blur-save onClick={() => closeAndRun(() => onOpenChild(item))}>{item.title}</button>
-    </div>)}
-    <div className="inline-form"><input placeholder="Add a sub-entry" value={child.draft?.value ?? ''} disabled={busy === 'action'} onChange={event => child.edit(event.target.value,0)} /><button type="button" data-skip-blur-save disabled={controlsBusy || !child.draft?.value.trim()} onClick={addChild}>Add</button></div>
-    <div className="section-label detail-section">TYPE</div>
-    <div className="segmented">{(['task','note','event'] as EntryType[]).map(item => <button type="button" key={item} data-skip-blur-save disabled={controlsBusy} className={data.type===item?'active':''} onClick={() => changeType(item)}>{title(item)}</button>)}</div>
-    <div className="detail-actions">
-      <button type="button" className="danger" data-skip-blur-save disabled={controlsBusy} onClick={handleDelete}>Delete</button>
+  const handleSaveAndClose = () => {
+    if (manualSavingRef.current || closingRef.current) return
+    clearAutosaveTimer()
+    closeFailedForDraftRef.current = null
+    if (!hasPendingTextChanges() && !flushPromiseRef.current) {
+      if (draft.latest()) draft.clear()
+      if (!conflictRef.current) {
+        setError('')
+        setNeedsManualSave(false)
+        everAutosavedRef.current = false
+        drawerRef.current?.close()
+      }
+      return
+    }
+    manualSavingRef.current = true
+    setManualSaving(true)
+    void flushTextSave(undefined, { drainAll: true }).then(ok => {
+      manualSavingRef.current = false
+      if (!mountedRef.current) return
+      setManualSaving(false)
+      if (ok) {
+        setNeedsManualSave(false)
+        everAutosavedRef.current = false
+        drawerRef.current?.close()
+      }
+    })
+  }
+  return <BottomDrawer ref={drawerRef} className="entry-drawer detail-drawer" hideCloseButton srCloseButton onClose={onClose} onBeforeClose={prepareClose}>
+    <div className="entry-drawer-head">
+      <TypeSegmented value={data.type} disabled={controlsBusy} skipBlurSave onChange={changeType} />
     </div>
-  </Modal>
+    <div className="entry-drawer-body">
+      <input className="detail-title editorial-title-input" value={heading} disabled={busy === 'action'} onChange={event => editText({title:event.target.value,content})} onBlur={handleFieldBlur} aria-label="Title"/>
+      <textarea className="body-editor" placeholder="Write a note..." value={content} disabled={busy === 'action'} onChange={event => editText({title:heading,content:event.target.value})} onBlur={handleFieldBlur} />
+      {error && <p className="error" role="alert">{error} {canSave && <button type="button" className="focus-retry" data-skip-blur-save disabled={controlsBusy} onClick={() => save()}>Retry</button>}</p>}
+      {(draft.storageError || child.storageError) && <p className="error" role="alert">Local draft storage is unavailable. Keep this entry open until you save.</p>}
+      {conflict && <div className="conflict"><strong>This entry changed on another device.</strong><p>Choose which version to keep.</p><button type="button" data-skip-blur-save disabled={controlsBusy} onClick={() => save(conflict.version)}>Overwrite</button><button type="button" data-skip-blur-save disabled={controlsBusy} onClick={() => {setLatest(conflict);draft.clear();updateConflict(null);closeFailedForDraftRef.current = null;setNeedsManualSave(false);everAutosavedRef.current = false}}>Load latest</button></div>}
+      <div className="section-label detail-section">SUB-ENTRIES</div>
+      {data.children?.map(item => <div className="entry-row detail-sub-row" key={item.id}>
+        <button type="button" className="entry-mark" data-skip-blur-save aria-label={item.status==='completed'?'Reopen sub-entry':'Complete sub-entry'} disabled={controlsBusy} onClick={() => toggleChild(item)}><Mark entry={item} /></button>
+        <button type="button" className="entry-text" data-skip-blur-save onClick={() => closeAndRun(() => onOpenChild(item))}>{item.title}</button>
+      </div>)}
+      <div className="inline-form detail-sub-form"><input placeholder="+ Add sub-entry" value={child.draft?.value ?? ''} disabled={busy === 'action'} onChange={event => child.edit(event.target.value,0)} onKeyDown={event => { if (event.key === 'Enter' && !event.nativeEvent.isComposing && child.draft?.value.trim()) { event.preventDefault(); addChild() } }} /><button type="button" className="drawer-text-action" data-skip-blur-save disabled={controlsBusy || !child.draft?.value.trim()} onClick={addChild}>Add</button></div>
+    </div>
+    <div className="entry-drawer-footer">
+      <button type="button" className="drawer-footer-cancel" data-skip-blur-save disabled={controlsBusy} onClick={() => drawerRef.current?.requestClose()}>Cancel</button>
+      <button type="button" className="drawer-footer-save" data-skip-blur-save disabled={controlsBusy || !!conflict} onClick={handleSaveAndClose}>{manualSaving ? 'Saving…' : justSaved ? 'Saved' : 'Save'}</button>
+    </div>
+  </BottomDrawer>
 }

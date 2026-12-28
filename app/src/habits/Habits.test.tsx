@@ -421,6 +421,7 @@ describe('Habits Cover v2 & Precision Ledger', () => {
   })
 
   it('keeps modal header aligned with serif title and enforces CSS invariants', async () => {
+    vi.useFakeTimers()
     setupServer({ habits: [] })
     await act(async () => root.render(<App />))
     await clickButton('Habits')
@@ -436,10 +437,15 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     await act(async () => {
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
     })
+    expect(query('.hm-sheet')?.classList.contains('is-closing')).toBe(true)
+    await act(async () => { vi.advanceTimersByTime(260) })
     expect(query('.hm-sheet')).toBeNull()
 
     const habitsCss = readFileSync(resolve(process.cwd(), 'src/habits/habits.css'), 'utf8')
-    const baseCss = readFileSync(resolve(process.cwd(), 'src/style.css'), 'utf8')
+    const baseCss = readFileSync(resolve(process.cwd(), 'src/style.css'), 'utf8').replace(
+      /@import\s+['"](\.\/[^'"]+)['"]\s*;/g,
+      (_, rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8'),
+    )
     expect(habitsCss).not.toContain('clip-path')
     expect(habitsCss).toContain('@supports (corner-shape: squircle)')
     expect(habitsCss).toMatch(/\.hm-header-title\s*\{[^}]*font-family:\s*var\(--font-serif\);[^}]*font-weight:\s*400;/s)
@@ -466,7 +472,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
 
   it('blocks retro check-ins until 365-day history loads, rejects late 14-day overwrite, and clamps editing to the 365-day window', async () => {
     vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-12-26T04:00:00Z'))
     const habit = makeHabit({ id: 'h1', name: '力量训练', daily_goal: 4, count: 0 })
     const coverGate = deferred<Response>()
     const detailGate = deferred<Response>()
@@ -765,7 +770,6 @@ describe('Habits Cover v2 & Precision Ledger', () => {
 
   it('does not swallow subsequent external habit_logs SSE updates after a failed PUT', async () => {
     vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-12-26T04:00:00Z'))
     const habit = makeHabit({ id: 'h1', name: '冥想', daily_goal: 1, count: 0 })
     const server = setupServer({
       habits: [habit],
@@ -1576,7 +1580,7 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     // 3. Switch in-session via Settings UI from Alice to Bob on the SAME URL (no unmount!)
     await clickButton('Connection settings')
     await act(async () => setInputValue(query<HTMLInputElement>('input[type=password]')!, tokenB))
-    await clickButton('Save connection')
+    await clickButton('Save')
 
     // Even BEFORE Bob's /api/context settles, Bob MUST NOT replay Alice's persisted bucket
     expect(putsByAuth.filter(p => p.auth === `Bearer ${tokenB}`)).toHaveLength(0)
@@ -1593,12 +1597,196 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     holdAlicePut = false
     await clickButton('Connection settings')
     await act(async () => setInputValue(query<HTMLInputElement>('input[type=password]')!, tokenA))
-    await clickButton('Save connection')
+    await clickButton('Save')
     expect(putsByAuth.filter(p => p.auth === `Bearer ${tokenA}` && p.habitId === 'h-alice' && p.count === 1)).toHaveLength(1)
     expect(localStorage.getItem(aliceUserKey)).toBeNull()
   })
 
+  it('migrates token-hash fallback habit logs to stable user_id bucket when server starts returning user_id', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T04:00:00Z'))
+    const sharedUrl = 'https://shared.example'
+    const tokenA = 'secret-token-alice-upgrade-123'
+    const aliceHabit = makeHabit({ id: 'h-upg', user_id: 'alice', name: '早读', daily_goal: 4, count: 0 })
+    saveConnection({ url: sharedUrl, token: tokenA })
+
+    const fallbackKey = pendingHabitLogsStorageKey(sharedUrl, null, tokenA)
+    const userKey = pendingHabitLogsStorageKey(sharedUrl, 'alice', tokenA)
+    // Seed an older intent in the token-hash fallback bucket and a newer intent for a different key
+    localStorage.setItem(fallbackKey, JSON.stringify({
+      [`h-upg:${TODAY}`]: {
+        habitId: 'h-upg',
+        day: TODAY,
+        count: 3,
+        updatedAt: 2000,
+        intentVersion: 'v-fallback-newer',
+      },
+    }))
+    localStorage.setItem(userKey, JSON.stringify({
+      [`h-upg:${TODAY}`]: {
+        habitId: 'h-upg',
+        day: TODAY,
+        count: 1,
+        updatedAt: 1000,
+        intentVersion: 'v-user-older',
+      },
+    }))
+
+    const puts: Array<{ habitId: string; count: number }> = []
+    vi.stubGlobal('fetch', vi.fn(async (inputUrl: string, request: RequestInit = {}) => {
+      const url = new URL(inputUrl)
+      if (url.pathname === '/api/events') {
+        return new Response(new ReadableStream({ start() {} }), { headers: { 'content-type': 'text/plain' } })
+      }
+      if (url.pathname === '/api/context') {
+        return json({ today: TODAY, time_zone: 'Asia/Shanghai', user_id: 'alice' })
+      }
+      if (url.pathname === '/api/entries') return json([])
+      if (url.pathname === '/api/badges') return json({ day: 0, week: 0, month: 0, year: 0 })
+      if (url.pathname.startsWith('/api/focus/')) {
+        if (request.method === 'PUT') {
+          const body = JSON.parse(String(request.body)) as { content: string; base_version: number }
+          return json({ date: TODAY, content: body.content, version: body.base_version + 1, user_id: 'owner', updated_at: 0 })
+        }
+        return json(null)
+      }
+      if (url.pathname === '/api/habits') return json([aliceHabit])
+      if (url.pathname.endsWith('/heatmap')) return json({ logs: [], streak: 0 })
+      const logMatch = /^\/api\/habits\/([^/]+)\/logs\/([^/]+)$/.exec(url.pathname)
+      if (logMatch && request.method === 'PUT') {
+        const count = JSON.parse(String(request.body)).count as number
+        puts.push({ habitId: logMatch[1], count })
+        return json({ habit_id: logMatch[1], date: logMatch[2], count })
+      }
+      throw new Error(`Unexpected route ${request.method ?? 'GET'} ${url.pathname}`)
+    }))
+
+    await act(async () => root.render(<App />))
+    expect(puts).toEqual([{ habitId: 'h-upg', count: 3 }])
+    expect(localStorage.getItem(fallbackKey)).toBeNull()
+    expect(localStorage.getItem(userKey)).toBeNull()
+  })
+
+  it('does not auto-replay legacy URL-only habit log queue and offers explicit sync or discard actions', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-26T04:00:00Z'))
+    const sharedUrl = 'https://shared.example'
+    const tokenA = 'secret-token-alice-legacy-123'
+    const aliceHabit = makeHabit({ id: 'h-legacy', user_id: 'alice', name: '慢跑', daily_goal: 3, count: 0 })
+    saveConnection({ url: sharedUrl, token: tokenA })
+
+    const legacyKey = `bullet.pendingHabitLogs:${sharedUrl}`
+    const legacyPayload = JSON.stringify({
+      [`h-legacy:${TODAY}`]: {
+        habitId: 'h-legacy',
+        day: TODAY,
+        count: 2,
+        updatedAt: 5000,
+        intentVersion: 'v-legacy-2',
+      },
+    })
+    localStorage.setItem(legacyKey, legacyPayload)
+
+    const puts: Array<{ habitId: string; count: number }> = []
+    vi.stubGlobal('fetch', vi.fn(async (inputUrl: string, request: RequestInit = {}) => {
+      const url = new URL(inputUrl)
+      if (url.pathname === '/api/events') {
+        return new Response(new ReadableStream({ start() {} }), { headers: { 'content-type': 'text/plain' } })
+      }
+      if (url.pathname === '/api/context') {
+        return json({ today: TODAY, time_zone: 'Asia/Shanghai', user_id: 'alice' })
+      }
+      if (url.pathname === '/api/entries') return json([])
+      if (url.pathname === '/api/badges') return json({ day: 0, week: 0, month: 0, year: 0 })
+      if (url.pathname.startsWith('/api/focus/')) {
+        if (request.method === 'PUT') {
+          const body = JSON.parse(String(request.body)) as { content: string; base_version: number }
+          return json({ date: TODAY, content: body.content, version: body.base_version + 1, user_id: 'owner', updated_at: 0 })
+        }
+        return json(null)
+      }
+      if (url.pathname === '/api/habits') return json([aliceHabit])
+      if (url.pathname.endsWith('/heatmap')) return json({ logs: [], streak: 0 })
+      const logMatch = /^\/api\/habits\/([^/]+)\/logs\/([^/]+)$/.exec(url.pathname)
+      if (logMatch && request.method === 'PUT') {
+        const count = JSON.parse(String(request.body)).count as number
+        puts.push({ habitId: logMatch[1], count })
+        return json({ habit_id: logMatch[1], date: logMatch[2], count })
+      }
+      throw new Error(`Unexpected route ${request.method ?? 'GET'} ${url.pathname}`)
+    }))
+
+    // 1. On startup, legacy queue is NOT auto-replayed; prompt banner is shown
+    await act(async () => root.render(<App />))
+    expect(puts).toHaveLength(0)
+    expect(localStorage.getItem(legacyKey)).toBe(legacyPayload)
+    expect(container.textContent).toContain('Found 1 unsynced habit check-in from a previous version.')
+
+    // 2. Clicking "Sync to this account" migrates, replays, and clears legacy key
+    await clickButton('Sync to this account')
+    expect(puts).toEqual([{ habitId: 'h-legacy', count: 2 }])
+    expect(localStorage.getItem(legacyKey)).toBeNull()
+    expect(container.textContent).not.toContain('unsynced habit check-in')
+
+    // 3. Clicking "Discard" removes legacy key without dispatching any PUT
+    await act(async () => { root.unmount() })
+    puts.length = 0
+    localStorage.setItem(legacyKey, legacyPayload)
+    root = createRoot(container)
+    await act(async () => root.render(<App />))
+    expect(puts).toHaveLength(0)
+    await clickButton('Discard')
+    expect(puts).toHaveLength(0)
+    expect(localStorage.getItem(legacyKey)).toBeNull()
+    expect(container.textContent).not.toContain('unsynced habit check-in')
+  })
+
+  it('unblocks HabitEditorModal pause cleanly with an error when confirmServerToday returns null or retries are deferred', async () => {
+    vi.useFakeTimers()
+    // Near midnight so confirmServerToday() calls /api/context
+    vi.setSystemTime(new Date('2026-12-26T15:59:55Z'))
+    let contextCalls = 0
+    const habit = makeHabit({ id: 'h-modal-503', name: '冥想', daily_goal: 2, count: 0 })
+    const server = setupServer({
+      today: TODAY,
+      timeZone: 'Asia/Shanghai',
+      habits: [habit],
+      onContext: () => {
+        contextCalls++
+        if (contextCalls >= 2) {
+          return json({ error: 'Service temporarily unavailable' }, 503)
+        }
+        return undefined
+      },
+      onPatchHabit: (_id, body) => json({ ...habit, ...body }),
+    })
+
+    await act(async () => root.render(<App />))
+    await clickButton('Habits')
+
+    // Tap check-in, then immediately attempt Pause habit while /api/context returns persistent 503
+    await clickButton('Check in 冥想')
+    await clickButton('冥想')
+    await clickButton('Edit habit')
+    await clickButton('Pause habit')
+
+    // Modal must NOT stay stuck in busy: error is shown, Cancel is enabled, PATCH is NOT sent, intent stays persisted
+    expect(query('.hm-error')?.textContent).toContain('Could not sync pending check-in before pausing')
+    expect(findButton('Cancel').disabled).toBe(false)
+    expect(server.calls('PATCH', '/api/habits/h-modal-503')).toHaveLength(0)
+    expect(server.calls('PUT', '/logs/')).toHaveLength(0)
+    const storageKey = pendingHabitLogsStorageKey(window.location.origin, null, '')
+    expect(localStorage.getItem(storageKey)).toContain('"count":1')
+
+    // User can safely close the modal
+    await clickButton('Cancel')
+    expect(query('.hm-sheet')?.classList.contains('is-closing')).toBe(true)
+    await act(async () => { vi.advanceTimersByTime(260) })
+    expect(query('.hm-sheet')).toBeNull()
+  })
+
   it('shows today date and OVERVIEW dual cards on Habits Cover, opens HabitEditorModal from list-end + New habit in empty and populated states, and preserves HabitDetail sticky nav', async () => {
+    vi.useFakeTimers()
     // 1. Empty state (0 habits): N=0 dim full ring + 0 days streak; + New habit is clearly clickable and opens HabitEditorModal
     setupServer({ today: '2026-09-28', habits: [] })
     await act(async () => root.render(<App />))
@@ -1617,6 +1805,8 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     await clickButton('New habit')
     expect(query('.hm-header-title')?.textContent).toBe('New habit')
     await clickButton('Cancel')
+    expect(query('.hm-sheet')?.classList.contains('is-closing')).toBe(true)
+    await act(async () => { vi.advanceTimersByTime(260) })
     expect(query('.hm-sheet')).toBeNull()
 
     // 2. Populated state (N=1, completed=1): single full circle lit + center dot lit + 1 day singular; entering HabitDetail hides chromeless nav and keeps .hd-nav
@@ -1638,6 +1828,7 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     await clickButton('New habit')
     expect(query('.hm-header-title')?.textContent).toBe('New habit')
     await clickButton('Cancel')
+    await act(async () => { vi.advanceTimersByTime(260) })
 
     await clickButton('Reading')
     expect(query('.chromeless-nav')).toBeNull()
@@ -1748,5 +1939,66 @@ describe('Habits Cover v2 & Precision Ledger', () => {
     // Today (Sat 2026-12-26) only Meditation is scheduled; completing it increments Perfect Day Streak to 24 days
     await clickButton('Check in Meditation')
     expect(query('.hl-streak-value')?.textContent).toBe('24days')
+  })
+
+  it('animates Habits Cover <-> Detail push/pop in opposite directions and never replays Journal->Habits right-enter on pop', async () => {
+    const h1 = makeHabit({ id: 'h-nav', name: 'Reading', daily_goal: 1, count: 0 })
+    setupServer({ today: TODAY, habits: [h1] })
+
+    await act(async () => root.render(<App />))
+    // Journal -> Habits: Cover enters from right (from-journal)
+    await clickButton('Habits')
+    expect(query('[data-view-stage="habits"]')?.classList.contains('is-enter-from-right')).toBe(true)
+    expect(query('.hl-screen')?.classList.contains('is-pop-from-detail')).toBe(false)
+
+    // Habits Cover -> Detail (Push): Detail enters from right (24px, 280ms)
+    await clickButton('Reading')
+    expect(query('.hd-screen')?.classList.contains('is-push-enter')).toBe(true)
+
+    // Detail -> Habits Cover (Pop): Cover enters from left (-20px, 260ms) and MUST NOT have is-enter-from-right
+    await clickButton('Back')
+    expect(query('.hl-screen')?.classList.contains('is-pop-from-detail')).toBe(true)
+    expect(query('[data-view-stage="habits"]')?.classList.contains('is-enter-from-right')).toBe(false)
+  })
+
+  it('renders + New habit as a unified BottomDrawer with grab handle and pull-down dismiss', async () => {
+    vi.useFakeTimers()
+    setupServer({ today: TODAY, habits: [] })
+
+    await act(async () => root.render(<App />))
+    await clickButton('Habits')
+    await clickButton('New habit')
+
+    const drawer = query<HTMLElement>('.bottom-drawer.hm-sheet.hm-drawer')
+    const handle = query<HTMLElement>('[data-drawer-handle]')
+    expect(drawer).not.toBeNull()
+    expect(handle).not.toBeNull()
+    expect(handle?.querySelector('.drawer-handle-bar')).not.toBeNull()
+    expect(handle?.style.touchAction).toBe('none')
+
+    const dispatchPointer = (target: EventTarget, type: string, clientY: number, timeStamp: number) => {
+      const ev = new PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerId: 1,
+        isPrimary: true,
+        pointerType: 'touch',
+        clientX: 180,
+        clientY,
+      })
+      Object.defineProperty(ev, 'timeStamp', { value: timeStamp })
+      target.dispatchEvent(ev)
+    }
+
+    // Drag down >= 64px closes the drawer smoothly after 260ms
+    act(() => {
+      dispatchPointer(handle!, 'pointerdown', 200, 100)
+      dispatchPointer(document, 'pointermove', 272, 200)
+      dispatchPointer(document, 'pointerup', 272, 220)
+    })
+    expect(drawer?.classList.contains('is-closing')).toBe(true)
+    await act(async () => { vi.advanceTimersByTime(260) })
+    expect(query('.bottom-drawer.hm-sheet')).toBeNull()
   })
 })

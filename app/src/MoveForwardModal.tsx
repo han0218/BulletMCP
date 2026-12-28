@@ -1,5 +1,6 @@
-import { useState } from 'react'
+import { forwardRef, useImperativeHandle, useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight, X } from 'lucide-react'
+import { BottomDrawer, type BottomDrawerHandle } from './BottomDrawer'
 import {
   addDays,
   dateKey,
@@ -16,17 +17,27 @@ import type { Entry, Scope } from './lib/types'
 
 type PickerTab = 'week' | 'month' | 'year'
 
-export function MoveForwardModal({
+export const MoveForwardModal = forwardRef<BottomDrawerHandle, {
+  entry: Entry
+  todayKey: string
+  onClose: () => void
+  onSelect: (scope: Scope, key: string) => 'close' | 'keep' | void
+}>(function MoveForwardModal({
   entry,
   todayKey,
   onClose,
   onSelect,
-}: {
-  entry: Entry
-  todayKey: string
-  onClose: () => void
-  onSelect: (scope: Scope, key: string) => void
-}) {
+}, ref) {
+  const drawerRef = useRef<BottomDrawerHandle>(null)
+  useImperativeHandle(ref, () => ({
+    close: () => drawerRef.current?.close(),
+    requestClose: () => drawerRef.current?.requestClose(),
+  }), [])
+  const handleSelect = (targetScope: Scope, targetKey: string) => {
+    const decision = onSelect(targetScope, targetKey)
+    if (decision === 'keep') return
+    drawerRef.current?.close()
+  }
   const realToday = parseDate(todayKey)
   const isForwarded = entry.status === 'migrated' || entry.status === 'scheduled'
   const activeForward = isForwarded && entry.forwarded_to && entry.forwarded_to.status !== 'deleted'
@@ -36,6 +47,8 @@ export function MoveForwardModal({
   const baseDate = entryBaseDate(baseAnchor, todayKey)
   const nextDayDate = addDays(baseDate, 1)
   const nextDayKey = dateKey(nextDayDate)
+
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const
 
   const [tab, setTab] = useState<PickerTab>(
     baseAnchor.scope === 'year' ? 'year' : baseAnchor.scope === 'month' ? 'month' : 'week',
@@ -47,8 +60,19 @@ export function MoveForwardModal({
   }))
   const [yearCursor, setYearCursor] = useState(() => baseDate.getFullYear())
   const [yearMonthDrill, setYearMonthDrill] = useState<number | null>(null)
-  const [customDate, setCustomDate] = useState('')
+  const [customYear, setCustomYear] = useState(() => nextDayDate.getFullYear())
+  const [customMonth, setCustomMonth] = useState(() => nextDayDate.getMonth() + 1)
+  const [customDay, setCustomDay] = useState(() => nextDayDate.getDate())
   const [customDateBlocked, setCustomDateBlocked] = useState(false)
+
+  const maxCustomDay = new Date(customYear, customMonth, 0).getDate()
+  const safeCustomDay = Math.min(customDay, maxCustomDay)
+  const customDateIso = `${customYear}-${String(customMonth).padStart(2, '0')}-${String(safeCustomDay).padStart(2, '0')}`
+  const customYearOptions = Array.from({ length: 11 }, (_, idx) => realToday.getFullYear() - 3 + idx)
+  if (!customYearOptions.includes(customYear)) {
+    customYearOptions.push(customYear)
+    customYearOptions.sort((a, b) => a - b)
+  }
 
   const isDisabledTarget = (targetScope: Scope, targetKey: string) => {
     if (!isForwarded) {
@@ -99,7 +123,7 @@ export function MoveForwardModal({
             disabled={disabled}
             data-target-scope="day"
             data-target-key={key}
-            onClick={() => onSelect('day', key)}
+            onClick={() => handleSelect('day', key)}
           >
             {compact ? (
               <>
@@ -130,13 +154,13 @@ export function MoveForwardModal({
   const activeMonthTitle = activeMonthDate.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })
 
   return (
-    <div className="overlay modal-overlay" onClick={onClose}>
-      <div className="modal migrate-modal" onClick={event => event.stopPropagation()}>
-        <button type="button" className="modal-close" onClick={onClose} aria-label="Close">
-          <X />
-        </button>
-        <p className="eyebrow">{entry.title}</p>
-        <h2>Move forward</h2>
+    <BottomDrawer ref={drawerRef} className="migrate-modal" hideCloseButton srCloseButton onClose={onClose}>
+        <div className="drawer-head">
+          <div>
+            <p className="eyebrow">{entry.title}</p>
+            <h2 className="drawer-title-sm">Move forward</h2>
+          </div>
+        </div>
 
         <div className="migrate-quick">
           <button
@@ -145,7 +169,7 @@ export function MoveForwardModal({
             disabled={isDisabledTarget('day', todayKey)}
             data-target-scope="day"
             data-target-key={todayKey}
-            onClick={() => onSelect('day', todayKey)}
+            onClick={() => handleSelect('day', todayKey)}
           >
             <span>Today</span>
             <small>{formatScopeTarget('day', todayKey, baseDate.getFullYear())}</small>
@@ -156,7 +180,7 @@ export function MoveForwardModal({
             disabled={isDisabledTarget('day', nextDayKey)}
             data-target-scope="day"
             data-target-key={nextDayKey}
-            onClick={() => onSelect('day', nextDayKey)}
+            onClick={() => handleSelect('day', nextDayKey)}
           >
             <span>Next day</span>
             <small>{formatScopeTarget('day', nextDayKey, realToday.getFullYear())}</small>
@@ -213,7 +237,7 @@ export function MoveForwardModal({
                   disabled={isDisabledTarget('week', currentWeekKey)}
                   data-target-scope="week"
                   data-target-key={currentWeekKey}
-                  onClick={() => onSelect('week', currentWeekKey)}
+                  onClick={() => handleSelect('week', currentWeekKey)}
                 >
                   <span>ALL WEEK</span>
                   <small>{targetTag('week', currentWeekKey) || currentWeekKey.slice(5)}</small>
@@ -251,7 +275,7 @@ export function MoveForwardModal({
                   disabled={isDisabledTarget('month', activeMonthKey)}
                   data-target-scope="month"
                   data-target-key={activeMonthKey}
-                  onClick={() => onSelect('month', activeMonthKey)}
+                  onClick={() => handleSelect('month', activeMonthKey)}
                 >
                   <span>ALL MONTH</span>
                   <small>{targetTag('month', activeMonthKey) || activeMonthKey}</small>
@@ -289,7 +313,7 @@ export function MoveForwardModal({
                   disabled={isDisabledTarget('year', String(yearCursor))}
                   data-target-scope="year"
                   data-target-key={String(yearCursor)}
-                  onClick={() => onSelect('year', String(yearCursor))}
+                  onClick={() => handleSelect('year', String(yearCursor))}
                 >
                   <span>ALL YEAR</span>
                   <small>{targetTag('year', String(yearCursor)) || String(yearCursor)}</small>
@@ -308,7 +332,7 @@ export function MoveForwardModal({
                           disabled={disabled}
                           data-target-scope="month"
                           data-target-key={mKey}
-                          onClick={() => onSelect('month', mKey)}
+                          onClick={() => handleSelect('month', mKey)}
                         >
                           <span>{mName}</span>
                           <small>{tag || 'ALL MONTH'}</small>
@@ -368,7 +392,7 @@ export function MoveForwardModal({
                   disabled={isDisabledTarget('month', activeMonthKey)}
                   data-target-scope="month"
                   data-target-key={activeMonthKey}
-                  onClick={() => onSelect('month', activeMonthKey)}
+                  onClick={() => handleSelect('month', activeMonthKey)}
                 >
                   <span>ALL MONTH</span>
                   <small>{targetTag('month', activeMonthKey) || activeMonthKey}</small>
@@ -379,43 +403,79 @@ export function MoveForwardModal({
           </div>
         </div>
 
-        <label className="migrate-custom-date">
-          Choose date
-          <input
-            type="date"
-            value={customDate}
-            aria-invalid={customDateBlocked || undefined}
-            onChange={event => {
-              const value = event.target.value
-              setCustomDate(value)
-              if (!value) {
+        <div className="migrate-custom-date">
+          <span className="migrate-custom-label">Choose date</span>
+          <div className="migrate-date-row">
+            <select
+              className="migrate-date-select"
+              aria-label="Month"
+              value={customMonth}
+              onChange={event => {
+                setCustomMonth(Number(event.target.value))
                 setCustomDateBlocked(false)
-                return
-              }
-              if (isDisabledTarget('day', value)) {
-                setCustomDateBlocked(true)
-                return
-              }
-              setCustomDateBlocked(false)
-              onSelect('day', value)
-            }}
-          />
+              }}
+            >
+              {SHORT_MONTHS.map((label, idx) => (
+                <option key={label} value={idx + 1}>{label}</option>
+              ))}
+            </select>
+            <select
+              className="migrate-date-select is-day"
+              aria-label="Day"
+              value={safeCustomDay}
+              onChange={event => {
+                setCustomDay(Number(event.target.value))
+                setCustomDateBlocked(false)
+              }}
+            >
+              {Array.from({ length: maxCustomDay }, (_, idx) => idx + 1).map(dayNum => (
+                <option key={dayNum} value={dayNum}>{String(dayNum).padStart(2, '0')}</option>
+              ))}
+            </select>
+            <select
+              className="migrate-date-select is-year"
+              aria-label="Year"
+              value={customYear}
+              onChange={event => {
+                setCustomYear(Number(event.target.value))
+                setCustomDateBlocked(false)
+              }}
+            >
+              {customYearOptions.map(yr => (
+                <option key={yr} value={yr}>{yr}</option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="migrate-date-apply"
+              onClick={() => {
+                if (isDisabledTarget('day', customDateIso)) {
+                  setCustomDateBlocked(true)
+                  return
+                }
+                setCustomDateBlocked(false)
+                handleSelect('day', customDateIso)
+              }}
+            >
+              Move
+            </button>
+          </div>
           {customDateBlocked && (
             <small className="migrate-custom-hint" role="status">
               Already on this date. Choose a different date.
             </small>
           )}
-        </label>
-      </div>
-    </div>
+        </div>
+    </BottomDrawer>
   )
-}
+})
 
 export function ReassignConfirmModal({
   entry,
   targetScope,
   targetKey,
   busy,
+  closing = false,
   onCancel,
   onConfirm,
 }: {
@@ -423,6 +483,7 @@ export function ReassignConfirmModal({
   targetScope: Scope
   targetKey: string
   busy: boolean
+  closing?: boolean
   onCancel: () => void
   onConfirm: () => void
 }) {
@@ -460,19 +521,23 @@ export function ReassignConfirmModal({
             : `The previous copy of “${entry.title}” is no longer active. Confirm to schedule it as a new open task on ${nextLabel}.`)
 
   return (
-    <div className="overlay modal-overlay" onClick={busy ? undefined : onCancel}>
-      <div className="modal reassign-modal" onClick={event => event.stopPropagation()}>
-        <button type="button" className="modal-close" disabled={busy} onClick={onCancel} aria-label="Close">
+    <div
+      className={`overlay modal-overlay confirm-overlay${closing ? ' is-closing' : ''}`}
+      data-confirm-state={closing ? 'closing' : 'open'}
+      onClick={busy || closing ? undefined : onCancel}
+    >
+      <div className="modal confirm-modal reassign-modal" onClick={event => event.stopPropagation()}>
+        <button type="button" className="modal-close" disabled={busy || closing} onClick={onCancel} aria-label="Close">
           <X />
         </button>
         <p className="eyebrow">Move forward</p>
         <h2>{heading}</h2>
         <p className="muted reassign-copy">{description}</p>
         <div className="reassign-actions">
-          <button type="button" className="outlined" disabled={busy} onClick={onCancel}>
+          <button type="button" className="outlined" disabled={busy || closing} onClick={onCancel}>
             Cancel
           </button>
-          <button type="button" className="primary" disabled={busy} onClick={onConfirm}>
+          <button type="button" className="primary" disabled={busy || closing} onClick={onConfirm}>
             {busy ? 'Moving…' : 'Confirm'}
           </button>
         </div>
@@ -496,8 +561,8 @@ export function DeleteCascadeModal({
     ? formatScopeLong(entry.forwarded_to.scope, entry.forwarded_to.scope_key)
     : 'the target date'
   return (
-    <div className="overlay modal-overlay" onClick={busy ? undefined : onCancel}>
-      <div className="modal delete-cascade-modal" onClick={event => event.stopPropagation()}>
+    <div className="overlay modal-overlay confirm-overlay" onClick={busy ? undefined : onCancel}>
+      <div className="modal confirm-modal delete-cascade-modal" onClick={event => event.stopPropagation()}>
         <button type="button" className="modal-close" disabled={busy} onClick={onCancel} aria-label="Close">
           <X />
         </button>

@@ -1,0 +1,313 @@
+/* Top Chromeless Navigation (Journal / Habits) */
+.chromeless-nav {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  background: var(--page);
+  border-bottom: 1px solid transparent;
+  padding-top: env(safe-area-inset-top, 0px);
+  transition: border-color 180ms ease;
+}
+.chromeless-nav.is-scrolled {
+  border-bottom-color: var(--line-subtle);
+}
+.chromeless-nav-inner {
+  max-width: var(--shell-max-width);
+  margin: 0 auto;
+  height: 48px;
+  padding: 0 var(--shell-pad-x);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.chromeless-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.chromeless-tab {
+  min-height: 44px;
+  padding: 0 2px;
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--font-serif);
+  font-style: italic;
+  font-weight: 400;
+  font-size: 17px;
+  line-height: 1;
+  letter-spacing: 0;
+  color: #5a564f;
+  touch-action: manipulation;
+  transition:
+    color var(--motion-fast) var(--ease-spring),
+    opacity var(--motion-fast) ease;
+}
+.chromeless-tab.is-active {
+  color: #d8c39e;
+}
+.chromeless-tab:active {
+  opacity: 0.72;
+}
+.chromeless-sep {
+  font-family: var(--font-serif);
+  font-size: 14px;
+  line-height: 1;
+  color: #3e3b35;
+  user-select: none;
+}
+
+.connection-state {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: #8a847a;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.chromeless-sync-btn {
+  min-height: 44px;
+  padding: 0 0 0 12px;
+  line-height: 1;
+  border-radius: 8px;
+  touch-action: manipulation;
+  transition: color 0.16s ease, opacity 0.16s ease;
+}
+.chromeless-sync-btn.is-calm {
+  color: #5e5950;
+  padding: 0 2px 0 12px;
+}
+.chromeless-menu-icon {
+  display: block;
+  width: 18px;
+  height: 18px;
+}
+.chromeless-sync-btn:active {
+  opacity: 0.65;
+}
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 100%;
+  background: #a66;
+  flex-shrink: 0;
+}
+.dot.online {
+  background: #7ac88a;
+}
+
+/* Bottom Scrim */
+.bottom-scrim {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: calc(96px + env(safe-area-inset-bottom, 0px));
+  pointer-events: none;
+  z-index: 2;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--app-bg) 0%, transparent) 0%,
+    color-mix(in srgb, var(--app-bg) 92%, transparent) 48%,
+    var(--app-bg) 100%
+  );
+  opacity: 1;
+  transition: opacity var(--motion-fast) ease;
+}
+.bottom-scrim.is-hidden {
+  opacity: 0;
+}
+
+/* Floating Bottom Dock (4-Column Track & Sliding Gold Pill) */
+.bottom-nav,
+.add-button {
+  z-index: 3;
+  bottom: calc(25px + env(safe-area-inset-bottom, 0px));
+}
+.bottom-nav {
+  position: fixed;
+  left: 50%;
+  --nav-x: -50%;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  min-width: 312px;
+  height: 48px;
+  gap: 0;
+  padding: 4px;
+  background: color-mix(in srgb, #ffffff 3%, var(--app-bg));
+  border: 1px solid color-mix(in srgb, #ffffff 9%, var(--app-bg));
+  border-radius: var(--radius-nav);
+  box-shadow: 0 8px 28px #0007;
+  transform: translate3d(var(--nav-x), 0, 0);
+  opacity: 1;
+  transition:
+    transform var(--motion-sheet-in) var(--ease-spring),
+    opacity var(--motion-sheet-in) var(--ease-spring);
+}
+.bottom-nav.is-hidden {
+  transform: translate3d(var(--nav-x), 16px, 0);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    transform var(--motion-fast) var(--ease-spring),
+    opacity var(--motion-fast) var(--ease-spring);
+}
+.bottom-nav > .bottom-nav-indicator {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 4px;
+  width: calc((100% - 8px) / 4);
+  display: block;
+  margin: 0;
+  font-size: 0;
+  border-radius: var(--radius-nav-item);
+  background: var(--nav-active-bg);
+  pointer-events: none;
+  z-index: 0;
+  opacity: 1;
+  will-change: transform;
+  transition: transform var(--motion-fast) var(--ease-spring);
+}
+.bottom-nav svg {
+  display: none;
+}
+.bottom-nav button {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  line-height: 1;
+  padding: 0;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: #777166;
+  border-radius: var(--radius-nav-item);
+  white-space: nowrap;
+  touch-action: manipulation;
+  transition:
+    color var(--motion-fast) var(--ease-spring),
+    background-color var(--motion-fast) var(--ease-spring),
+    box-shadow var(--motion-fast) var(--ease-spring);
+}
+.bottom-nav button.active {
+  background: var(--nav-active-bg);
+  color: #f3efe7;
+}
+.bottom-nav.has-indicator button.active {
+  background: transparent;
+  color: #f3efe7;
+}
+.bottom-nav button span {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
+  margin: 0;
+  padding: 0;
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+}
+.bottom-nav button.drop-hover {
+  outline: 1px solid rgba(216, 195, 158, 0.45);
+  background: rgba(216, 195, 158, 0.12);
+  border-radius: var(--radius-nav-item);
+}
+
+/* Warm-Gold Floating Action Button */
+.add-button {
+  position: fixed;
+  right: max(24px, calc((100vw - 920px) / 2));
+  width: 52px;
+  height: 52px;
+  margin: 0;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--gold);
+  color: #201b13;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
+  vertical-align: middle;
+  box-shadow: 0 8px 24px #0008;
+  touch-action: manipulation;
+  transform: translate3d(0, 0, 0);
+  opacity: 1;
+  transition:
+    transform var(--motion-sheet-in) var(--ease-spring),
+    opacity var(--motion-sheet-in) var(--ease-spring),
+    background-color var(--motion-fast) var(--ease-spring);
+}
+.add-button.is-hidden {
+  transform: translate3d(0, 16px, 0);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    transform var(--motion-fast) var(--ease-spring),
+    opacity var(--motion-fast) var(--ease-spring),
+    background-color var(--motion-fast) var(--ease-spring);
+}
+.add-button svg {
+  display: block;
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  fill: none;
+  flex: none;
+}
+
+@media (hover: hover) {
+  .chromeless-tab:not(.is-active):hover,
+  .chromeless-sync-btn:hover {
+    color: var(--ink);
+  }
+  .bottom-nav button:not(.active):hover {
+    color: var(--gold);
+  }
+  .add-button:hover {
+    background: #dfc79f;
+  }
+}
+
+@media (min-width: 1100px) {
+  .day-view ~ .add-button {
+    display: none;
+  }
+  .add-button {
+    right: 36px;
+  }
+}
+
+@media (max-width: 767px) {
+  .bottom-nav {
+    --nav-x: 0px;
+    left: 12px;
+    min-width: 0;
+    width: min(296px, calc(100vw - 88px));
+    max-width: calc(100vw - 88px);
+    padding: 4px;
+    gap: 0;
+    transform: translate3d(var(--nav-x), 0, 0);
+  }
+  .bottom-nav.is-hidden {
+    transform: translate3d(var(--nav-x), 16px, 0);
+  }
+  .bottom-nav button {
+    padding: 0;
+    margin: 0;
+    height: 100%;
+  }
+  .add-button {
+    right: 12px;
+  }
+}

@@ -49,8 +49,38 @@
 .hd-screen {
   width: 100%;
   min-height: 100dvh;
-  background: var(--hl-bg);
+  background: transparent;
   color: var(--hl-text);
+}
+
+@keyframes hd-push-in {
+  from {
+    opacity: 0;
+    transform: translate3d(24px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes hl-pop-in {
+  from {
+    opacity: 0;
+    transform: translate3d(-20px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.hd-screen.is-push-enter {
+  animation: hd-push-in 280ms var(--ease-spring) backwards;
+}
+
+.hl-screen.is-pop-from-detail {
+  animation: hl-pop-in 260ms var(--ease-spring) backwards;
 }
 
 .hd-nav {
@@ -1251,6 +1281,47 @@
   color: #f1ece2;
   overflow: hidden;
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+}
+
+.hm-sheet.hm-drawer {
+  width: min(560px, 100%);
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-bottom: 0;
+  border-radius: var(--radius-modal) var(--radius-modal) 0 0;
+  color: #f1ece2;
+  overflow: hidden;
+  opacity: 1;
+}
+
+.hm-sheet.hm-drawer > .drawer-handle-area {
+  flex-shrink: 0;
+  height: 28px;
+  margin: 0;
+}
+
+.hm-sheet.hm-drawer .hm-header-title {
+  padding-right: 0;
+  font-family: var(--font-serif);
+  font-size: 16.5px;
+  font-weight: 400;
+}
+
+.hm-sheet.hm-drawer .hm-body,
+.hm-sheet.hm-drawer .hm-confirm-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+@media (max-width: 767px) {
+  .hm-sheet.hm-drawer {
+    width: 100%;
+    padding: 0;
+  }
 }
 
 .hm-header {

@@ -1,0 +1,108 @@
+@import '@fontsource-variable/instrument-sans';
+@import '@fontsource-variable/newsreader';
+@import '@fontsource-variable/newsreader/wght-italic.css';
+
+/* Quiet Journal — Theme Tokens (Warm Obsidian default / Forest / Graphite) */
+:root {
+  --font-serif: 'Newsreader Variable', 'Newsreader', Georgia, serif;
+  --font-sans: 'Instrument Sans Variable', -apple-system, BlinkMacSystemFont, sans-serif;
+
+  /* Surface & Ink Palette (Warm Obsidian default) */
+  --app-bg: #141311;
+  --nav-active-bg: #2c2822;
+  --pill-surface: #191714;
+  --drawer-surface: #1b1916;
+  --drawer-border: #2f2b25;
+  --page: var(--app-bg);
+  --paper: color-mix(in srgb, #ffffff 3.5%, var(--app-bg));
+  --panel: color-mix(in srgb, #ffffff 7%, var(--app-bg));
+  --line: rgba(255, 255, 255, 0.08);
+  --line-subtle: rgba(255, 255, 255, 0.06);
+  --ink: #e8e7e1;
+  --soft: #a09f98;
+  --gold: #ceb58b;
+  --wash: color-mix(in srgb, var(--gold) 14%, var(--app-bg));
+
+  /* Layout Shell */
+  --shell-max-width: 680px;
+  --shell-pad-x: 22px;
+
+  /* Concentric border-radius system (R_outer = R_inner + padding) */
+  --nav-pad: 4px;
+  --radius-nav-item: 20px;
+  --radius-nav: calc(var(--radius-nav-item) + var(--nav-pad));
+  --segmented-pad: 4px;
+  --radius-control: 12px;
+  --radius-segmented: var(--radius-control);
+  --radius-segmented-item: calc(var(--radius-segmented) - var(--segmented-pad));
+  --picker-pad: 10px;
+  --radius-picker-item: 8px;
+  --radius-modal: 28px;
+  --radius-card: 20px;
+  --radius-card-inner: 10px;
+  --radius-focus-input: 8px;
+  --radius-pill-card: 16px;
+  --radius-rail-item: 10px;
+  --radius-icon-btn: 10px;
+  --toast-pad-y: 12px;
+  --radius-toast-action: 6px;
+  --radius-toast: calc(var(--radius-toast-action) + var(--toast-pad-y));
+  --color-input-pad: 6px;
+  --radius-color-swatch: calc(var(--radius-control) - var(--color-input-pad));
+
+  /* Unified 1x Motion Tokens */
+  --ease-spring: cubic-bezier(0.2, 0.9, 0.3, 1);
+  --ease-dissolve: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-tactile: cubic-bezier(0.22, 1.35, 0.36, 1);
+  --motion-ease: var(--ease-spring);
+  --motion-fast: 220ms;
+  --motion-dissolve: 210ms;
+  --motion-enter: 240ms;
+  --motion-restore-enter: 220ms;
+  --motion-restore-delay: 70ms;
+  --motion-flip: 320ms;
+  --motion-digit: 240ms;
+  --motion-fold-glow: 480ms;
+  --motion-ring: 340ms;
+  --motion-view: 260ms;
+  --motion-sheet-in: 320ms;
+  --motion-sheet-out: 200ms;
+  --motion-confirm-out: 140ms;
+
+  font-family: var(--font-sans);
+  color: var(--ink);
+  background: var(--page);
+  font-synthesis: none;
+  color-scheme: dark;
+}
+
+:root[data-theme='warm-obsidian'] {
+  --app-bg: #141311;
+  --nav-active-bg: #2c2822;
+  --pill-surface: #191714;
+  --drawer-surface: #1b1916;
+  --drawer-border: #2f2b25;
+}
+
+:root[data-theme='forest'] {
+  --app-bg: #111614;
+  --nav-active-bg: #1f2924;
+  --pill-surface: #161c19;
+  --drawer-surface: #161c19;
+  --drawer-border: #28332d;
+}
+
+:root[data-theme='graphite'] {
+  --app-bg: #191919;
+  --nav-active-bg: #2c2c2c;
+  --pill-surface: #202020;
+  --drawer-surface: #202020;
+  --drawer-border: #323232;
+}
+
+@media (min-width: 1100px) {
+  :root {
+    --shell-max-width: 960px;
+    --shell-pad-x: 36px;
+  }
+}

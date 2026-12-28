@@ -28,6 +28,7 @@ export interface HabitDetailProps {
   priorStreakTail?: number
   todayReady?: boolean
   fullHistoryStart?: string | null
+  enterFromCover?: boolean
   onBack: () => void
   onEdit: (habit: Habit) => void
   onSetCount: (habit: Habit, day: string, nextCount: number) => void
@@ -42,6 +43,7 @@ export function HabitDetail({
   priorStreakTail,
   todayReady = true,
   fullHistoryStart = null,
+  enterFromCover = true,
   onBack,
   onEdit,
   onSetCount,
@@ -168,7 +170,8 @@ export function HabitDetail({
 
   return (
     <div
-      className="hd-screen"
+      className={`hd-screen${enterFromCover ? ' is-push-enter' : ''}`}
+      data-habit-detail="true"
       style={{ '--habit-color': color } as React.CSSProperties}
     >
       <header className="hd-nav">
@@ -227,36 +230,36 @@ export function HabitDetail({
                   <stop offset="100%" stopColor="#1c1a17" />
                 </linearGradient>
               </defs>
-              {/* Recessed physical seal body */}
+              {/* Recessed physical seal body (restrained halo unified with Journal pure luminous arc) */}
               <circle
                 cx="62"
                 cy="62"
                 r="59"
                 fill={`url(#hd-recess-${habit.id})`}
-                stroke="#2c2924"
-                strokeWidth="1.2"
+                stroke="rgba(255, 255, 255, 0.06)"
+                strokeWidth="1"
               />
               {/* Subtle top bevel inner rim */}
               <path
-                d="M 24 22 A 57.5 57.5 0 0 1 100 22"
+                d="M 28 20 A 57.5 57.5 0 0 1 96 20"
                 fill="none"
-                stroke="#47423a"
-                strokeWidth="0.8"
+                stroke="rgba(255, 255, 255, 0.07)"
+                strokeWidth="0.6"
                 strokeLinecap="round"
               />
-              {/* 4 cardinal tick dots */}
-              <circle cx="62" cy="8.5" r="1.2" fill="#524d45" />
-              <circle cx="115.5" cy="62" r="1.2" fill="#524d45" />
-              <circle cx="62" cy="115.5" r="1.2" fill="#524d45" />
-              <circle cx="8.5" cy="62" r="1.2" fill="#524d45" />
+              {/* 4 subtle cardinal index points */}
+              <circle cx="62" cy="8.5" r="0.9" fill="rgba(255, 255, 255, 0.14)" />
+              <circle cx="115.5" cy="62" r="0.9" fill="rgba(255, 255, 255, 0.14)" />
+              <circle cx="62" cy="115.5" r="0.9" fill="rgba(255, 255, 255, 0.14)" />
+              <circle cx="8.5" cy="62" r="0.9" fill="rgba(255, 255, 255, 0.14)" />
               {/* Inner progress track */}
               <circle
                 cx="62"
                 cy="62"
                 r={sealRadius}
                 fill="none"
-                stroke="#2c2924"
-                strokeWidth="2.2"
+                stroke="#292621"
+                strokeWidth="2.1"
               />
               {/* Progress arc: strictly omitted when progress === 0 to avoid 12-o'clock round-cap dot */}
               {progress > 0 && progress < 1 && (
