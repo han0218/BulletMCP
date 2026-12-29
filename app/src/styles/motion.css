@@ -345,15 +345,58 @@
   .day-view > .view-stage.is-enter-from-left > .mini,
   .day-view > .view-stage.is-enter-from-left > .habits-strip,
   .day-view > .view-stage.is-enter-from-left .log,
-  .day-view > .view-stage.is-enter-from-left .focus-card {
+  .day-view > .view-stage.is-enter-from-left .focus-anchor-wrap {
     animation: view-enter-from-left var(--motion-view) var(--ease-spring) both;
   }
   .day-view > .view-stage.is-enter-from-right > .mini,
   .day-view > .view-stage.is-enter-from-right > .habits-strip,
   .day-view > .view-stage.is-enter-from-right .log,
-  .day-view > .view-stage.is-enter-from-right .focus-card {
+  .day-view > .view-stage.is-enter-from-right .focus-anchor-wrap {
     animation: view-enter-from-right var(--motion-view) var(--ease-spring) both;
   }
+}
+
+/* 4b. Day Two-Page Vertical Pager (GPU-composited translate3d, zero height/blur animation) */
+.chromeless-nav.is-pager-settling,
+.chromeless-nav.is-focus-page-active,
+.day-view.is-pager-settling,
+.day-view.is-focus-page-active {
+  transition: transform 340ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+.chromeless-nav.is-focus-page-active,
+.day-view.is-focus-page-active {
+  transform: translate3d(0, -100vh, 0);
+  transform: translate3d(0, -100dvh, 0);
+  pointer-events: none;
+}
+.chromeless-nav.is-pager-dragging,
+.day-view.is-pager-dragging {
+  transition: none;
+  will-change: transform;
+}
+
+.day-focus-page {
+  transform: translate3d(0, 100%, 0);
+  visibility: hidden;
+  pointer-events: none;
+  backface-visibility: hidden;
+  transition:
+    transform 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 340ms;
+}
+.day-focus-page.is-active {
+  transform: translate3d(0, 0, 0);
+  visibility: visible;
+  pointer-events: auto;
+  transition:
+    transform 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s;
+}
+.day-focus-page.is-dragging {
+  visibility: visible;
+  transition: none;
+  will-change: transform;
 }
 
 /* 5. Overlays, Bottom Drawer, Confirm Dialog, Toast & Update Progress */

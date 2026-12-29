@@ -351,6 +351,9 @@
   right: 0;
   width: 96px;
 }
+.swipe-actions-right.is-single-action {
+  width: 48px;
+}
 .swipe-actions button {
   display: flex;
   align-items: center;
@@ -413,7 +416,9 @@
   transition: none;
 }
 .swipe-viewport[data-drag-source] .swipe-actions,
-.swipe-viewport[data-motion-active='true'] .swipe-actions {
+.swipe-viewport[data-motion-active='true'] .swipe-actions,
+.swipe-viewport[data-swipe-full='right'] .swipe-actions-right,
+.swipe-viewport[data-swipe-resetting='right'] .swipe-actions-right {
   visibility: hidden;
   opacity: 0;
   pointer-events: none;
@@ -464,29 +469,213 @@
   text-overflow: ellipsis;
 }
 
-/* Daily Focus Card */
+/* Daily Focus Two-Page Layout: Page 1 Breathing Room & Minimal Anchor + Page 2 Fullscreen Editor */
+html:has(.app-shell.is-day-view),
+body:has(.app-shell.is-day-view) {
+  overscroll-behavior-y: none;
+}
+.app-shell.is-day-view {
+  min-height: 100dvh;
+  padding-bottom: 0;
+  display: flex;
+  flex-direction: column;
+}
+.content.day-view {
+  flex: 1 0 auto;
+  width: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding-bottom: calc(80px + env(safe-area-inset-bottom, 0px));
+}
+.day-view > .view-stage {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+.day-entries {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Page 1 Minimalist Daily Focus Anchor */
+.focus-anchor-wrap {
+  margin-top: auto;
+  padding-top: 40px;
+  padding-bottom: 0;
+  display: flex;
+  justify-content: center;
+}
+.focus-anchor {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 8px 24px 4px;
+  background: transparent;
+  border: 0;
+  touch-action: none;
+  opacity: 1;
+  transition: opacity 200ms ease;
+}
+.focus-anchor.is-concealed {
+  opacity: 0;
+  transition: none;
+}
+.focus-anchor-label {
+  display: block;
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 400;
+  line-height: 1;
+  letter-spacing: 0.18em;
+  text-indent: 0.18em;
+  text-transform: uppercase;
+  color: #787269;
+  transition: color 220ms ease, opacity 160ms ease;
+}
+.focus-anchor-line {
+  display: block;
+  width: 24px;
+  height: 1px;
+  border-radius: 999px;
+  background: #3a362f;
+  transition: background-color 220ms ease, opacity 160ms ease;
+}
+.focus-anchor.has-content .focus-anchor-label {
+  color: #c8bfa8;
+}
+.focus-anchor.has-content .focus-anchor-line {
+  background: #7c7364;
+}
+.focus-anchor:active {
+  opacity: 0.72;
+}
+
+/* Page 2 Fullscreen Pure-Black Daily Focus Page */
+.day-focus-page {
+  position: fixed;
+  inset: 0;
+  z-index: 2;
+  background: var(--page);
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: none;
+  touch-action: pan-y;
+}
+.day-focus-page::before {
+  content: '';
+  position: sticky;
+  top: 0;
+  display: block;
+  width: 100%;
+  height: 1px;
+  margin-bottom: -1px;
+  background: rgba(255, 255, 255, 0.06);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 2;
+  transition: opacity 240ms ease;
+}
+.day-focus-page.is-dragging::before,
+.day-focus-page.is-settling::before {
+  opacity: 1;
+  transition: opacity 100ms ease;
+}
+.day-focus-page-inner {
+  max-width: var(--shell-max-width);
+  min-height: 100%;
+  margin: 0 auto;
+  padding: calc(4px + env(safe-area-inset-top, 0px)) var(--shell-pad-x) calc(48px + env(safe-area-inset-bottom, 0px));
+  display: flex;
+  flex-direction: column;
+}
+.day-focus-page.is-editing .day-focus-page-inner {
+  padding-bottom: 48px;
+}
+
+/* Page 2 Top Minimal Return Hint (Exact Mirror of Page 1 DAILY FOCUS Anchor) */
+.focus-return-bar {
+  align-self: center;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 6px 24px 10px;
+  background: transparent;
+  border: 0;
+  touch-action: none;
+  opacity: 1;
+  transition: opacity 200ms ease;
+}
+.focus-return-bar.is-concealed {
+  opacity: 0;
+  transition: none;
+}
+.focus-return-line {
+  display: block;
+  width: 24px;
+  height: 1px;
+  border-radius: 999px;
+  background: #3a362f;
+  transition: background-color 180ms ease;
+}
+.focus-return-text {
+  display: block;
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 400;
+  line-height: 1;
+  letter-spacing: 0.18em;
+  text-indent: 0.18em;
+  text-transform: uppercase;
+  color: #787269;
+  transition: color 180ms ease;
+}
+.focus-return-bar:active {
+  opacity: 0.7;
+}
+
+/* Page 2 Daily Focus Editor */
 .focus-card {
   background: transparent;
   border: 0;
-  border-top: 1px solid var(--line);
   border-radius: 0;
-  padding: 24px 0 0;
-  margin-top: 32px;
+  padding: 16px 0 0;
+  margin-top: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
 }
 .focus-card .section-label {
   display: flex;
   align-items: center;
   gap: 0;
-  color: #9a8d75;
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 400;
+  letter-spacing: 0.18em;
+  color: #787269;
   margin-bottom: 10px;
 }
-.focus-card svg {
-  width: 15px;
-  color: var(--gold);
-}
 .focus-card label {
-  font: italic 19px/1.3 var(--font-serif);
-  color: #e6dfd3;
+  font-family: var(--font-serif);
+  font-style: italic;
+  font-weight: 400;
+  font-size: clamp(24px, 6.4vw, 30px);
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  color: #f3efe7;
   display: block;
   margin: 0;
 }
@@ -494,15 +683,21 @@
   font-style: normal;
 }
 .focus-card textarea {
-  margin-top: 12px;
+  flex: 1 0 auto;
+  width: 100%;
+  margin-top: 22px;
   background: transparent;
   border: 0;
   border-radius: 0;
   padding: 0;
-  font-size: 14.5px;
-  line-height: 1.7;
-  color: var(--ink);
-  min-height: 84px;
+  font-family: var(--font-sans);
+  font-size: 15.5px;
+  line-height: 1.8;
+  color: #e2ddd4;
+  caret-color: #d8c39e;
+  min-height: 240px;
+  height: auto;
+  overflow: hidden;
   outline: none;
   resize: none;
 }
@@ -1006,24 +1201,48 @@
   .month-archive-summary:hover {
     color: #a8a092;
   }
+  .focus-anchor:hover .focus-anchor-label {
+    color: #d8c39e;
+  }
+  .focus-anchor:hover .focus-anchor-line {
+    background: #8d816d;
+  }
+  .focus-return-bar:hover .focus-return-text {
+    color: #a8a092;
+  }
+  .focus-return-bar:hover .focus-return-line {
+    background: #6e685f;
+  }
 }
 
 /* Desktop Two-Column Day Layout */
 @media (min-width: 1100px) {
-  .day-view {
+  .content.day-view {
+    flex: 1 0 auto;
+    width: 100%;
+    min-height: 0;
     display: grid;
     grid-template-columns: minmax(0, 1fr) 280px;
     column-gap: clamp(30px, 4vw, 68px);
-    grid-template-rows: max-content auto auto auto 1fr;
+    grid-template-rows: max-content auto auto 1fr max-content;
     align-items: start;
+    padding-bottom: 80px;
   }
   .day-entries {
     display: contents;
   }
   .log {
-    grid-area: 2/1/6/2;
-    min-height: 55vh;
+    grid-area: 2/1/5/2;
+    min-height: 45vh;
     min-width: 0;
+  }
+  .focus-anchor-wrap {
+    grid-column: 1 / -1;
+    grid-row: 5;
+    align-self: end;
+    justify-self: center;
+    margin-top: 0;
+    padding-top: 48px;
   }
   .log.drop-hover,
   .day-entries.drop-hover .log {
@@ -1070,10 +1289,6 @@
     color: var(--page);
     background: var(--gold);
   }
-  .focus-card {
-    grid-area: 3/2;
-    margin-top: 24px;
-  }
   .inline-add {
     display: flex;
     color: var(--soft);
@@ -1101,12 +1316,5 @@
   .date-group {
     grid-template-columns: 88px minmax(0, 1fr);
     gap: 12px;
-  }
-}
-
-/* Continuous curvature (Squircle) progressive enhancement — Journal */
-@supports (corner-shape: squircle) {
-  .focus-card {
-    corner-shape: squircle;
   }
 }

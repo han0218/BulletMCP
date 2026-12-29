@@ -1263,7 +1263,8 @@ it('never allows timeline swipe suppression to swallow the first click on a swip
   await act(async () => {
     migrateBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }))
   })
-  expect(query('.migrate-modal h2').textContent).toBe('Move forward')
+  expect(query('.migrate-modal .migrate-eyebrow').textContent).toBe('Move forward')
+  expect(query('.migrate-modal h2.migrate-entry-title').textContent).toBe('First Tap Action')
 })
 
 it('simplifies Detail UI (no formatting toolbar or Delete button) while keeping Save and immediate TYPE switch', async () => {
@@ -1568,7 +1569,8 @@ it('supports sub-entry left/right swipe in App with timeline isolation, cascade 
   expect(shownDate()).toBe('December 11')
   expect(openSubRow.style.transform).toBe('translateX(-96px)')
   await act(async () => { openSubRow.parentElement!.querySelector<HTMLButtonElement>('.swipe-actions-right .action-migrate')!.click() })
-  expect(query('.migrate-modal h2').textContent).toBe('Move forward')
+  expect(query('.migrate-modal .migrate-eyebrow').textContent).toBe('Move forward')
+  expect(query('.migrate-modal h2.migrate-entry-title').textContent).toBe('Open Sub')
   await act(async () => { container.querySelectorAll<HTMLButtonElement>('.migrate-quick-btn')[1].click() })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 450)) })
   expect(migrates).toEqual([{ path: '/api/entries/sub-open/migrate', body: { scope: 'day', scope_key: nextDay } }])
@@ -1971,18 +1973,25 @@ it('enables Today and origin date in MoveForwardModal for a forwarded entry, dis
   await act(async () => root.render(<App />))
 
   const selectCustomDate = async (isoDate: string) => {
-    const [yr, mo, dy] = isoDate.split('-').map(Number)
-    const setSelect = (label: string, val: number) => {
-      const sel = query<HTMLSelectElement>(`.migrate-custom-date select[aria-label="${label}"]`)
-      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(sel, String(val))
-      sel.dispatchEvent(new Event('change', { bubbles: true }))
+    const [yr, mo] = isoDate.split('-').map(Number)
+    expect(container.querySelectorAll('.migrate-modal select')).toHaveLength(0)
+    if (!container.querySelector('[data-migrate-view="calendar"]')) {
+      await act(async () => { query<HTMLButtonElement>('.migrate-date-trigger').click() })
     }
-    await act(async () => {
-      setSelect('Year', yr)
-      setSelect('Month', mo)
-      setSelect('Day', dy)
-    })
+    const targetYm = yr * 12 + (mo - 1)
+    for (let guard = 0; guard < 36; guard++) {
+      const label = query('.migrate-cal-month-label').textContent ?? ''
+      const [curY, curM] = label.split('·').map(part => Number(part.trim()))
+      const curYm = curY * 12 + (curM - 1)
+      if (curYm === targetYm) break
+      const navLabel = curYm < targetYm ? 'Next month' : 'Previous month'
+      await act(async () => { query<HTMLButtonElement>(`.migrate-cal-nav [aria-label="${navLabel}"]`).click() })
+    }
+    await act(async () => { query<HTMLButtonElement>(`.migrate-cal-day[data-calendar-date="${isoDate}"]`).click() })
     await act(async () => { query<HTMLButtonElement>('.migrate-date-apply').click() })
+    if (container.querySelector('[data-migrate-view="calendar"]')) {
+      await act(async () => { query<HTMLButtonElement>('.migrate-cal-back').click() })
+    }
   }
 
   // 1. For a normal open entry on Today, Today quick button, Today row, and Choose date for Today are all blocked
@@ -3044,16 +3053,19 @@ it('uses 1x directional dissolve for Move forward (keeping fold collapsed unless
   await act(async () => { movedTab.click() })
   await swipeMigrate('m-past')
   const setCustomDay = async (yr: number, mo: number, dy: number) => {
-    const setSel = (label: string, val: number) => {
-      const sel = query<HTMLSelectElement>(`.migrate-custom-date select[aria-label="${label}"]`)
-      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(sel, String(val))
-      sel.dispatchEvent(new Event('change', { bubbles: true }))
+    const iso = `${yr}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`
+    await act(async () => { query<HTMLButtonElement>('.migrate-date-trigger').click() })
+    const targetYm = yr * 12 + (mo - 1)
+    for (let guard = 0; guard < 36; guard++) {
+      const label = query('.migrate-cal-month-label').textContent ?? ''
+      const [curY, curM] = label.split('·').map(part => Number(part.trim()))
+      const curYm = curY * 12 + (curM - 1)
+      if (curYm === targetYm) break
+      const navLabel = curYm < targetYm ? 'Next month' : 'Previous month'
+      await act(async () => { query<HTMLButtonElement>(`.migrate-cal-nav [aria-label="${navLabel}"]`).click() })
     }
-    await act(async () => {
-      setSel('Year', yr)
-      setSel('Month', mo)
-      setSel('Day', dy)
-    })
+    await act(async () => { query<HTMLButtonElement>(`.migrate-cal-day[data-calendar-date="${iso}"]`).click() })
+    expect(query('.migrate-date-trigger').textContent).toBe('2026 · 12 · 9 · Wed')
     await act(async () => { query<HTMLButtonElement>('.migrate-date-apply').click() })
   }
   await setCustomDay(2026, 12, 9)
@@ -3610,4 +3622,630 @@ it('closes BottomDrawer immediately without exit delay when prefers-reduced-moti
   } finally {
     window.matchMedia = originalMatchMedia
   }
+})
+
+it('opens Move Forward drawer on full left-swipe with smooth reset, preserves position on cancel, runs Move/Undo flow on confirm, and supports Moved archive entries', async () => {
+  vi.useFakeTimers()
+  let items: Entry[] = [
+    { ...entry('fl-a', 'Full Left Swipe Task'), scope: 'day', scope_key: day },
+  ]
+  const migrateCalls: Array<{ id: string; body: Record<string, unknown> }> = []
+  serve({
+    initialEntries: items,
+    route: (url, request) => {
+      if (url.pathname === '/api/entries' && (!request.method || request.method === 'GET')) {
+        return json(items)
+      }
+      if (url.pathname.endsWith('/migrate') && request.method === 'POST') {
+        const id = url.pathname.split('/')[3]
+        const body = JSON.parse(String(request.body)) as Record<string, unknown>
+        migrateCalls.push({ id, body })
+        if (body.reassign && body.scope === 'day' && body.scope_key === day) {
+          // Undo Move / return to origin
+          items = items.map(item => (item.id === id ? { ...item, status: 'open', forwarded_to: undefined } : item))
+        } else {
+          items = items.map(item => (item.id === id
+            ? {
+              ...item,
+              status: 'migrated',
+              forwarded_to: {
+                id: 'fwd-target',
+                scope: body.scope as Entry['scope'],
+                scope_key: String(body.scope_key),
+                status: 'open',
+              },
+            }
+            : item))
+        }
+        return json({ ok: true })
+      }
+    },
+  })
+
+  await act(async () => root.render(<App />))
+  const fullSwipeLeft = async (row: HTMLElement) => {
+    const textBtn = row.querySelector<HTMLButtonElement>('.entry-text')!
+    await act(async () => {
+      swipePointer(textBtn, 'pointerdown', 0, 0)
+      swipePointer(document as unknown as HTMLElement, 'pointermove', -180, 20)
+    })
+    expect(row.parentElement?.dataset.swipeFull).toBe('right')
+    await act(async () => {
+      swipePointer(document as unknown as HTMLElement, 'pointerup', -180, 30)
+      textBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }))
+    })
+  }
+
+  // 1. Active row full left-swipe -> resets to 0px, opens Move Forward drawer, does not open Detail drawer
+  const activeRow = query<HTMLElement>('[data-entry-id="fl-a"] .gesture-row')
+  await fullSwipeLeft(activeRow)
+  expect(activeRow.style.transform).toBe('translateX(0px)')
+  expect(activeRow.parentElement?.dataset.swipeOpen).toBeUndefined()
+  expect(container.querySelector('.migrate-modal')).not.toBeNull()
+  expect(container.querySelector('.detail-title')).toBeNull()
+
+  // 2. Cancel / close Move Forward drawer -> row stays in place with zero state residue and no API request
+  await act(async () => {
+    query<HTMLButtonElement>('.migrate-modal [data-modal-close]').click()
+  })
+  await act(async () => { vi.advanceTimersByTime(220) })
+  expect(container.querySelector('.migrate-modal')).toBeNull()
+  expect(migrateCalls).toHaveLength(0)
+  expect(query<HTMLElement>('[data-entry-id="fl-a"] .gesture-row').style.transform).toBe('translateX(0px)')
+  expect(query<HTMLElement>('[data-entry-id="fl-a"] .swipe-viewport').dataset.swipeOpen).toBeUndefined()
+  expect(query<HTMLElement>('[data-entry-id="fl-a"] .swipe-viewport').dataset.swipeFull).toBeUndefined()
+
+  // 3. Full left-swipe again and confirm Move to Next day -> runs existing Move Forward exit + Moved counter pipeline
+  await fullSwipeLeft(query<HTMLElement>('[data-entry-id="fl-a"] .gesture-row'))
+  expect(container.querySelector('.migrate-modal')).not.toBeNull()
+  await act(async () => {
+    query<HTMLButtonElement>(`.migrate-modal [data-target-scope="day"][data-target-key="${nextDay}"]`).click()
+  })
+  await act(async () => { vi.advanceTimersByTime(260 + 40) })
+  expect(query<HTMLElement>('[data-entry-id="fl-a"]').dataset.exiting).toBe('move-future')
+  await act(async () => { vi.advanceTimersByTime(210) })
+  expect(migrateCalls).toHaveLength(1)
+  expect(migrateCalls[0]).toEqual({ id: 'fl-a', body: { scope: 'day', scope_key: nextDay } })
+  expect(query<HTMLButtonElement>('.archive-tab-moved').textContent).toBe('Moved1')
+
+  // 4. Expand Moved archive tab -> full left-swipe on moved entry resets to 0px and opens Move Forward drawer -> Undo Move returns to active list
+  await act(async () => {
+    query<HTMLButtonElement>('.archive-tab-moved').click()
+  })
+  const movedRow = query<HTMLElement>('.archive-slot-moved [data-entry-id="fl-a"] .gesture-row')
+  await fullSwipeLeft(movedRow)
+  expect(movedRow.style.transform).toBe('translateX(0px)')
+  expect(container.querySelector('.migrate-modal')).not.toBeNull()
+  expect(container.querySelector('.detail-title')).toBeNull()
+
+  // Return to origin date (Undo Move) via ReassignConfirmModal
+  await act(async () => {
+    query<HTMLButtonElement>(`.migrate-modal [data-target-scope="day"][data-target-key="${day}"]`).click()
+  })
+  expect(container.querySelector('.reassign-modal')).not.toBeNull()
+  await act(async () => {
+    query<HTMLButtonElement>('.reassign-modal button.primary').click()
+  })
+  await act(async () => { vi.advanceTimersByTime(260) })
+  expect(migrateCalls).toHaveLength(2)
+  expect(migrateCalls[1]).toEqual({ id: 'fl-a', body: { scope: 'day', scope_key: day, reassign: true } })
+  expect(container.querySelector('.entry-list [data-entry-id="fl-a"]')).not.toBeNull()
+  expect(query<HTMLButtonElement>('.archive-tab-moved').textContent).toBe('Moved')
+})
+
+it('renders minimalist Page 1 DAILY FOCUS anchor with empty/populated brightness states, enters Page 2 on click, returns via top hint, and resets on date switch', async () => {
+  vi.useFakeTimers()
+  const focusByDay: Record<string, DailyFocus | null> = {
+    [day]: { content: '   \n\t  ', version: 1, date: day, user_id: 'owner', updated_at: 0 },
+    [nextDay]: null,
+  }
+  const putCalls: Array<{ path: string; body: Record<string, unknown> }> = []
+  serve({
+    initialEntries: [entry('d1', 'Morning reading')],
+    route: (url, request) => {
+      if (url.pathname.startsWith('/api/focus/')) {
+        const key = url.pathname.slice('/api/focus/'.length)
+        if (request.method === 'PUT') {
+          const body = JSON.parse(String(request.body)) as { content: string; base_version: number }
+          putCalls.push({ path: url.pathname, body })
+          const saved: DailyFocus = {
+            content: body.content,
+            version: body.base_version + 1,
+            date: key,
+            user_id: 'owner',
+            updated_at: 1,
+          }
+          focusByDay[key] = saved
+          return json(saved)
+        }
+        return json(focusByDay[key] ?? null)
+      }
+    },
+  })
+
+  await act(async () => root.render(<App />))
+
+  // Page 1 contains Daily Log & minimalist DAILY FOCUS anchor, and NO inline .focus-card / #focus
+  const main = query<HTMLElement>('main.day-view')
+  expect(main.querySelector('.focus-card')).toBeNull()
+  expect(main.querySelector('#focus')).toBeNull()
+  const anchor = query<HTMLButtonElement>('[data-focus-anchor]')
+  expect(anchor.querySelector('.focus-anchor-label')?.textContent).toBe('DAILY FOCUS')
+  expect(anchor.querySelector('.focus-anchor-line')).not.toBeNull()
+  // Whitespace-only content counts as empty (dim state)
+  expect(anchor.classList.contains('has-content')).toBe(false)
+  expect(anchor.dataset.hasContent).toBe('false')
+  expect(main.dataset.dayPage).toBe('log')
+  expect(query<HTMLElement>('[data-day-focus-page]').dataset.dayFocusPage).toBe('hidden')
+
+  // Clicking the minimalist anchor glides into Page 2
+  await act(async () => { anchor.click() })
+  expect(main.dataset.dayPage).toBe('focus')
+  expect(main.classList.contains('is-focus-page-active')).toBe(true)
+  expect(query<HTMLElement>('.chromeless-nav').classList.contains('is-focus-page-active')).toBe(true)
+  expect(query<HTMLElement>('[data-day-focus-page]').dataset.dayFocusPage).toBe('active')
+  expect(query<HTMLElement>('[data-day-focus-page]').classList.contains('is-active')).toBe(true)
+  expect(query<HTMLElement>('[data-focus-return] .focus-return-text').textContent).toBe('JOURNAL')
+
+  // Typing non-empty reflection brightens anchor and autosaves after 700ms
+  const textarea = query<HTMLTextAreaElement>('#focus')
+  await act(async () => {
+    textarea.focus()
+    input(textarea, 'Deep focus reflection')
+  })
+  expect(anchor.classList.contains('has-content')).toBe(true)
+  expect(anchor.dataset.hasContent).toBe('true')
+  await act(async () => { vi.advanceTimersByTime(700) })
+  expect(putCalls).toHaveLength(1)
+  expect(putCalls[0]).toEqual({ path: `/api/focus/${day}`, body: { content: 'Deep focus reflection', base_version: 1 } })
+
+  // Clicking top return hint returns to Page 1 while keeping bright indicator for written reflection
+  await act(async () => { query<HTMLButtonElement>('[data-focus-return]').click() })
+  expect(main.dataset.dayPage).toBe('log')
+  expect(query<HTMLElement>('[data-day-focus-page]').dataset.dayFocusPage).toBe('hidden')
+  expect(anchor.classList.contains('has-content')).toBe(true)
+  expect(anchor.dataset.hasContent).toBe('true')
+
+  // Switching date resets pager to Page 1 and updates indicator to next day's empty focus (zero cross-day bleed)
+  await swipeDate(1)
+  expect(query<HTMLElement>('main.day-view').dataset.dayPage).toBe('log')
+  expect(query<HTMLButtonElement>('[data-focus-anchor]').classList.contains('has-content')).toBe(false)
+  expect(query<HTMLButtonElement>('[data-focus-anchor]').dataset.hasContent).toBe('false')
+  expect(query<HTMLTextAreaElement>('#focus').value).toBe('')
+})
+
+it('auto-grows Page 2 textarea without internal scroll clipping, hides bottom dock throughout Page 2, supports damped drag/wheel transitions, and prevents mis-triggered return when scrolled down', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { resolve } = await import('node:path')
+  const css = readFileSync(resolve(process.cwd(), 'src/style.css'), 'utf8').replace(
+    /@import\s+['"](\.\/[^'"]+)['"]\s*;/g,
+    (_, rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8'),
+  )
+
+  // Verify CSS invariants: optical centering of DAILY FOCUS & mirror JOURNAL (text-indent === letter-spacing), transition-only 1px seam, no fixed small height / internal overflow-y: auto clipping, pure translate3d pager, zero blur
+  expect(css).toMatch(/\.focus-anchor-label\s*\{[^}]*letter-spacing:\s*0\.18em;[^}]*text-indent:\s*0\.18em;/s)
+  expect(css).toMatch(/\.focus-return-text\s*\{[^}]*letter-spacing:\s*0\.18em;[^}]*text-indent:\s*0\.18em;/s)
+  expect(css).toMatch(/\.day-focus-page::before\s*\{[^}]*height:\s*1px;[^}]*opacity:\s*0;/s)
+  expect(css).toMatch(/\.day-focus-page\.is-dragging::before,\s*\.day-focus-page\.is-settling::before\s*\{[^}]*opacity:\s*1;/s)
+  expect(css).toMatch(/\.focus-card textarea\s*\{[^}]*height:\s*auto;[^}]*overflow:\s*hidden;/s)
+  expect(css).not.toMatch(/\.focus-card textarea\s*\{[^}]*overflow-y:\s*(auto|scroll)/s)
+  expect(css).toMatch(/\.day-focus-page\s*\{[^}]*backdrop-filter:\s*none;/s)
+  expect(css).toMatch(/\.day-focus-page\.is-active\s*\{[^}]*transform:\s*translate3d\(0,\s*0,\s*0\);/s)
+
+  serve({
+    initialEntries: [entry('e-focus-swipe', 'Read chapter')],
+    route: url => {
+      if (url.pathname === `/api/focus/${day}`) {
+        return json({ content: 'Line 1\nLine 2', version: 1, date: day, user_id: 'owner', updated_at: 0 })
+      }
+    },
+  })
+
+  await act(async () => root.render(<App />))
+
+  const docEl = document.documentElement
+  const origScrollHeight = Object.getOwnPropertyDescriptor(docEl, 'scrollHeight')
+  const origClientHeight = Object.getOwnPropertyDescriptor(docEl, 'clientHeight')
+  const origInnerHeight = Object.getOwnPropertyDescriptor(window, 'innerHeight')
+  const origScrollY = Object.getOwnPropertyDescriptor(window, 'scrollY')
+  const origVisualViewport = Object.getOwnPropertyDescriptor(window, 'visualViewport')
+  try {
+    Object.defineProperty(docEl, 'scrollHeight', { configurable: true, value: 2000 })
+    Object.defineProperty(docEl, 'clientHeight', { configurable: true, value: 800 })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 })
+    Object.defineProperty(window, 'scrollY', { configurable: true, value: 0 })
+
+    const appShell = query<HTMLElement>('.app-shell')
+    const main = query<HTMLElement>('main.day-view')
+    const bottomNav = query<HTMLElement>('.bottom-nav')
+    const fab = query<HTMLButtonElement>('.add-button')
+    const scrim = query<HTMLElement>('.bottom-scrim')
+    const focusPage = query<HTMLElement>('[data-day-focus-page]')
+    const entryRow = query<HTMLElement>('[data-entry-id="e-focus-swipe"] .gesture-row')
+
+    // 1. Pull-up gesture when Page 1 is NOT at bottom must NOT enter Page 2
+    await act(async () => {
+      main.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 10, clientX: 160, clientY: 500 }))
+      document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, button: 0, buttons: 1, isPrimary: true, pointerId: 10, clientX: 160, clientY: 360 }))
+      document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 10, clientX: 160, clientY: 360 }))
+    })
+    expect(main.dataset.dayPage).toBe('log')
+    expect(bottomNav.classList.contains('is-hidden')).toBe(false)
+    expect(fab.classList.contains('is-hidden')).toBe(false)
+
+    // 2. At bottom of Page 1: horizontal swipe on an entry row MUST NOT be hijacked by the vertical pager
+    Object.defineProperty(window, 'scrollY', { configurable: true, value: 1200 })
+    await act(async () => {
+      entryRow.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 14, clientX: 240, clientY: 200 }))
+      document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, button: 0, buttons: 1, isPrimary: true, pointerId: 14, clientX: 150, clientY: 206 }))
+      document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 14, clientX: 150, clientY: 206 }))
+    })
+    expect(main.dataset.dayPage).toBe('log')
+    expect(entryRow.parentElement?.dataset.swipeOpen).toBe('right')
+
+    // 2b. Slow pull-up BELOW 64px threshold springs back to Page 1 instead of switching
+    await act(async () => {
+      const start = new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 15, clientX: 160, clientY: 500 })
+      Object.defineProperty(start, 'timeStamp', { value: 1000 })
+      const move = new PointerEvent('pointermove', { bubbles: true, cancelable: true, button: 0, buttons: 1, isPrimary: true, pointerId: 15, clientX: 160, clientY: 460 })
+      Object.defineProperty(move, 'timeStamp', { value: 1500 })
+      const up = new PointerEvent('pointerup', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 15, clientX: 160, clientY: 460 })
+      Object.defineProperty(up, 'timeStamp', { value: 1600 })
+      appShell.dispatchEvent(start)
+      document.dispatchEvent(move)
+      document.dispatchEvent(up)
+    })
+    expect(main.dataset.dayPage).toBe('log')
+    expect(main.classList.contains('is-pager-dragging')).toBe(false)
+
+    // 2c. Pulling up from ANYWHERE on Page 1 (even starting on an entry row) gives live damped translate3d feedback, keeps DAILY FOCUS visible riding out while JOURNAL stays concealed until Page 2 settles
+    const anchor = query<HTMLButtonElement>('[data-focus-anchor]')
+    const returnBar = query<HTMLButtonElement>('[data-focus-return]')
+    await act(async () => {
+      entryRow.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 11, clientX: 160, clientY: 500 }))
+      document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, button: 0, buttons: 1, isPrimary: true, pointerId: 11, clientX: 160, clientY: 420 }))
+    })
+    expect(main.classList.contains('is-pager-dragging')).toBe(true)
+    expect(focusPage.classList.contains('is-dragging')).toBe(true)
+    expect(main.style.transform).toMatch(/^translate3d\(0, -[0-9.]+px, 0\)$/)
+    expect(focusPage.style.transform).toMatch(/^translate3d\(0, calc\(100% - [0-9.]+px\), 0\)$/)
+    expect(anchor.classList.contains('is-concealed')).toBe(false)
+    expect(returnBar.classList.contains('is-concealed')).toBe(true)
+
+    await act(async () => {
+      document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 11, clientX: 160, clientY: 420 }))
+    })
+    expect(main.dataset.dayPage).toBe('focus')
+    // While Page 2 is settling, JOURNAL stays concealed; once settled it fades in smoothly
+    expect(returnBar.classList.contains('is-concealed')).toBe(true)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 380)) })
+    expect(returnBar.classList.contains('is-concealed')).toBe(false)
+    expect(anchor.classList.contains('is-concealed')).toBe(true)
+
+    // 3. Entering Page 2 IMMEDIATELY hides bottom dock (BottomNav, FAB, scrim) even BEFORE focusing textarea or opening keyboard
+    expect(bottomNav.classList.contains('is-hidden')).toBe(true)
+    expect(fab.classList.contains('is-hidden')).toBe(true)
+    expect(scrim.classList.contains('is-hidden')).toBe(true)
+
+    // 4. Auto-grow textarea follows full scrollHeight without clipping; dock remains hidden while focused and after blur on Page 2
+    const textarea = query<HTMLTextAreaElement>('#focus')
+    Object.defineProperty(textarea, 'scrollHeight', { configurable: true, value: 640 })
+    await act(async () => {
+      textarea.focus()
+      input(textarea, 'Line 1\nLine 2\n' + 'Long reflection paragraph.\n'.repeat(20))
+    })
+    expect(textarea.style.height).toBe('640px')
+    expect(focusPage.classList.contains('is-editing')).toBe(true)
+    expect(bottomNav.classList.contains('is-hidden')).toBe(true)
+    expect(fab.classList.contains('is-hidden')).toBe(true)
+
+    await act(async () => { textarea.blur() })
+    expect(focusPage.classList.contains('is-editing')).toBe(false)
+    expect(bottomNav.classList.contains('is-hidden')).toBe(true)
+    expect(fab.classList.contains('is-hidden')).toBe(true)
+
+    // 5. Long text anti-mis-triggering: pulling down or wheeling up while scrollTop > 6 MUST NOT return to Page 1
+    focusPage.scrollTop = 180
+    await act(async () => {
+      focusPage.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 12, clientX: 160, clientY: 140 }))
+      document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, button: 0, buttons: 1, isPrimary: true, pointerId: 12, clientX: 160, clientY: 320 }))
+      document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 12, clientX: 160, clientY: 320 }))
+      focusPage.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: -140 }))
+    })
+    expect(main.dataset.dayPage).toBe('focus')
+    expect(focusPage.dataset.dayFocusPage).toBe('active')
+
+    // 6. Once at top (scrollTop <= 6), pulling down shows live damped translate3d feedback, keeps JOURNAL visible riding down while DAILY FOCUS stays concealed until Page 1 settles
+    focusPage.scrollTop = 2
+    await act(async () => {
+      focusPage.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 13, clientX: 160, clientY: 140 }))
+      document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, button: 0, buttons: 1, isPrimary: true, pointerId: 13, clientX: 160, clientY: 230 }))
+    })
+    expect(focusPage.classList.contains('is-dragging')).toBe(true)
+    expect(focusPage.style.transform).toMatch(/^translate3d\(0, [0-9.]+px, 0\)$/)
+    expect(returnBar.classList.contains('is-concealed')).toBe(false)
+    expect(anchor.classList.contains('is-concealed')).toBe(true)
+
+    await act(async () => {
+      document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 13, clientX: 160, clientY: 230 }))
+    })
+    expect(main.dataset.dayPage).toBe('log')
+    expect(focusPage.dataset.dayFocusPage).toBe('hidden')
+    expect(anchor.classList.contains('is-concealed')).toBe(true)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 380)) })
+    expect(anchor.classList.contains('is-concealed')).toBe(false)
+    expect(returnBar.classList.contains('is-concealed')).toBe(true)
+    expect(bottomNav.classList.contains('is-hidden')).toBe(false)
+    expect(fab.classList.contains('is-hidden')).toBe(false)
+    expect(scrim.classList.contains('is-hidden')).toBe(false)
+
+    // 7. Desktop mouse wheel overscroll at bottom of Page 1 smoothly transitions to Page 2 with live damped feedback
+    await act(async () => {
+      main.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 50 }))
+    })
+    expect(main.dataset.dayPage).toBe('log')
+    expect(main.style.transform).toMatch(/^translate3d\(0, -[0-9.]+px, 0\)$/)
+    await act(async () => {
+      main.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 60 }))
+    })
+    expect(main.dataset.dayPage).toBe('focus')
+    expect(bottomNav.classList.contains('is-hidden')).toBe(true)
+
+    // 8. On Page 2, starting downward drag directly on <textarea id="focus"> with active text selection MUST NOT trigger return
+    focusPage.scrollTop = 4
+    await act(async () => {
+      textarea.focus()
+      textarea.setSelectionRange(0, 6)
+    })
+    await act(async () => {
+      textarea.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 16, clientX: 160, clientY: 180 }))
+      document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, button: 0, buttons: 1, isPrimary: true, pointerId: 16, clientX: 160, clientY: 320 }))
+      document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 16, clientX: 160, clientY: 320 }))
+    })
+    expect(main.dataset.dayPage).toBe('focus')
+
+    // 9. Without active text selection (collapsed caret) and scrollTop <= 6, dragging down directly on <textarea> engages, blurs editor, and returns to Page 1
+    await act(async () => {
+      textarea.setSelectionRange(0, 0)
+    })
+    await act(async () => {
+      textarea.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 17, clientX: 160, clientY: 180 }))
+      document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, button: 0, buttons: 1, isPrimary: true, pointerId: 17, clientX: 160, clientY: 280 }))
+    })
+    expect(focusPage.classList.contains('is-dragging')).toBe(true)
+    expect(document.activeElement).not.toBe(textarea)
+    await act(async () => {
+      document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 17, clientX: 160, clientY: 280 }))
+    })
+    expect(main.dataset.dayPage).toBe('log')
+
+    // 10. Short Page 1 with slight Android dynamic toolbar height variance (maxScroll = 10px <= 12px tolerance) still treats Page 1 as at bottom and transitions on blank-area pull-up
+    Object.defineProperty(docEl, 'scrollHeight', { configurable: true, value: 810 })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 })
+    Object.defineProperty(window, 'scrollY', { configurable: true, value: 0 })
+    await act(async () => {
+      appShell.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 18, clientX: 160, clientY: 500 }))
+      document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, button: 0, buttons: 1, isPrimary: true, pointerId: 18, clientX: 160, clientY: 410 }))
+      document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 18, clientX: 160, clientY: 410 }))
+    })
+    expect(main.dataset.dayPage).toBe('focus')
+  } finally {
+    if (origScrollHeight) Object.defineProperty(docEl, 'scrollHeight', origScrollHeight)
+    else Reflect.deleteProperty(docEl, 'scrollHeight')
+    if (origClientHeight) Object.defineProperty(docEl, 'clientHeight', origClientHeight)
+    else Reflect.deleteProperty(docEl, 'clientHeight')
+    if (origInnerHeight) Object.defineProperty(window, 'innerHeight', origInnerHeight)
+    if (origScrollY) Object.defineProperty(window, 'scrollY', origScrollY)
+    if (origVisualViewport) Object.defineProperty(window, 'visualViewport', origVisualViewport)
+  }
+})
+
+it('does not let touch pointerdown preempt the touch channel when pointerdown fires before touchstart on mobile touchscreens', async () => {
+  serve({
+    initialEntries: [entry('t-touch-1', 'Touch row')],
+    route: url => {
+      if (url.pathname === `/api/focus/${day}`) {
+        return json({ content: 'Mobile reflection', version: 1, date: day, user_id: 'owner', updated_at: 0 })
+      }
+    },
+  })
+
+  const origMaxTouchPoints = Object.getOwnPropertyDescriptor(navigator, 'maxTouchPoints')
+  const docEl = document.documentElement
+  const origScrollHeight = Object.getOwnPropertyDescriptor(docEl, 'scrollHeight')
+  const origInnerHeight = Object.getOwnPropertyDescriptor(window, 'innerHeight')
+  const origScrollY = Object.getOwnPropertyDescriptor(window, 'scrollY')
+
+  const makeTouch = (target: EventTarget, x: number, y: number, id = 1) =>
+    ({ identifier: id, target, clientX: x, clientY: y, pageX: x, pageY: y, screenX: x, screenY: y }) as unknown as Touch
+  const makeTouchEvent = (type: string, target: EventTarget, x: number, y: number, id = 1) => {
+    const t = makeTouch(target, x, y, id)
+    const ev = new Event(type, { bubbles: true, cancelable: true }) as TouchEvent
+    Object.defineProperty(ev, 'touches', { value: type === 'touchend' || type === 'touchcancel' ? [] : [t] })
+    Object.defineProperty(ev, 'changedTouches', { value: [t] })
+    return ev
+  }
+
+  try {
+    Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: 5 })
+    Object.defineProperty(docEl, 'scrollHeight', { configurable: true, value: 844 })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 })
+    Object.defineProperty(window, 'scrollY', { configurable: true, value: 0 })
+
+    await act(async () => root.render(<App />))
+    const main = query<HTMLElement>('main.day-view')
+    const focusPage = query<HTMLElement>('[data-day-focus-page]')
+    const entryRow = query<HTMLElement>('[data-entry-id="t-touch-1"] .gesture-row')
+    const textarea = query<HTMLTextAreaElement>('#focus')
+
+    // 1. Page 1: real browser order (pointerdown[touch] -> touchstart -> pointercancel -> touchmove -> touchend)
+    await act(async () => {
+      entryRow.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 1, pointerType: 'touch', clientX: 195, clientY: 380 }))
+      entryRow.dispatchEvent(makeTouchEvent('touchstart', entryRow, 195, 380))
+      document.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true, pointerId: 1, pointerType: 'touch' }))
+      const move1 = makeTouchEvent('touchmove', document, 195, 340)
+      document.dispatchEvent(move1)
+      expect(move1.defaultPrevented).toBe(true)
+      const move2 = makeTouchEvent('touchmove', document, 195, 280)
+      document.dispatchEvent(move2)
+      expect(move2.defaultPrevented).toBe(true)
+    })
+    expect(main.classList.contains('is-pager-dragging')).toBe(true)
+    await act(async () => {
+      document.dispatchEvent(makeTouchEvent('touchend', document, 195, 280))
+    })
+    expect(main.dataset.dayPage).toBe('focus')
+
+    // 2. Page 2 on <textarea>: real browser order (pointerdown[touch] -> touchstart -> pointercancel -> touchmove -> touchend)
+    focusPage.scrollTop = 0
+    await act(async () => {
+      textarea.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 2, pointerType: 'touch', clientX: 195, clientY: 420 }))
+      textarea.dispatchEvent(makeTouchEvent('touchstart', textarea, 195, 420))
+      document.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true, pointerId: 2, pointerType: 'touch' }))
+      const move1 = makeTouchEvent('touchmove', document, 195, 460)
+      document.dispatchEvent(move1)
+      expect(move1.defaultPrevented).toBe(true)
+      const move2 = makeTouchEvent('touchmove', document, 195, 520)
+      document.dispatchEvent(move2)
+      expect(move2.defaultPrevented).toBe(true)
+    })
+    expect(focusPage.classList.contains('is-dragging')).toBe(true)
+    await act(async () => {
+      document.dispatchEvent(makeTouchEvent('touchend', document, 195, 520))
+    })
+    expect(main.dataset.dayPage).toBe('log')
+  } finally {
+    if (origMaxTouchPoints) Object.defineProperty(navigator, 'maxTouchPoints', origMaxTouchPoints)
+    else Reflect.deleteProperty(navigator, 'maxTouchPoints')
+    if (origScrollHeight) Object.defineProperty(docEl, 'scrollHeight', origScrollHeight)
+    else Reflect.deleteProperty(docEl, 'scrollHeight')
+    if (origInnerHeight) Object.defineProperty(window, 'innerHeight', origInnerHeight)
+    if (origScrollY) Object.defineProperty(window, 'scrollY', origScrollY)
+  }
+})
+
+it('preserves Month/Year expanded state across Journal <-> Habits round-trips and toggles is-day-focus-open on app-shell', async () => {
+  const archivedDayItem: Entry = { ...entry('m-done-1', 'Completed on Dec 11'), status: 'completed' }
+  const monthPoolItem: Entry = { ...entry('y-dec-1', 'December annual goal'), scope: 'month', scope_key: '2026-12' }
+  const origScrollIntoView = HTMLElement.prototype.scrollIntoView
+  const scrollSpy = vi.fn()
+  HTMLElement.prototype.scrollIntoView = scrollSpy
+
+  try {
+    serve({
+      route: url => {
+        if (url.pathname === '/api/entries') {
+          const sc = url.searchParams.get('scope')
+          if (sc === 'month') return json([archivedDayItem])
+          if (sc === 'year') return json([monthPoolItem])
+          return json([entry('d-1', 'Day task')])
+        }
+      },
+    })
+
+    await act(async () => root.render(<App />))
+    const appShell = query<HTMLElement>('.app-shell')
+
+    // 1. Day Focus Page 2 toggles exact .app-shell className string & order
+    expect(appShell.className).toBe('app-shell is-day-view')
+    await click('Open Daily Focus')
+    expect(appShell.className).toBe('app-shell is-day-view is-day-focus-open')
+    await click('Return to Daily Log')
+    expect(appShell.className).toBe('app-shell is-day-view')
+
+    // 2. Month inline archive expansion survives Journal -> Habits -> Journal round-trip
+    await click('Month')
+    expect(appShell.className).toBe('app-shell')
+    const dec11Summary = query<HTMLButtonElement>('[data-drop-key="2026-12-11"] .month-archive-summary')
+    expect(dec11Summary.getAttribute('aria-expanded')).toBe('false')
+    await act(async () => { dec11Summary.click() })
+    expect(dec11Summary.getAttribute('aria-expanded')).toBe('true')
+    expect(container.querySelector('[data-drop-key="2026-12-11"] [data-month-archive-slot="true"]')).not.toBeNull()
+
+    await click('Habits')
+    expect(appShell.className).toBe('app-shell is-habits')
+    expect(container.querySelector('main.habits-main')).not.toBeNull()
+    await click('Journal')
+    expect(appShell.className).toBe('app-shell')
+    expect(query<HTMLButtonElement>('[data-drop-key="2026-12-11"] .month-archive-summary').getAttribute('aria-expanded')).toBe('true')
+    expect(container.querySelector('[data-drop-key="2026-12-11"] [data-month-archive-slot="true"]')).not.toBeNull()
+
+    // 3. Year month detail expansion survives Journal -> Habits -> Journal round-trip, and resets on scope change
+    await click('Year')
+    const decCell = query<HTMLButtonElement>('.year-month-cell[data-drop-key="2026-12"]')
+    expect(decCell.getAttribute('aria-expanded')).toBe('false')
+    await act(async () => {
+      decCell.click()
+      await new Promise(resolve => setTimeout(resolve, 25))
+    })
+    expect(decCell.getAttribute('aria-expanded')).toBe('true')
+    expect(container.querySelector('[data-year-month-detail="2026-12"]')).not.toBeNull()
+    expect(scrollSpy).toHaveBeenCalledTimes(1)
+
+    await click('Habits')
+    await click('Journal')
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+    expect(query<HTMLButtonElement>('.year-month-cell[data-drop-key="2026-12"]').getAttribute('aria-expanded')).toBe('true')
+    expect(container.querySelector('[data-year-month-detail="2026-12"]')).not.toBeNull()
+    expect(scrollSpy).toHaveBeenCalledTimes(1)
+
+    await click('Month')
+    await click('Year')
+    expect(query<HTMLButtonElement>('.year-month-cell[data-drop-key="2026-12"]').getAttribute('aria-expanded')).toBe('false')
+    expect(container.querySelector('[data-year-month-detail="2026-12"]')).toBeNull()
+  } finally {
+    HTMLElement.prototype.scrollIntoView = origScrollIntoView
+  }
+})
+
+it('preserves Day habit pill is-tapped class across sub-220ms scope and page round-trips until the 220ms timer expires', async () => {
+  vi.useFakeTimers()
+  serve({
+    route: (url, request) => {
+      if (url.pathname === `/api/habits/h-tap/logs/${day}` && request.method === 'PUT') {
+        return json({ habit_id: 'h-tap', date: day, count: 1 })
+      }
+      if (url.pathname === '/api/habits/h-tap/heatmap') return json({ logs: [], streak: 0 })
+      if (url.pathname === '/api/habits') {
+        return json([{
+          id: 'h-tap',
+          name: 'Hydrate',
+          archived: 0,
+          color: '#6d839e',
+          daily_goal: 3,
+          count: 0,
+          repeat_days: '[1,2,3,4,5,6,7]',
+          icon: 'droplets',
+        }])
+      }
+    },
+  })
+
+  await act(async () => root.render(<App />))
+  const pill = () => container.querySelector<HTMLButtonElement>('.habit-pills button')!
+  expect(pill().classList.contains('is-tapped')).toBe(false)
+
+  await act(async () => { pill().click() })
+  expect(pill().classList.contains('is-tapped')).toBe(true)
+
+  // Leave to Week at +80ms and return to Day -> is-tapped remains active
+  await act(async () => { vi.advanceTimersByTime(80) })
+  await click('Week')
+  expect(container.querySelector('.habit-pills')).toBeNull()
+  await click('Day')
+  expect(pill().classList.contains('is-tapped')).toBe(true)
+
+  // Leave to Habits at +140ms and return to Journal -> is-tapped still remains active
+  await act(async () => { vi.advanceTimersByTime(60) })
+  await click('Habits')
+  expect(container.querySelector('.habit-pills')).toBeNull()
+  await click('Journal')
+  expect(pill().classList.contains('is-tapped')).toBe(true)
+
+  // Advance remaining 80ms (total 220ms) -> is-tapped clears
+  await act(async () => { vi.advanceTimersByTime(80) })
+  expect(pill().classList.contains('is-tapped')).toBe(false)
+
+  // Let debounced habit check-in flush cleanly before teardown
+  await act(async () => { vi.advanceTimersByTime(500) })
 })

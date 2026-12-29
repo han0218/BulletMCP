@@ -26,7 +26,7 @@ export function prefersReducedMotion(): boolean {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
-const FLIP_SELECTOR = '.entry-container[data-entry-id], .archive-section, .inline-add, .focus-card, .date-group, .pool'
+const FLIP_SELECTOR = '.entry-container[data-entry-id], .archive-section, .inline-add, .focus-anchor-wrap, .date-group, .pool'
 
 interface FlipSnapshot {
   elements: Map<Element, number>

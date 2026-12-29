@@ -21,7 +21,8 @@ type Actions = {
   onOpen: (entry: Entry) => void
   onStatus: (entry: Entry, status: string) => void | Promise<boolean | void>
   onDelete: (entry: Entry) => void | Promise<boolean | void>
-  onMigrate: (entry: Entry) => void
+  onMigrate?: (entry: Entry) => void
+  canMigrate?: (entry: Entry) => boolean
   onDragStart: StartEntryDrag
   draggedEntryId: string | undefined
   openSwipe: string | null
@@ -38,7 +39,9 @@ type Actions = {
 
 const LEFT_ACTION_WIDTH = 96
 const RIGHT_ACTION_WIDTH = 96
+const RIGHT_SINGLE_ACTION_WIDTH = 48
 const FULL_SWIPE_MIN_PX = 160
+const FULL_SWIPE_RESET_MS = 220
 
 export const TASK_CHECK_HOLD_MS = MOTION.CHECK_HOLD_MS
 export const TASK_CANCEL_HOLD_MS = MOTION.CHECK_HOLD_MS
@@ -1058,15 +1061,35 @@ function SwipeableEntryRow({
   const { locale, t } = useI18n()
   const [offset, setOffset] = useState(0)
   const [tracking, setTracking] = useState(false)
+  const [fullSwipeLeft, setFullSwipeLeft] = useState(false)
+  const fullSwipeLeftRef = useRef(false)
+  const [resettingFullLeft, setResettingFullLeft] = useState(false)
+  const resettingFullLeftTimerRef = useRef<number | undefined>(undefined)
   const dragging = actions.draggedEntryId === entry.id
   const offsetRef = useRef(0)
   const setPosition = (value: number) => {
     offsetRef.current = value
     setOffset(value)
   }
+  const setFullLeft = (armed: boolean) => {
+    if (fullSwipeLeftRef.current === armed) return
+    fullSwipeLeftRef.current = armed
+    setFullSwipeLeft(armed)
+  }
+  const clearResettingFullLeft = () => {
+    window.clearTimeout(resettingFullLeftTimerRef.current)
+    resettingFullLeftTimerRef.current = undefined
+    setResettingFullLeft(false)
+  }
   useEffect(() => {
-    if (actions.openSwipe !== entry.id && !tracking) setPosition(0)
+    if (actions.openSwipe !== entry.id && !tracking) {
+      setPosition(0)
+      setFullLeft(false)
+    }
   }, [actions.openSwipe, entry.id, tracking])
+  useEffect(() => {
+    if (motionState) clearResettingFullLeft()
+  }, [motionState])
   const suppressed = useRef(false)
   const suppressTimer = useRef<number | undefined>(undefined)
   const clearSuppressed = () => {
@@ -1086,6 +1109,7 @@ function SwipeableEntryRow({
   useEffect(() => () => {
     cleanup.current?.()
     window.clearTimeout(suppressTimer.current)
+    window.clearTimeout(resettingFullLeftTimerRef.current)
   }, [])
 
   const forwarded = isForwardedEntry(entry)
@@ -1094,6 +1118,9 @@ function SwipeableEntryRow({
     && entry.parent_id === null
     && !forwarded
     && ((entry.status === 'open' && entry.type === 'task') || entry.status === 'completed' || entry.status === 'cancelled')
+  const hasMigrateAction = typeof actions.onMigrate === 'function' && (actions.canMigrate ? actions.canMigrate(entry) : true)
+  const canFullSwipeLeft = hasMigrateAction
+  const rightActionWidth = hasMigrateAction ? RIGHT_ACTION_WIDTH : RIGHT_SINGLE_ACTION_WIDTH
 
   const down = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.stopPropagation()
@@ -1108,12 +1135,14 @@ function SwipeableEntryRow({
     }
     if (event.button !== 0 || event.isPrimary === false || cleanup.current || dragging) return
     clearSuppressed()
+    clearResettingFullLeft()
     if (actions.openSwipe !== entry.id) actions.setOpenSwipe(null)
     const startOffset = offsetRef.current
     const row = event.currentTarget
     const rowWidth = row.offsetWidth || 0
     const fullSwipeThreshold = Math.max(FULL_SWIPE_MIN_PX, Math.round(rowWidth * 0.48))
     const maxRightOffset = canFullSwipeRight && startOffset === 0 ? Math.max(fullSwipeThreshold + 48, rowWidth) : LEFT_ACTION_WIDTH
+    const maxLeftOffset = canFullSwipeLeft && startOffset === 0 ? Math.max(fullSwipeThreshold + 48, rowWidth) : rightActionWidth
     const { clientX: x, clientY: y, pointerId: id, target } = event
     let swiping = false
     const removeListeners = () => {
@@ -1135,7 +1164,9 @@ function SwipeableEntryRow({
         swiping = true
         cancelTouchClickFallback()
         setTracking(true)
-        setPosition(Math.max(-RIGHT_ACTION_WIDTH, Math.min(maxRightOffset, startOffset + dx)))
+        const nextPos = Math.max(-maxLeftOffset, Math.min(maxRightOffset, startOffset + dx))
+        setPosition(nextPos)
+        setFullLeft(startOffset === 0 && canFullSwipeLeft && nextPos <= -fullSwipeThreshold)
       }
     }
     const up = (e: PointerEvent) => {
@@ -1143,6 +1174,7 @@ function SwipeableEntryRow({
       if (swiping) {
         suppressTrailingClick()
         if (canFullSwipeRight && startOffset === 0 && offsetRef.current >= fullSwipeThreshold) {
+          setFullLeft(false)
           setTracking(false)
           setPosition(0)
           actions.setOpenSwipe(null)
@@ -1152,15 +1184,37 @@ function SwipeableEntryRow({
           else actions.onStatus(entry, targetStatus)
           return
         }
-        const next = offsetRef.current > 40 ? LEFT_ACTION_WIDTH : offsetRef.current < -40 ? -RIGHT_ACTION_WIDTH : 0
+        if (canFullSwipeLeft && startOffset === 0 && offsetRef.current <= -fullSwipeThreshold) {
+          cancelTouchClickFallback()
+          setFullLeft(false)
+          setTracking(false)
+          setPosition(0)
+          actions.setOpenSwipe(null)
+          removeListeners()
+          if (!prefersReducedMotion()) {
+            window.clearTimeout(resettingFullLeftTimerRef.current)
+            setResettingFullLeft(true)
+            resettingFullLeftTimerRef.current = window.setTimeout(() => {
+              resettingFullLeftTimerRef.current = undefined
+              setResettingFullLeft(false)
+            }, FULL_SWIPE_RESET_MS)
+          }
+          actions.onMigrate?.(entry)
+          return
+        }
+        const snapLeftThreshold = Math.min(40, Math.round(rightActionWidth * 0.5))
+        const next = offsetRef.current > 40 ? LEFT_ACTION_WIDTH : offsetRef.current < -snapLeftThreshold ? -rightActionWidth : 0
+        setFullLeft(false)
         setPosition(next)
         actions.setOpenSwipe(next ? entry.id : null)
       }
+      setFullLeft(false)
       setTracking(false)
       removeListeners()
     }
     const interrupt = () => {
       suppressTrailingClick()
+      setFullLeft(false)
       setPosition(startOffset)
       setTracking(false)
       removeListeners()
@@ -1172,6 +1226,8 @@ function SwipeableEntryRow({
       removeListeners()
       suppressTrailingClick()
       cancelTouchClickFallback()
+      clearResettingFullLeft()
+      setFullLeft(false)
       actions.onDragStart(entry, row, { id, x, y, target })
       setPosition(0)
       setTracking(false)
@@ -1245,11 +1301,14 @@ function SwipeableEntryRow({
     forwardedDeleted ? 'is-forwarded-deleted' : '',
   ].filter(Boolean).join(' ')
   const displayEntry = isCompleting ? { ...entry, status: 'completed' as const } : entry
+  const isLeftFullArmed = tracking && fullSwipeLeft
   return (
     <div
       className={isSubEntry ? 'swipe-viewport sub-entry-viewport' : 'swipe-viewport'}
       data-swipe-side={offset > 0 ? 'left' : offset < 0 ? 'right' : undefined}
       data-swipe-open={swipeOpenSide}
+      data-swipe-full={isLeftFullArmed ? 'right' : undefined}
+      data-swipe-resetting={resettingFullLeft ? 'right' : undefined}
       data-drag-source={dragging || undefined}
       data-swipe-tracking={tracking || undefined}
       data-motion-active={motionState ? 'true' : undefined}
@@ -1263,11 +1322,17 @@ function SwipeableEntryRow({
           ? <button type="button" className="action-restore" aria-label={t.swipeRestore} {...actionGuard} onClick={event => act(event, () => actions.onStatus(entry, 'open'))}><RotateCcw aria-hidden="true" /></button>
           : <button type="button" className="action-cancel" aria-label={t.swipeCancel} disabled={forwarded} {...actionGuard} onClick={event => act(event, () => actions.onStatus(entry, 'cancelled'))}>⊗</button>}
       </div>
-      <div className="swipe-actions swipe-actions-right" inert={dragging || offset >= 0} {...actionGuard}>
+      <div
+        className={`swipe-actions swipe-actions-right${!hasMigrateAction ? ' is-single-action' : ''}`}
+        inert={dragging || offset >= 0 || isLeftFullArmed || resettingFullLeft}
+        {...actionGuard}
+      >
         <button type="button" className="action-delete" aria-label={t.swipeDelete} {...actionGuard} onClick={event => act(event, () => actions.onDelete(entry))}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5" /></svg>
         </button>
-        <button type="button" className="action-migrate" aria-label={t.swipeMigrate} {...actionGuard} onClick={event => act(event, () => actions.onMigrate(entry))}>»</button>
+        {hasMigrateAction && (
+          <button type="button" className="action-migrate" aria-label={t.swipeMigrate} {...actionGuard} onClick={event => act(event, () => actions.onMigrate?.(entry))}>»</button>
+        )}
       </div>
       <div
         className={rowClassName}

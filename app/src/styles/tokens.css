@@ -40,15 +40,12 @@
   --radius-modal: 28px;
   --radius-card: 20px;
   --radius-card-inner: 10px;
-  --radius-focus-input: 8px;
   --radius-pill-card: 16px;
   --radius-rail-item: 10px;
   --radius-icon-btn: 10px;
   --toast-pad-y: 12px;
   --radius-toast-action: 6px;
   --radius-toast: calc(var(--radius-toast-action) + var(--toast-pad-y));
-  --color-input-pad: 6px;
-  --radius-color-swatch: calc(var(--radius-control) - var(--color-input-pad));
 
   /* Unified 1x Motion Tokens */
   --ease-spring: cubic-bezier(0.2, 0.9, 0.3, 1);

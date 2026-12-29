@@ -191,10 +191,12 @@ describe('Bilingual UI integration (zh-CN skeleton boundary & live language swit
     expect(sectionLabels).toContain('Daily log')
     expect(sectionLabels).toContain('Daily focus')
 
-    // 2. Chinese UI copy on Day view
+    // 2. Chinese UI copy on Day view (Page 1 anchor + Page 2 Daily Focus)
     expect(document.documentElement.dataset.locale).toBe('zh-CN')
     const archiveTabs = Array.from(container.querySelectorAll('.archive-tab-label')).map(el => el.textContent)
-    expect(archiveTabs).toEqual(['已完成', '已顺延', '已取消'])
+    expect(archiveTabs).toEqual(['已完成', '已迁移', '已取消'])
+    expect(container.querySelector('.focus-anchor-label')?.textContent).toBe('DAILY FOCUS')
+    expect(container.querySelector('.focus-return-text')?.textContent).toBe('JOURNAL')
     expect(container.querySelector('.focus-card label')?.textContent).toBe('今天聚焦什么？')
     expect(container.querySelector<HTMLTextAreaElement>('#focus')?.placeholder).toBe('记下一个念头、焦点或复盘…')
 
@@ -235,8 +237,124 @@ describe('Bilingual UI integration (zh-CN skeleton boundary & live language swit
     expect(updatedRowLabels).toEqual(['Theme', 'Language'])
     expect(langButtons[1].classList.contains('is-active')).toBe(true)
 
+    // Switch back to Journal to verify mirror English skeleton JOURNAL on Page 2
+    const journalTab = Array.from(container.querySelectorAll<HTMLButtonElement>('.chromeless-tab')).find(b => b.textContent === 'Journal')!
+    await act(async () => { journalTab.click() })
+    expect(container.querySelector('.focus-return-text')?.textContent).toBe('JOURNAL')
+    expect(container.querySelector('.focus-card label')?.textContent).toBe("What's my focus today?")
+
     // Chinese font stylesheet remains loaded in en mode (unicode-range loads CJK on demand)
     const fontLink = document.getElementById('bullet-chinese-fonts') as HTMLLinkElement | null
     expect(fontLink?.href).toBe('https://api.example.com/assets/fonts/chinese-fonts.css?v=1')
+  })
+
+  it('uses 迁移 copy, swapped header hierarchy, dot-separated footer, and in-drawer dark mini-calendar with zero native selects in zh-CN', async () => {
+    const migrateBodies: Array<Record<string, unknown>> = []
+    const sampleEntry = {
+      id: 'zh-m1',
+      user_id: 'u1',
+      type: 'task',
+      status: 'open',
+      title: '准备年度复盘与下月重点计划',
+      content_md: '',
+      scope: 'day',
+      scope_key: '2026-12-29',
+      parent_id: null,
+      sort_order: 0,
+      migrated_from: null,
+      archived: 0,
+      deleted_at: null,
+      version: 1,
+      created_at: 0,
+      updated_at: 0,
+      completed_at: null,
+      children: [],
+    }
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/api/events')) {
+        return new Response(new ReadableStream({ start() {} }), {
+          status: 200,
+          headers: { 'content-type': 'text/plain' },
+        })
+      }
+      if (url.includes('/api/context')) {
+        return Response.json({ today: '2026-12-29', time_zone: 'Asia/Shanghai', user_id: 'u1' })
+      }
+      if (url.includes('/api/entries/zh-m1/migrate') && init?.method === 'POST') {
+        migrateBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+        return Response.json({ ok: true })
+      }
+      if (url.includes('/api/entries')) return Response.json([sampleEntry])
+      if (url.includes('/api/badges')) return Response.json({ day: 1, week: 0, month: 0, year: 0 })
+      if (url.includes('/api/focus/')) return Response.json(null)
+      if (url.includes('/api/habits')) return Response.json([])
+      return Response.json({})
+    })
+
+    await act(async () => { root.render(<App />) })
+    await act(async () => { await Promise.resolve() })
+
+    // Open Move drawer via swipe Migrate action (aria-label = 迁移)
+    const row = container.querySelector<HTMLElement>('[data-entry-id="zh-m1"] .gesture-row')!
+    await act(async () => {
+      row.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, clientX: 260, clientY: 10, pointerId: 1, isPrimary: true }))
+      document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, button: 0, clientX: 180, clientY: 10, pointerId: 1, isPrimary: true }))
+      document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0, clientX: 180, clientY: 10, pointerId: 1, isPrimary: true }))
+    })
+    const migrateBtn = container.querySelector<HTMLButtonElement>('[data-entry-id="zh-m1"] .swipe-actions-right .action-migrate')!
+    expect(migrateBtn.getAttribute('aria-label')).toBe('迁移')
+    await act(async () => { migrateBtn.click() })
+
+    const modal = container.querySelector<HTMLElement>('.migrate-modal')!
+    expect(modal).not.toBeNull()
+    expect(modal.querySelectorAll('select')).toHaveLength(0)
+
+    // Swapped header hierarchy: small sans eyebrow '迁移' above large serif entry title
+    expect(modal.querySelector('.migrate-eyebrow')?.textContent).toBe('迁移')
+    expect(modal.querySelector('h2.migrate-entry-title')?.textContent).toBe('准备年度复盘与下月重点计划')
+
+    // Unified borderless bottom bar: left dot-separated date (default next day 2026-12-30), right '迁移'
+    const dateTrigger = () => modal.querySelector<HTMLButtonElement>('.migrate-date-trigger')!
+    const applyBtn = () => modal.querySelector<HTMLButtonElement>('.migrate-date-apply')!
+    expect(dateTrigger().textContent).toBe('2026 · 12 · 30 · 周三')
+    expect(applyBtn().textContent).toBe('迁移')
+
+    // Open custom dark mini-calendar
+    await act(async () => { dateTrigger().click() })
+    expect(modal.querySelector('[data-migrate-view="calendar"]')).not.toBeNull()
+    expect(modal.querySelector('.migrate-cal-back')?.textContent).toBe('返回')
+    expect(modal.querySelector('.migrate-cal-title')?.textContent).toBe('选择日期')
+    expect(modal.querySelector('.migrate-cal-today')?.textContent).toBe('今天')
+    expect(modal.querySelector('.migrate-cal-month-label')?.textContent).toBe('2026 · 12')
+    expect(Array.from(modal.querySelectorAll('.migrate-cal-weekdays span')).map(el => el.textContent))
+      .toEqual(['一', '二', '三', '四', '五', '六', '日'])
+    expect(modal.querySelector('[data-calendar-date="2026-12-29"] .migrate-cal-today-dot')).not.toBeNull()
+    expect(modal.querySelector('[data-calendar-date="2026-12-30"]')?.classList.contains('is-selected')).toBe(true)
+
+    // Cross-year step to next month (2027 · 01) and pick 2027-01-05 -> footer updates in real time
+    await act(async () => { modal.querySelector<HTMLButtonElement>('[aria-label="下个月"]')!.click() })
+    expect(modal.querySelector('.migrate-cal-month-label')?.textContent).toBe('2027 · 01')
+    await act(async () => { modal.querySelector<HTMLButtonElement>('[data-calendar-date="2027-01-05"]')!.click() })
+    expect(modal.querySelector('[data-calendar-date="2027-01-05"]')?.classList.contains('is-selected')).toBe(true)
+    expect(dateTrigger().textContent).toBe('2027 · 1 · 5 · 周二')
+
+    // Back to main view preserves the selected date in the shared footer
+    await act(async () => { modal.querySelector<HTMLButtonElement>('.migrate-cal-back')!.click() })
+    expect(modal.querySelector('[data-migrate-view="main"]')).not.toBeNull()
+    expect(dateTrigger().textContent).toBe('2027 · 1 · 5 · 周二')
+
+    // Re-open calendar, click 今天 -> jumps back to 2026 · 12 and selects today (2026-12-29)
+    await act(async () => { dateTrigger().click() })
+    await act(async () => { modal.querySelector<HTMLButtonElement>('.migrate-cal-today')!.click() })
+    expect(modal.querySelector('.migrate-cal-month-label')?.textContent).toBe('2026 · 12')
+    expect(dateTrigger().textContent).toBe('2026 · 12 · 29 · 周二')
+
+    // Select 2026-12-31 and click bottom-right 迁移 directly from calendar view
+    await act(async () => { modal.querySelector<HTMLButtonElement>('[data-calendar-date="2026-12-31"]')!.click() })
+    expect(dateTrigger().textContent).toBe('2026 · 12 · 31 · 周四')
+    await act(async () => { applyBtn().click() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 320)) })
+    expect(migrateBodies).toEqual([{ scope: 'day', scope_key: '2026-12-31' }])
   })
 })

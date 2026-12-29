@@ -881,3 +881,343 @@ it('preserves exact row index during fast LAN delete dissolve, triggers swipe-fl
   act(() => { vi.advanceTimersByTime(290) })
   expect(container.querySelector<HTMLElement>('.entry-list [data-entry-id="d1"]')?.dataset.restoreEnter).toBeUndefined()
 })
+
+it('keeps swipe action buttons fixed-width without stretching, hides right actions past full left-swipe threshold, smoothly resets row to 0px, opens Migrate without triggering Delete or Detail, and keeps right-swipe identical to v1.6.1', () => {
+  vi.useFakeTimers()
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  container = document.createElement('div')
+  document.body.append(container)
+  root = createRoot(container)
+  const item: Entry = {
+    ...entry('fl1'),
+    parent_id: null,
+    status: 'open',
+    scope: 'day',
+    scope_key: '2026-12-20',
+  }
+  function Example() {
+    const [open, setOpen] = useState<string | null>(null)
+    return <EntryList entries={[item]} openSwipe={open} setOpenSwipe={setOpen} {...actions} />
+  }
+  act(() => root.render(<Example />))
+  const row = container.querySelector<HTMLElement>('[data-entry-id="fl1"] .gesture-row')!
+  const viewport = row.parentElement!
+  Object.defineProperty(row, 'offsetWidth', { configurable: true, value: 360 }) // threshold = max(160, round(360 * 0.48)) = 173
+  const rightTray = viewport.querySelector<HTMLElement>('.swipe-actions-right')!
+  const deleteBtn = rightTray.querySelector<HTMLButtonElement>('.action-delete')!
+  const migrateBtn = rightTray.querySelector<HTMLButtonElement>('.action-migrate')!
+  const leftTray = viewport.querySelector<HTMLElement>('.swipe-actions-left')!
+  const completeBtn = leftTray.querySelector<HTMLButtonElement>('.action-complete')!
+  const cancelBtn = leftTray.querySelector<HTMLButtonElement>('.action-cancel')!
+  const textBtn = row.querySelector<HTMLButtonElement>('.entry-text')!
+
+  const pointer = (target: EventTarget, type: string, x: number) => {
+    const e = new MouseEvent(type, { bubbles: true, button: 0, clientX: x, clientY: 10 })
+    Object.defineProperty(e, 'pointerId', { value: 1 })
+    target.dispatchEvent(e)
+  }
+
+  // 1. Drag left past 96px but below 173px threshold -> buttons stay fixed-width (no inline width stretching) and visible
+  act(() => {
+    pointer(row, 'pointerdown', 300)
+    pointer(document, 'pointermove', 180) // dx = -120
+  })
+  expect(row.style.transform).toBe('translateX(-120px)')
+  expect(viewport.dataset.swipeFull).toBeUndefined()
+  expect(rightTray.style.width).toBe('')
+  expect(rightTray.hasAttribute('inert')).toBe(false)
+  expect(migrateBtn.classList.contains('is-full-armed')).toBe(false)
+  expect(deleteBtn.classList.contains('is-full-collapsed')).toBe(false)
+
+  // 2. Continue past 173px threshold (dx = -190) -> right actions immediately hide (no stretching pill bar)
+  act(() => {
+    pointer(document, 'pointermove', 110) // dx = -190
+  })
+  expect(row.style.transform).toBe('translateX(-190px)')
+  expect(viewport.dataset.swipeFull).toBe('right')
+  expect(rightTray.style.width).toBe('')
+  expect(rightTray.classList.contains('is-full-active')).toBe(false)
+  expect(rightTray.hasAttribute('inert')).toBe(true)
+  expect(migrateBtn.classList.contains('is-full-armed')).toBe(false)
+  expect(deleteBtn.classList.contains('is-full-collapsed')).toBe(false)
+
+  // 3. Pull back under threshold before releasing -> right actions reappear and snap to -96px without invoking Migrate or Delete
+  act(() => {
+    pointer(document, 'pointermove', 180) // dx = -120
+  })
+  expect(viewport.dataset.swipeFull).toBeUndefined()
+  expect(rightTray.hasAttribute('inert')).toBe(false)
+  act(() => {
+    pointer(document, 'pointerup', 180)
+  })
+  expect(row.style.transform).toBe('translateX(-96px)')
+  expect(actions.onMigrate).not.toHaveBeenCalled()
+  expect(actions.onDelete).not.toHaveBeenCalled()
+
+  // Close snapped row
+  act(() => { textBtn.click() })
+  expect(row.style.transform).toBe('translateX(0px)')
+  expect(actions.onOpen).not.toHaveBeenCalled()
+
+  // 4. Full left-swipe past threshold and release -> immediately resets to 0px, keeps right actions hidden during reset, invokes Migrate once, blocks trailing click & Delete
+  act(() => {
+    pointer(textBtn, 'pointerdown', 300)
+    pointer(document, 'pointermove', 110) // dx = -190
+    pointer(document, 'pointerup', 110)
+    textBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }))
+  })
+  expect(row.style.transform).toBe('translateX(0px)')
+  expect(viewport.dataset.swipeOpen).toBeUndefined()
+  expect(viewport.dataset.swipeTracking).toBeUndefined()
+  expect(viewport.dataset.swipeFull).toBeUndefined()
+  expect(viewport.dataset.swipeResetting).toBe('right')
+  expect(rightTray.hasAttribute('inert')).toBe(true)
+  expect(rightTray.style.width).toBe('')
+  expect(actions.onMigrate).toHaveBeenCalledTimes(1)
+  expect(actions.onMigrate).toHaveBeenCalledWith(expect.objectContaining({ id: 'fl1' }))
+  expect(actions.onDelete).not.toHaveBeenCalled()
+  expect(actions.onOpen).not.toHaveBeenCalled()
+
+  // Reset hide guard clears cleanly after 220ms
+  act(() => { vi.advanceTimersByTime(220) })
+  expect(viewport.dataset.swipeResetting).toBeUndefined()
+
+  // 5. Right-swipe remains 100% identical to v1.6.1: no stretching, no is-full-armed/collapsed, no data-swipe-full
+  act(() => {
+    pointer(row, 'pointerdown', 20)
+    pointer(document, 'pointermove', 210) // dx = +190
+  })
+  expect(viewport.dataset.swipeFull).toBeUndefined()
+  expect(leftTray.style.width).toBe('')
+  expect(leftTray.classList.contains('is-full-active')).toBe(false)
+  expect(completeBtn.classList.contains('is-full-armed')).toBe(false)
+  expect(cancelBtn.classList.contains('is-full-collapsed')).toBe(false)
+  act(() => {
+    pointer(document, 'pointermove', 60) // pull back to dx = +40 -> cancel before release
+    pointer(document, 'pointerup', 60)
+  })
+  expect(row.style.transform).toBe('translateX(0px)')
+})
+
+it('supports full left-swipe Move trigger and reset for Moved and Completed archived entries in bar and month-inline modes', () => {
+  vi.useFakeTimers()
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  container = document.createElement('div')
+  document.body.append(container)
+  root = createRoot(container)
+  const make = (id: string, overrides: Partial<Entry>): Entry => ({
+    ...entry(id),
+    parent_id: null,
+    scope: 'day',
+    scope_key: '2026-12-20',
+    ...overrides,
+  })
+  const movedItem = make('mov-full', {
+    title: 'Moved Task',
+    status: 'migrated',
+    forwarded_to: { id: 't-next', scope: 'day', scope_key: '2026-12-21', status: 'open' },
+  })
+  const completedItem = make('done-full', {
+    title: 'Completed Task',
+    status: 'completed',
+  })
+  const pointer = (target: EventTarget, type: string, x: number) => {
+    const e = new MouseEvent(type, { bubbles: true, button: 0, clientX: x, clientY: 10 })
+    Object.defineProperty(e, 'pointerId', { value: 1 })
+    target.dispatchEvent(e)
+  }
+
+  function BarExample() {
+    const [open, setOpen] = useState<string | null>(null)
+    return <EntryList entries={[movedItem, completedItem]} openSwipe={open} setOpenSwipe={setOpen} {...actions} />
+  }
+  act(() => root.render(<BarExample />))
+
+  // 1. Expand Moved archive tab -> full left-swipe hides right actions without stretching, resets to 0px, invokes onMigrate, never triggers Delete/Open
+  act(() => container.querySelector<HTMLButtonElement>('.archive-tab-moved')!.click())
+  const movedSlot = container.querySelector<HTMLElement>('.archive-slot-moved')!
+  const movedRow = movedSlot.querySelector<HTMLElement>('[data-entry-id="mov-full"] .gesture-row')!
+  const movedViewport = movedRow.parentElement!
+  const movedRightTray = movedViewport.querySelector<HTMLElement>('.swipe-actions-right')!
+  const movedTextBtn = movedRow.querySelector<HTMLButtonElement>('.entry-text')!
+
+  act(() => {
+    pointer(movedTextBtn, 'pointerdown', 240)
+    pointer(document, 'pointermove', 60) // dx = -180 >= 160
+  })
+  expect(movedViewport.dataset.swipeFull).toBe('right')
+  expect(movedRightTray.style.width).toBe('')
+  expect(movedRightTray.hasAttribute('inert')).toBe(true)
+  act(() => {
+    pointer(document, 'pointerup', 60)
+    movedTextBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }))
+  })
+  expect(movedRow.style.transform).toBe('translateX(0px)')
+  expect(movedViewport.dataset.swipeOpen).toBeUndefined()
+  expect(movedViewport.dataset.swipeFull).toBeUndefined()
+  expect(actions.onMigrate).toHaveBeenCalledTimes(1)
+  expect(actions.onMigrate).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'mov-full' }))
+  expect(actions.onDelete).not.toHaveBeenCalled()
+  expect(actions.onOpen).not.toHaveBeenCalled()
+
+  // 2. Expand Completed archive tab -> same full left-swipe Move behavior
+  act(() => container.querySelector<HTMLButtonElement>('.archive-tab-completed')!.click())
+  const completedSlot = container.querySelector<HTMLElement>('.archive-slot-completed')!
+  const doneRow = completedSlot.querySelector<HTMLElement>('[data-entry-id="done-full"] .gesture-row')!
+  act(() => {
+    pointer(doneRow, 'pointerdown', 240)
+    pointer(document, 'pointermove', 60)
+    pointer(document, 'pointerup', 60)
+  })
+  expect(doneRow.style.transform).toBe('translateX(0px)')
+  expect(actions.onMigrate).toHaveBeenCalledTimes(2)
+  expect(actions.onMigrate).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'done-full' }))
+  expect(actions.onDelete).not.toHaveBeenCalled()
+
+  // 3. Week/Month inline archive mode -> Moved entry also supports full left-swipe Move trigger
+  function InlineExample() {
+    const [open, setOpen] = useState<string | null>(null)
+    return <EntryList entries={[movedItem]} archiveMode="month-inline" openSwipe={open} setOpenSwipe={setOpen} {...actions} />
+  }
+  act(() => root.render(<InlineExample />))
+  act(() => container.querySelector<HTMLButtonElement>('.month-archive-summary')!.click())
+  const inlineMovedRow = container.querySelector<HTMLElement>('.month-archive-slot [data-entry-id="mov-full"] .gesture-row')!
+  act(() => {
+    pointer(inlineMovedRow, 'pointerdown', 240)
+    pointer(document, 'pointermove', 60)
+  })
+  expect(inlineMovedRow.parentElement?.dataset.swipeFull).toBe('right')
+  act(() => {
+    pointer(document, 'pointerup', 60)
+  })
+  expect(inlineMovedRow.style.transform).toBe('translateX(0px)')
+  expect(actions.onMigrate).toHaveBeenCalledTimes(3)
+  expect(actions.onDelete).not.toHaveBeenCalled()
+})
+
+it('blocks full left-swipe and never triggers Delete or Migrate when Move button is not rendered', () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  container = document.createElement('div')
+  document.body.append(container)
+  root = createRoot(container)
+  const pointer = (target: EventTarget, type: string, x: number) => {
+    const e = new MouseEvent(type, { bubbles: true, button: 0, clientX: x, clientY: 10 })
+    Object.defineProperty(e, 'pointerId', { value: 1 })
+    target.dispatchEvent(e)
+  }
+
+  // Case 1: onMigrate omitted
+  function NoMigrateProp() {
+    const [open, setOpen] = useState<string | null>(null)
+    return (
+      <EntryList
+        entries={[entry('no-prop')]}
+        openSwipe={open}
+        setOpenSwipe={setOpen}
+        onOpen={actions.onOpen}
+        onStatus={actions.onStatus}
+        onDelete={actions.onDelete}
+        onDragStart={actions.onDragStart}
+        draggedEntryId={undefined}
+      />
+    )
+  }
+  act(() => root.render(<NoMigrateProp />))
+  const row1 = container.querySelector<HTMLElement>('[data-entry-id="no-prop"] .gesture-row')!
+  const vp1 = row1.parentElement!
+  expect(vp1.querySelector('.action-migrate')).toBeNull()
+  expect(vp1.querySelector('.swipe-actions-right')?.classList.contains('is-single-action')).toBe(true)
+
+  act(() => {
+    pointer(row1, 'pointerdown', 300)
+    pointer(document, 'pointermove', 40) // dx = -260
+  })
+  expect(row1.style.transform).toBe('translateX(-48px)')
+  expect(vp1.dataset.swipeFull).toBeUndefined()
+  act(() => {
+    pointer(document, 'pointerup', 40)
+  })
+  expect(row1.style.transform).toBe('translateX(-48px)')
+  expect(actions.onDelete).not.toHaveBeenCalled()
+  expect(actions.onMigrate).not.toHaveBeenCalled()
+
+  // Case 2: canMigrate returns false for a specific row
+  function SelectiveMigrate() {
+    const [open, setOpen] = useState<string | null>(null)
+    return (
+      <EntryList
+        entries={[entry('blocked'), entry('allowed')]}
+        openSwipe={open}
+        setOpenSwipe={setOpen}
+        canMigrate={e => e.id === 'allowed'}
+        {...actions}
+      />
+    )
+  }
+  act(() => root.render(<SelectiveMigrate />))
+  const blockedRow = container.querySelector<HTMLElement>('[data-entry-id="blocked"] .gesture-row')!
+  expect(blockedRow.parentElement!.querySelector('.action-migrate')).toBeNull()
+  act(() => {
+    pointer(blockedRow, 'pointerdown', 300)
+    pointer(document, 'pointermove', 40)
+    pointer(document, 'pointerup', 40)
+  })
+  expect(blockedRow.style.transform).toBe('translateX(-48px)')
+  expect(blockedRow.parentElement!.dataset.swipeFull).toBeUndefined()
+  expect(actions.onMigrate).not.toHaveBeenCalled()
+  expect(actions.onDelete).not.toHaveBeenCalled()
+
+  // Allowed sibling row still triggers full left-swipe Migrate cleanly
+  const allowedRow = container.querySelector<HTMLElement>('[data-entry-id="allowed"] .gesture-row')!
+  act(() => {
+    pointer(allowedRow, 'pointerdown', 300)
+    pointer(document, 'pointermove', 100)
+    pointer(document, 'pointerup', 100)
+  })
+  expect(allowedRow.style.transform).toBe('translateX(0px)')
+  expect(actions.onMigrate).toHaveBeenCalledTimes(1)
+  expect(actions.onMigrate).toHaveBeenCalledWith(expect.objectContaining({ id: 'allowed' }))
+  expect(actions.onDelete).not.toHaveBeenCalled()
+})
+
+it('cancels touchClickFallback during full left-swipe so no delayed detail open or delete fires on Android WebView', () => {
+  vi.useFakeTimers()
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  const cleanupFallback = installTouchClickFallback()
+  try {
+    container = document.createElement('div')
+    document.body.append(container)
+    root = createRoot(container)
+    function Example() {
+      const [open, setOpen] = useState<string | null>(null)
+      return <EntryList entries={[entry('t-full')]} openSwipe={open} setOpenSwipe={setOpen} {...actions} />
+    }
+    act(() => root.render(<Example />))
+    const row = container.querySelector<HTMLElement>('[data-entry-id="t-full"] .gesture-row')!
+    const textBtn = row.querySelector<HTMLButtonElement>('.entry-text')!
+    const dispatchTouch = (target: EventTarget, type: string, x: number) => {
+      target.dispatchEvent(new PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        clientX: x,
+        clientY: 10,
+        pointerId: 7,
+        pointerType: 'touch',
+        isPrimary: true,
+      }))
+    }
+    act(() => {
+      dispatchTouch(textBtn, 'pointerdown', 260)
+      dispatchTouch(document, 'pointermove', 80)
+      dispatchTouch(document, 'pointerup', 80)
+      vi.advanceTimersByTime(300)
+    })
+    expect(row.style.transform).toBe('translateX(0px)')
+    expect(actions.onMigrate).toHaveBeenCalledTimes(1)
+    expect(actions.onOpen).not.toHaveBeenCalled()
+    expect(actions.onDelete).not.toHaveBeenCalled()
+  } finally {
+    cleanupFallback()
+  }
+})

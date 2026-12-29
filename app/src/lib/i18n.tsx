@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
-import type { EntryType, Scope } from './types'
+import type { EntryType } from './types'
 
 export type Locale = 'zh-CN' | 'en'
 
@@ -105,6 +105,9 @@ export interface Messages {
   // Daily Focus
   focusQuestion: string
   focusPlaceholder: string
+  focusReturnHint: string
+  focusOpenAria: string
+  focusReturnAria: string
   focusSaveError: string
   focusRetry: string
   focusDraftStorageUnavailable: string
@@ -163,9 +166,8 @@ export interface Messages {
   moveChooseDayInMonthAria: (monthName: string, year: number) => string
   moveBackToYear: (year: number) => string
   moveChooseDate: string
-  moveMonthAria: string
-  moveDayAria: string
-  moveYearAria: string
+  moveCalendarBack: string
+  moveOpenCalendarAria: string
   moveApply: string
   moveAlreadyOnDate: string
   reassignHeadingReturnOpen: string
@@ -358,6 +360,9 @@ const EN_MESSAGES: Messages = {
 
   focusQuestion: "What's my focus today?",
   focusPlaceholder: 'A thought, a focus, a reflection…',
+  focusReturnHint: 'JOURNAL',
+  focusOpenAria: 'Open Daily Focus',
+  focusReturnAria: 'Return to Daily Log',
   focusSaveError: 'Unable to save daily focus',
   focusRetry: 'Retry',
   focusDraftStorageUnavailable: 'Local draft storage is unavailable. Keep this page open until you save.',
@@ -414,9 +419,8 @@ const EN_MESSAGES: Messages = {
   moveChooseDayInMonthAria: (monthName, year) => `Choose day in ${monthName} ${year}`,
   moveBackToYear: year => `Back to ${year}`,
   moveChooseDate: 'Choose date',
-  moveMonthAria: 'Month',
-  moveDayAria: 'Day',
-  moveYearAria: 'Year',
+  moveCalendarBack: 'Back',
+  moveOpenCalendarAria: 'Open calendar date picker',
   moveApply: 'Move',
   moveAlreadyOnDate: 'Already on this date. Choose a different date.',
   reassignHeadingReturnOpen: 'Move back to original date?',
@@ -585,15 +589,15 @@ const ZH_MESSAGES: Messages = {
   archivedEntriesAria: '归档条目',
   toggleArchivedAria: count => `展开或收起 ${count} 条归档条目`,
   archiveCompleted: '已完成',
-  archiveMoved: '已顺延',
+  archiveMoved: '已迁移',
   archiveCancelled: '已取消',
   swipeComplete: '完成',
   swipeCancel: '取消',
   swipeRestore: '恢复',
   swipeDelete: '删除',
-  swipeMigrate: '顺延',
+  swipeMigrate: '迁移',
   markTargetDeleted: '目标已删除',
-  markMovedForward: '已顺延',
+  markMovedForward: '已迁移',
   markReopenSub: '重新打开子条目',
   markCompleteSub: '完成子条目',
   markCompleteTask: '完成任务',
@@ -605,6 +609,9 @@ const ZH_MESSAGES: Messages = {
 
   focusQuestion: '今天聚焦什么？',
   focusPlaceholder: '记下一个念头、焦点或复盘…',
+  focusReturnHint: 'JOURNAL',
+  focusOpenAria: '进入今日聚焦',
+  focusReturnAria: '返回日常记录',
   focusSaveError: '保存今日聚焦失败',
   focusRetry: '重试',
   focusDraftStorageUnavailable: '本地草稿存储不可用，请保持此页面打开直到保存完成。',
@@ -640,8 +647,8 @@ const ZH_MESSAGES: Messages = {
   entryPartialSubError: msg => `主条目已保存，但部分子条目失败：${msg}`,
   genericError: '操作失败，请稍后重试',
 
-  moveForwardTitle: '顺延条目',
-  moveForwardEyebrow: '顺延条目',
+  moveForwardTitle: '迁移',
+  moveForwardEyebrow: '迁移',
   moveNextDay: '次日',
   moveTimeScaleAria: '时间尺度',
   moveTabLabel: tab => (tab === 'week' ? '周' : tab === 'month' ? '月' : '年'),
@@ -660,31 +667,30 @@ const ZH_MESSAGES: Messages = {
   moveDaysBtn: '按日',
   moveChooseDayInMonthAria: (monthName, year) => `选择 ${year}年${monthName} 的日期`,
   moveBackToYear: year => `返回 ${year}年`,
-  moveChooseDate: '自选日期',
-  moveMonthAria: '月',
-  moveDayAria: '日',
-  moveYearAria: '年',
-  moveApply: '顺延',
+  moveChooseDate: '选择日期',
+  moveCalendarBack: '返回',
+  moveOpenCalendarAria: '打开日期选择月历',
+  moveApply: '迁移',
   moveAlreadyOnDate: '已在此日期，请选择其他日期。',
   reassignHeadingReturnOpen: '移回原日期？',
   reassignHeadingReturnClosed: '恢复原任务？',
   reassignHeadingNewOpen: '移至新日期？',
   reassignHeadingNewClosed: '安排为新任务？',
-  reassignDescReturnOpen: (title, current, next) => `“${title}”当前已顺延至 ${current}。是否移回 ${next} 并撤销顺延？`,
+  reassignDescReturnOpen: (title, current, next) => `“${title}”当前已迁移至 ${current}。是否移回 ${next} 并撤销迁移？`,
   reassignDescReturnCompleted: (title, current, next) => `“${title}”已于 ${current} 完成。确认在 ${next} 重新打开吗？`,
   reassignDescReturnCancelled: (title, current, next) => `“${title}”已于 ${current} 取消。确认在 ${next} 重新打开吗？`,
-  reassignDescReturnDeleted: (title, current, next) => `“${title}”在 ${current} 的顺延副本已被删除。确认在 ${next} 恢复为待办任务吗？`,
-  reassignDescReturnInactive: (title, next) => `“${title}”之前的顺延副本已失效。确认在 ${next} 恢复为待办任务吗？`,
-  reassignDescNewOpen: (title, current, next) => `“${title}”当前已顺延至 ${current}。是否改移至 ${next}？`,
+  reassignDescReturnDeleted: (title, current, next) => `“${title}”在 ${current} 的迁移副本已被删除。确认在 ${next} 恢复为待办任务吗？`,
+  reassignDescReturnInactive: (title, next) => `“${title}”之前的迁移副本已失效。确认在 ${next} 恢复为待办任务吗？`,
+  reassignDescNewOpen: (title, current, next) => `“${title}”当前已迁移至 ${current}。是否改移至 ${next}？`,
   reassignDescNewCompleted: (title, current, next) => `“${title}”已于 ${current} 完成。确认在 ${next} 安排为新的待办任务吗？`,
   reassignDescNewCancelled: (title, current, next) => `“${title}”已于 ${current} 取消。确认在 ${next} 安排为新的待办任务吗？`,
-  reassignDescNewDeleted: (title, current, next) => `“${title}”在 ${current} 的顺延副本已被删除。确认在 ${next} 安排为新的待办任务吗？`,
-  reassignDescNewInactive: (title, next) => `“${title}”之前的顺延副本已失效。确认在 ${next} 安排为新的待办任务吗？`,
+  reassignDescNewDeleted: (title, current, next) => `“${title}”在 ${current} 的迁移副本已被删除。确认在 ${next} 安排为新的待办任务吗？`,
+  reassignDescNewInactive: (title, next) => `“${title}”之前的迁移副本已失效。确认在 ${next} 安排为新的待办任务吗？`,
   reassignConfirm: '确认',
-  reassignMoving: '顺延中…',
+  reassignMoving: '迁移中…',
   deleteCascadeTitle: '同时删除关联任务？',
   deleteCascadeTargetFallback: '目标日期',
-  deleteCascadeBody: (title, target) => `删除“${title}”也会同时删除位于 ${target} 的顺延任务。`,
+  deleteCascadeBody: (title, target) => `删除“${title}”也会同时删除位于 ${target} 的迁移任务。`,
   deleteCascadeConfirm: '同时删除',
   deleteCascadeDeleting: '删除中…',
 
@@ -849,9 +855,4 @@ export function I18nProvider({
 
 export function useI18n(): I18nContextValue {
   return useContext(I18nContext)
-}
-
-export function formatPoolSectionLabel(scope: Scope): string {
-  // Micro-uppercase section labels stay English as part of the structural skeleton.
-  return `ALL ${scope.toUpperCase()}`
 }

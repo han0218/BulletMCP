@@ -104,7 +104,7 @@
   bottom: 0;
   height: calc(96px + env(safe-area-inset-bottom, 0px));
   pointer-events: none;
-  z-index: 2;
+  z-index: 3;
   background: linear-gradient(
     180deg,
     color-mix(in srgb, var(--app-bg) 0%, transparent) 0%,
@@ -121,7 +121,7 @@
 /* Floating Bottom Dock (4-Column Track & Sliding Gold Pill) */
 .bottom-nav,
 .add-button {
-  z-index: 3;
+  z-index: 4;
   bottom: calc(25px + env(safe-area-inset-bottom, 0px));
 }
 .bottom-nav {
