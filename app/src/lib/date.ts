@@ -1,4 +1,10 @@
+import type { Locale } from './i18n'
 import type { Scope } from './types'
+
+const EN_WEEKDAY_CHARS = ['S', 'M', 'T', 'W', 'T', 'F', 'S'] as const
+const ZH_WEEKDAY_CHARS = ['日', '一', '二', '三', '四', '五', '六'] as const
+const ZH_WEEKDAY_SHORT = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const
+const ZH_MONTH_NAMES = ['一月', '二月', '三月', '四月', '五月', '六月', '七月', '八月', '九月', '十月', '十一月', '十二月'] as const
 export const dateKey = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`
 export function dateKeyInTimeZone(date: Date | number, timeZone?: string | null): string {
   const value = typeof date === 'number' ? new Date(date) : date
@@ -128,9 +134,60 @@ export function daysInMonth(year: number, monthIndex: number): Date[] {
 export function scopeYear(scopeKey: string): number {
   return Number(scopeKey.slice(0, 4))
 }
-export function formatScopeTarget(scope: Scope, scopeKey: string, referenceYear?: number): string {
+export function formatDayTitle(date: Date, locale: Locale = 'en'): string {
+  if (locale === 'zh-CN') return `${date.getMonth() + 1}月${date.getDate()}日`
+  return date.toLocaleDateString('en-US', { month: 'long', day: 'numeric' })
+}
+export function formatDaySubtitle(date: Date, locale: Locale = 'en'): string {
+  if (locale === 'zh-CN') return `${ZH_WEEKDAY_SHORT[date.getDay()]} · ${date.getFullYear()}`
+  return `${date.toLocaleDateString('en-US', { weekday: 'long' })} · ${date.getFullYear()}`
+}
+export function formatWeekDayRow(date: Date, locale: Locale = 'en'): string {
+  if (locale === 'zh-CN') return `${date.getMonth() + 1}月${date.getDate()}日 ${ZH_WEEKDAY_SHORT[date.getDay()]}`
+  return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', weekday: 'short' })
+}
+export function formatWeekHeading(date: Date, locale: Locale = 'en'): string {
+  const days = weekDays(date)
+  if (locale === 'zh-CN') {
+    return `${days[0].getMonth() + 1}月${days[0].getDate()}日 – ${days[6].getMonth() + 1}月${days[6].getDate()}日`
+  }
+  return `${formatWeekDayRow(days[0], 'en')} – ${formatWeekDayRow(days[6], 'en')}`
+}
+export function formatMonthHeading(date: Date, locale: Locale = 'en'): string {
+  if (locale === 'zh-CN') return `${date.getFullYear()}年${date.getMonth() + 1}月`
+  return date.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })
+}
+export function formatMonthWeekdayChar(dayOfWeek: number, locale: Locale = 'en'): string {
+  return locale === 'zh-CN' ? ZH_WEEKDAY_CHARS[dayOfWeek] : EN_WEEKDAY_CHARS[dayOfWeek]
+}
+export function formatYearMonthCard(monthIndex: number, locale: Locale = 'en'): string {
+  if (locale === 'zh-CN') return ZH_MONTH_NAMES[monthIndex] ?? `${monthIndex + 1}月`
+  return new Date(2026, monthIndex, 1, 12).toLocaleDateString('en-US', { month: 'short' })
+}
+export function formatYearMonthLong(year: number, monthIndex: number, locale: Locale = 'en'): string {
+  if (locale === 'zh-CN') return ZH_MONTH_NAMES[monthIndex] ?? `${monthIndex + 1}月`
+  return new Date(year, monthIndex, 1, 12).toLocaleDateString('en-US', { month: 'long' })
+}
+export function formatScopeTarget(scope: Scope, scopeKey: string, referenceYear?: number, locale: Locale = 'en'): string {
   const year = scopeYear(scopeKey)
   const sameYear = referenceYear !== undefined && year === referenceYear
+  if (locale === 'zh-CN') {
+    if (scope === 'day') {
+      const d = parseDate(scopeKey)
+      return sameYear
+        ? `${d.getMonth() + 1}月${d.getDate()}日`
+        : `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`
+    }
+    if (scope === 'week') {
+      const code = scopeKey.slice(5)
+      return sameYear ? code : scopeKey
+    }
+    if (scope === 'month') {
+      const monthNum = Number(scopeKey.slice(5, 7))
+      return sameYear ? `${monthNum}月` : `${year}年${monthNum}月`
+    }
+    return `${scopeKey}年`
+  }
   if (scope === 'day') {
     const d = parseDate(scopeKey)
     return sameYear
@@ -149,7 +206,24 @@ export function formatScopeTarget(scope: Scope, scopeKey: string, referenceYear?
   }
   return scopeKey
 }
-export function formatScopeLong(scope: Scope, scopeKey: string): string {
+export function formatScopeLong(scope: Scope, scopeKey: string, locale: Locale = 'en'): string {
+  if (locale === 'zh-CN') {
+    if (scope === 'day') {
+      const d = parseDate(scopeKey)
+      return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${ZH_WEEKDAY_SHORT[d.getDay()]}`
+    }
+    if (scope === 'week') {
+      const days = weekDays(parseIsoWeekStart(scopeKey))
+      const start = `${days[0].getMonth() + 1}月${days[0].getDate()}日`
+      const end = `${days[6].getFullYear()}年${days[6].getMonth() + 1}月${days[6].getDate()}日`
+      return `${scopeKey}（${start} – ${end}）`
+    }
+    if (scope === 'month') {
+      const d = parseDate(`${scopeKey}-01`)
+      return `${d.getFullYear()}年${d.getMonth() + 1}月`
+    }
+    return `${scopeKey}年`
+  }
   if (scope === 'day') {
     return parseDate(scopeKey).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })
   }

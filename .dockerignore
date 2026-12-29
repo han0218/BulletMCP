@@ -1,6 +1,7 @@
 .git
 **/.git
 .npm-cache
+.upstream-dayglance
 **/node_modules
 **/dist
 **/.test-build
@@ -11,3 +12,4 @@ server/data
 .verify-env
 .env
 .env.*
+.agents/

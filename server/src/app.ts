@@ -1,6 +1,9 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { isIP } from 'node:net'
+import { dirname, resolve, sep } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
+import { fileURLToPath } from 'node:url'
 import type { HttpBindings } from '@hono/node-server'
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
 import { Hono, type Context, type Handler, type MiddlewareHandler } from 'hono'
@@ -33,13 +36,25 @@ type AppConfig = {
   maxApkBytes?: number
   releaseWriteStreamFactory?: WriteStreamFactory
   eventStreamHeartbeatMs?: number
+  fontsDir?: string
 }
 type IpWindow = { expires: number, requests: number, failures: Record<Surface, number> }
 
 const EXTRA_USER_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/
 const CLIENT_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/
+const FONT_ASSET_PATTERN = /^(?:chinese-fonts\.css|LICENSE|files\/[a-z0-9._-]+\.woff2)$/
 const MIN_EXTRA_TOKEN_LENGTH = 16
 const WHITESPACE_PATTERN = /\s/
+
+function resolveDefaultFontsDir(): string {
+  const currentDir = dirname(fileURLToPath(import.meta.url))
+  const candidates = [
+    resolve(currentDir, '..', 'assets', 'fonts'),
+    resolve(currentDir, '..', '..', 'assets', 'fonts'),
+    resolve(process.cwd(), 'assets', 'fonts'),
+  ]
+  return candidates.find(candidate => existsSync(candidate)) ?? candidates[0]
+}
 
 function assertNoWhitespace(token: string, label: string) {
   if (WHITESPACE_PATTERN.test(token)) {
@@ -241,11 +256,16 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
     for (const close of activeStreams) close()
   }
 
+  app.use('/assets/fonts/*', async (c, next) => {
+    await next()
+    c.res.headers.set('Cross-Origin-Resource-Policy', 'cross-origin')
+  })
   app.use('*', secureHeaders({
     contentSecurityPolicy: {
       defaultSrc: ["'self'"],
       scriptSrc: ["'self'"],
       styleSrc: ["'self'", "'unsafe-inline'"],
+      fontSrc: ["'self'", 'data:'],
       connectSrc: ["'self'"],
       objectSrc: ["'none'"],
       frameAncestors: ["'none'"],
@@ -341,6 +361,48 @@ export function createApp(db: DatabaseSync, config: AppConfig) {
     if (stopping) return c.json({ ok: false }, 503)
     db.prepare('SELECT 1').get()
     return c.json({ ok: true })
+  })
+
+  const fontsRoot = resolve(config.fontsDir ?? resolveDefaultFontsDir())
+  const fontsPrefix = fontsRoot.endsWith(sep) ? fontsRoot : `${fontsRoot}${sep}`
+  const fontCorsHeaders = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+    'Access-Control-Allow-Headers': 'Origin, Accept, Range',
+    'Cross-Origin-Resource-Policy': 'cross-origin',
+  } as const
+  app.options('/assets/fonts/*', c => c.newResponse(null, 204, {
+    ...fontCorsHeaders,
+    'Access-Control-Max-Age': '86400',
+  }))
+  app.on(['GET', 'HEAD'], '/assets/fonts/*', c => {
+    const rel = c.req.path.slice('/assets/fonts/'.length)
+    if (!FONT_ASSET_PATTERN.test(rel)) {
+      return c.json({ error: 'Not found' }, 404)
+    }
+    const filePath = resolve(fontsRoot, rel)
+    if (!filePath.startsWith(fontsPrefix) || !existsSync(filePath)) {
+      return c.json({ error: 'Not found' }, 404)
+    }
+    const stat = statSync(filePath)
+    if (!stat.isFile()) {
+      return c.json({ error: 'Not found' }, 404)
+    }
+    const contentType = rel.endsWith('.woff2')
+      ? 'font/woff2'
+      : rel.endsWith('.css')
+        ? 'text/css; charset=utf-8'
+        : 'text/plain; charset=utf-8'
+    const headers: Record<string, string> = {
+      ...fontCorsHeaders,
+      'Content-Type': contentType,
+      'Content-Length': String(stat.size),
+      'Cache-Control': 'public, max-age=31536000, immutable',
+    }
+    if (c.req.method === 'HEAD') {
+      return c.newResponse(null, 200, headers)
+    }
+    return c.newResponse(readFileSync(filePath), 200, headers)
   })
   app.all('/mcp', protectMcp, limitBody, async c => {
     const mcpUserId = c.get('userId')

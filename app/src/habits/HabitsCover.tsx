@@ -7,10 +7,11 @@ import type {
   ReactNode,
   TouchEvent as ReactTouchEvent,
 } from 'react'
-import { dateKey, parseDate, weekDays } from '../lib/date'
+import { dateKey, formatDaySubtitle, formatDayTitle, parseDate, weekDays } from '../lib/date'
+import { useI18n } from '../lib/i18n'
 import type { Habit, Heatmap } from '../lib/types'
 import { cancelTouchClickFallback } from '../touchClickFallback'
-import { WEEKDAY_LABELS, resolveMineralColor } from './constants'
+import { getWeekdayLabels, resolveMineralColor } from './constants'
 import { buildLogMap, computePerfectDayStreak, isoWeekday, parseRepeatDays, type HeatmapWindowMeta } from './metrics'
 
 export interface HabitsCoverProps {
@@ -385,6 +386,8 @@ export function HabitsCover({
   onCheckInToday,
   onTogglePause,
 }: HabitsCoverProps) {
+  const { locale, t } = useI18n()
+  const weekdayLabels = getWeekdayLabels(locale)
   const isFromJournal = enterMode === 'from-journal' || (enterMode === null && enterFromRight)
   const isFromDetail = enterMode === 'from-detail'
   const [openSwipeId, setOpenSwipeId] = useState<string | null>(null)
@@ -396,8 +399,8 @@ export function HabitsCover({
     weekday: isoWeekday(d),
   }))
 
-  const todayTitle = todayDate.toLocaleDateString('en-US', { month: 'long', day: 'numeric' })
-  const todaySubtitle = `${todayDate.toLocaleDateString('en-US', { weekday: 'long' })} · ${todayDate.getFullYear()}`
+  const todayTitle = formatDayTitle(todayDate, locale)
+  const todaySubtitle = formatDaySubtitle(todayDate, locale)
 
   const activeHabits = habits.filter(h => !h.archived)
   const pausedHabits = habits.filter(h => !!h.archived)
@@ -420,7 +423,7 @@ export function HabitsCover({
       onClick={() => { if (openSwipeId) setOpenSwipeId(null) }}
     >
       <div className="hl-body">
-        <section className="hl-masthead" aria-label="Today's overview">
+        <section className="hl-masthead" aria-label={t.habitsOverviewAria}>
           <div className="hl-masthead-row">
             <h1 className="hl-title">{todayTitle}</h1>
           </div>
@@ -437,9 +440,9 @@ export function HabitsCover({
           <div className="hl-overview-grid">
             <div
               className="hl-overview-card hl-overview-today"
-              aria-label={`Today: ${completedToday} of ${scheduledToday.length} completed`}
+              aria-label={t.habitsOverviewTodayAria(completedToday, scheduledToday.length)}
             >
-              <span className="hl-overview-name">Today</span>
+              <span className="hl-overview-name">{t.habitsOverviewToday}</span>
               <TodaySegmentedRing
                 scheduled={scheduledToday.length}
                 completed={completedToday}
@@ -447,22 +450,22 @@ export function HabitsCover({
             </div>
             <div
               className="hl-overview-card hl-overview-streak"
-              aria-label={`Streak: ${perfectStreak} ${perfectStreak === 1 ? 'day' : 'days'}`}
+              aria-label={t.habitsOverviewStreakAria(perfectStreak)}
             >
-              <span className="hl-overview-name">Streak</span>
+              <span className="hl-overview-name">{t.habitsOverviewStreak}</span>
               <span className="hl-streak-value">
                 <strong>{perfectStreak}</strong>
-                <span>{perfectStreak === 1 ? 'day' : 'days'}</span>
+                <span>{t.habitsDaysUnit(perfectStreak)}</span>
               </span>
             </div>
           </div>
         </section>
 
         <div className="hl-ledger">
-          <div className="hl-col-head" role="row" aria-label="This week">
+          <div className="hl-col-head" role="row" aria-label={t.habitsThisWeekAria}>
             <span className="hl-col-label">WEEK</span>
             <div className="hl-ruler">
-              {WEEKDAY_LABELS.map((label, idx) => {
+              {weekdayLabels.map((label, idx) => {
                 const { key } = weekDaysMeta[idx]
                 const isToday = key === today
                 const isFuture = key > today
@@ -480,7 +483,7 @@ export function HabitsCover({
           </div>
 
           {activeHabits.length === 0 ? (
-            <p className="hl-empty-hint">No habits yet</p>
+            <p className="hl-empty-hint">{t.habitsEmpty}</p>
           ) : (
             <ul className="hl-list" role="list">
               {orderedActiveHabits.map(habit => {
@@ -500,18 +503,18 @@ export function HabitsCover({
 
                 let metaText: string | null = null
                 if (isRestToday && todayCount === 0) {
-                  metaText = 'Rest day'
+                  metaText = t.habitsRestDay
                 } else if (isDoneToday) {
                   if (hasHeatmap) {
                     const days = Math.max(1, streak)
-                    metaText = goal > 1 ? `${days}d streak · ${todayCount}/${goal}` : `${days}d streak`
+                    metaText = goal > 1 ? `${t.habitsStreakLabel(days)} · ${todayCount}/${goal}` : t.habitsStreakLabel(days)
                   } else if (goal > 1) {
                     metaText = `${todayCount}/${goal}`
                   }
                 } else if (isPartialToday) {
-                  metaText = hasHeatmap && streak > 0 ? `${streak}d streak · ${todayCount}/${goal}` : `${todayCount}/${goal}`
+                  metaText = hasHeatmap && streak > 0 ? `${t.habitsStreakLabel(streak)} · ${todayCount}/${goal}` : `${todayCount}/${goal}`
                 } else if (hasHeatmap && streak > 0) {
-                  metaText = `${streak}d streak`
+                  metaText = t.habitsStreakLabel(streak)
                 }
 
                 return (
@@ -520,7 +523,7 @@ export function HabitsCover({
                     habitId={habit.id}
                     openSwipeId={openSwipeId}
                     setOpenSwipeId={setOpenSwipeId}
-                    actionLabel="Pause"
+                    actionLabel={t.habitsPause}
                     actionTone="pause"
                     onAction={() => onTogglePause(habit)}
                     style={{ '--habit-color': color } as CSSProperties}
@@ -581,7 +584,7 @@ export function HabitsCover({
                                     type="button"
                                     className="hl-today-hit"
                                     disabled={!todayReady}
-                                    aria-label={`Check in ${habit.name}`}
+                                    aria-label={t.habitsCheckInAria(habit.name)}
                                     aria-pressed={state === 'done'}
                                     onClick={event => {
                                       event.stopPropagation()
@@ -600,7 +603,7 @@ export function HabitsCover({
                                   state={state}
                                   ratio={ratio}
                                   isToday={isToday}
-                                  title={isFuture ? day : !isScheduled && count === 0 ? `${day}: Rest` : `${day}: ${count} / ${goal}`}
+                                  title={isFuture ? day : !isScheduled && count === 0 ? t.habitsRestTooltip(day) : `${day}: ${count} / ${goal}`}
                                 />
                               </div>
                             )
@@ -619,13 +622,13 @@ export function HabitsCover({
             onClick={onCreateHabit}
           >
             <Plus size={14} strokeWidth={1.5} aria-hidden="true" />
-            <span>New habit</span>
+            <span>{t.habitsNewHabit}</span>
           </button>
         </div>
 
         {pausedHabits.length > 0 && (
-          <section className="hl-paused-section" aria-label="Paused habits">
-            <h2 className="hl-paused-divider">Paused · {pausedHabits.length}</h2>
+          <section className="hl-paused-section" aria-label={t.habitsPausedSectionAria}>
+            <h2 className="hl-paused-divider">{t.habitsPausedDivider(pausedHabits.length)}</h2>
             <ul className="hl-list hl-paused-list" role="list">
               {pausedHabits.map(habit => (
                 <HabitSwipeRow
@@ -633,7 +636,7 @@ export function HabitsCover({
                   habitId={habit.id}
                   openSwipeId={openSwipeId}
                   setOpenSwipeId={setOpenSwipeId}
-                  actionLabel="Resume"
+                  actionLabel={t.habitsResume}
                   actionTone="resume"
                   onAction={() => onTogglePause(habit)}
                   className="is-paused"
@@ -648,7 +651,7 @@ export function HabitsCover({
                       }}
                     >
                       <span className="hl-row-name">{habit.name}</span>
-                      <span className="hl-paused-tag">Paused</span>
+                      <span className="hl-paused-tag">{t.habitsPausedTag}</span>
                     </button>
                   )}
                 </HabitSwipeRow>

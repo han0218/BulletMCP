@@ -3,6 +3,7 @@ import { ChevronDown, FileText, RotateCcw } from 'lucide-react'
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode, TouchEvent as ReactTouchEvent } from 'react'
 import { formatScopeTarget, scopeYear } from './lib/date'
+import { useI18n } from './lib/i18n'
 import type { Entry } from './lib/types'
 import type { DropIndicator, StartEntryDrag } from './useEntryDrag'
 import { cancelTouchClickFallback } from './touchClickFallback'
@@ -94,11 +95,6 @@ const isArchivedStatus = (status: string) =>
   status === 'completed' || status === 'cancelled' || status === 'migrated' || status === 'scheduled'
 
 const ARCHIVE_BUCKETS: readonly ArchiveBucket[] = ['completed', 'moved', 'cancelled']
-const ARCHIVE_LABELS: Record<ArchiveBucket, string> = {
-  completed: 'Completed',
-  moved: 'Moved',
-  cancelled: 'Cancelled',
-}
 
 function mergeFrozenExits(
   baseList: Entry[],
@@ -136,6 +132,12 @@ export function EntryList({
   onToggleMonthArchived,
   ...actions
 }: { entries: Entry[] } & Actions) {
+  const { t } = useI18n()
+  const archiveLabels: Record<ArchiveBucket, string> = {
+    completed: t.archiveCompleted,
+    moved: t.archiveMoved,
+    cancelled: t.archiveCancelled,
+  }
   const listRef = useRef<HTMLDivElement>(null)
   const [localExits, setLocalExits] = useState<Record<string, LocalExitView>>({})
   const localExitsRef = useRef<Map<string, LocalExitEntry>>(new Map())
@@ -880,7 +882,7 @@ export function EntryList({
               type="button"
               className={`month-archive-summary${isMonthExpanded ? ' is-open' : ''}`}
               aria-expanded={isMonthExpanded}
-              aria-label={`Toggle ${totalArchived} archived entries`}
+              aria-label={t.toggleArchivedAria(totalArchived)}
               onClick={event => {
                 event.stopPropagation()
                 toggleMonthExpanded()
@@ -932,7 +934,7 @@ export function EntryList({
         {topLineIndex === active.length && active.length > 0 && <div className="drop-indicator" aria-hidden="true" data-drop-index={active.length} />}
       </div>
       <div className="archive-section" data-archive-bar="true">
-        <div ref={archiveBarRef} className="archive-bar" role="tablist" aria-label="Archived entries">
+        <div ref={archiveBarRef} className="archive-bar" role="tablist" aria-label={t.archivedEntriesAria}>
           {ARCHIVE_BUCKETS.map(bucket => {
             const items = bucketLists[bucket]
             const isEmpty = items.length === 0
@@ -983,7 +985,7 @@ export function EntryList({
                   }
                 }}
               >
-                <span className="archive-tab-label">{ARCHIVE_LABELS[bucket]}</span>
+                <span className="archive-tab-label">{archiveLabels[bucket]}</span>
                 {items.length > 0 && (
                   <span
                     key={roll ? `${roll.seq}` : 'idle'}
@@ -1053,6 +1055,7 @@ function SwipeableEntryRow({
   motionState?: RowMotionState
   archiveBucket?: ArchiveBucket
 }) {
+  const { locale, t } = useI18n()
   const [offset, setOffset] = useState(0)
   const [tracking, setTracking] = useState(false)
   const dragging = actions.draggedEntryId === entry.id
@@ -1202,7 +1205,7 @@ function SwipeableEntryRow({
   const isCompleted = entry.status === 'completed' || isCompleting
   const isCancelled = entry.status === 'cancelled' || isCancelling
   const target = entry.forwarded_to
-  const targetLabel = target ? formatScopeTarget(target.scope, target.scope_key, scopeYear(entry.scope_key)) : null
+  const targetLabel = target ? formatScopeTarget(target.scope, target.scope_key, scopeYear(entry.scope_key), locale) : null
   const forwardedDone = forwarded && target?.status === 'completed'
   const forwardedDeleted = forwarded && target?.status === 'deleted'
   const swipeOpenSide = !tracking && !dragging && offset > 0 ? 'left' : !tracking && !dragging && offset < 0 ? 'right' : undefined
@@ -1219,12 +1222,12 @@ function SwipeableEntryRow({
     onTouchStart: stopActionTouch,
   }
   const markLabel = forwardedDeleted
-    ? 'Target deleted'
+    ? t.markTargetDeleted
     : forwarded
-      ? 'Moved forward'
+      ? t.markMovedForward
       : isSubEntry
-        ? (isCompleted ? 'Reopen sub-entry' : 'Complete sub-entry')
-        : (entry.status === 'open' && !isCompleting ? 'Complete task' : 'Reopen task')
+        ? (isCompleted ? t.markReopenSub : t.markCompleteSub)
+        : (entry.status === 'open' && !isCompleting ? t.markCompleteTask : t.markReopenTask)
   const isArchivedPlain = !isSubEntry && !!archiveBucket
   const rowClassName = [
     'entry-row',
@@ -1254,17 +1257,17 @@ function SwipeableEntryRow({
     >
       <div className="swipe-actions swipe-actions-left" inert={dragging || offset <= 0} {...actionGuard}>
         {isCompleted
-          ? <button type="button" className="action-restore" aria-label="Restore" {...actionGuard} onClick={event => act(event, () => actions.onStatus(entry, 'open'))}><RotateCcw aria-hidden="true" /></button>
-          : <button type="button" className="action-complete" aria-label="Complete" disabled={forwarded} {...actionGuard} onClick={event => act(event, () => actions.onStatus(entry, 'completed'))}>✓</button>}
+          ? <button type="button" className="action-restore" aria-label={t.swipeRestore} {...actionGuard} onClick={event => act(event, () => actions.onStatus(entry, 'open'))}><RotateCcw aria-hidden="true" /></button>
+          : <button type="button" className="action-complete" aria-label={t.swipeComplete} disabled={forwarded} {...actionGuard} onClick={event => act(event, () => actions.onStatus(entry, 'completed'))}>✓</button>}
         {isCancelled
-          ? <button type="button" className="action-restore" aria-label="Restore" {...actionGuard} onClick={event => act(event, () => actions.onStatus(entry, 'open'))}><RotateCcw aria-hidden="true" /></button>
-          : <button type="button" className="action-cancel" aria-label="Cancel" disabled={forwarded} {...actionGuard} onClick={event => act(event, () => actions.onStatus(entry, 'cancelled'))}>⊗</button>}
+          ? <button type="button" className="action-restore" aria-label={t.swipeRestore} {...actionGuard} onClick={event => act(event, () => actions.onStatus(entry, 'open'))}><RotateCcw aria-hidden="true" /></button>
+          : <button type="button" className="action-cancel" aria-label={t.swipeCancel} disabled={forwarded} {...actionGuard} onClick={event => act(event, () => actions.onStatus(entry, 'cancelled'))}>⊗</button>}
       </div>
       <div className="swipe-actions swipe-actions-right" inert={dragging || offset >= 0} {...actionGuard}>
-        <button type="button" className="action-delete" aria-label="Delete" {...actionGuard} onClick={event => act(event, () => actions.onDelete(entry))}>
+        <button type="button" className="action-delete" aria-label={t.swipeDelete} {...actionGuard} onClick={event => act(event, () => actions.onDelete(entry))}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5" /></svg>
         </button>
-        <button type="button" className="action-migrate" aria-label="Migrate" {...actionGuard} onClick={event => act(event, () => actions.onMigrate(entry))}>»</button>
+        <button type="button" className="action-migrate" aria-label={t.swipeMigrate} {...actionGuard} onClick={event => act(event, () => actions.onMigrate(entry))}>»</button>
       </div>
       <div
         className={rowClassName}
@@ -1309,7 +1312,7 @@ function SwipeableEntryRow({
         {forwarded && (
           isArchivedPlain ? (
             target?.status === 'deleted'
-              ? <span className="forwarded-target is-deleted">Deleted</span>
+              ? <span className="forwarded-target is-deleted">{t.forwardedDeleted}</span>
               : target?.status === 'completed'
                 ? <span className="forwarded-target is-completed">{targetLabel}</span>
                 : target?.status === 'cancelled'
@@ -1319,7 +1322,7 @@ function SwipeableEntryRow({
                     : <span className="forwarded-target is-missing">{entry.status}</span>
           ) : (
             target?.status === 'deleted'
-              ? <span className="forwarded-badge is-deleted">Deleted</span>
+              ? <span className="forwarded-badge is-deleted">{t.forwardedDeleted}</span>
               : target?.status === 'completed'
                 ? <span className="forwarded-badge is-completed">✓ {targetLabel}</span>
                 : target?.status === 'cancelled'
@@ -1351,6 +1354,7 @@ function EntryRow({
   isRestoreEntering?: boolean
   isRelayEntering?: boolean
 } & Actions & { onSwipeFling?: (entry: Entry, status: string) => void }) {
+  const { t } = useI18n()
   const [localExpanded, setLocalExpanded] = useState(false)
   const expanded = actions.onToggleExpand ? !!actions.expandedIds?.has(entry.id) : localExpanded
   const toggleExpanded = () => {
@@ -1365,7 +1369,7 @@ function EntryRow({
   const expandButton = !!entry.children?.length && (
     <button
       className="expand-entry"
-      aria-label={`${expanded ? 'Collapse' : 'Expand'} ${entry.children.length} sub-entries`}
+      aria-label={t.expandSubEntries(expanded, entry.children.length)}
       aria-expanded={expanded}
       onClick={event => {
         event.stopPropagation()

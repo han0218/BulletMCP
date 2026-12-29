@@ -1,6 +1,7 @@
 import { Circle, Minus, Square, SquareCheck, X } from 'lucide-react'
-import { HABIT_ICONS, HabitIcon, resolveMineralColor } from './habits/constants'
-import { addDays, dateKey, weekDays } from './lib/date'
+import { getWeekdayLabels, HABIT_ICONS, HabitIcon, resolveMineralColor } from './habits/constants'
+import { addDays, dateKey, formatMonthHeading, weekDays } from './lib/date'
+import { useI18n } from './lib/i18n'
 import type { Entry, Habit } from './lib/types'
 
 const KNOWN_HABIT_ICONS = new Set(HABIT_ICONS.map(item => item.id))
@@ -88,6 +89,7 @@ export function MiniCalendar({
   today: string
   select: (date: Date) => void
 }) {
+  const { locale } = useI18n()
   const first = new Date(date.getFullYear(), date.getMonth(), 1, 12)
   const start = weekDays(first)[0]
   const days = new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate()
@@ -95,9 +97,9 @@ export function MiniCalendar({
   return (
     <section className="mini">
       <h3>
-        {date.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })}
+        {formatMonthHeading(date, locale)}
       </h3>
-      {'MTWTFSS'.split('').map((d, i) => (
+      {getWeekdayLabels(locale).map((d, i) => (
         <small key={i}>{d}</small>
       ))}
       {Array.from({ length: size }, (_, i) => {

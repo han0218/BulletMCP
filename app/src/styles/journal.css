@@ -490,6 +490,9 @@
   display: block;
   margin: 0;
 }
+:root[data-locale='zh-CN'] .focus-card label {
+  font-style: normal;
+}
 .focus-card textarea {
   margin-top: 12px;
   background: transparent;
@@ -744,6 +747,10 @@
   color: #a89476;
   line-height: 1.2;
 }
+:root[data-locale='zh-CN'] .week-today-tag,
+:root[data-locale='zh-CN'] .year-month-detail-head .section-label {
+  letter-spacing: 0.02em;
+}
 
 .content.month-log {
   padding-top: 16px;
@@ -774,6 +781,9 @@
   min-height: 28px;
   padding: 0 4px;
   font-variant-numeric: tabular-nums;
+}
+:root[data-locale='zh-CN'] .month-group .group-label {
+  grid-template-columns: 2ch 1em;
 }
 .month-group .group-label span {
   font-size: inherit;

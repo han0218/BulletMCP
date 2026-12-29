@@ -1,10 +1,11 @@
 import { ChevronLeft, ChevronRight, Ellipsis, Minus, Plus } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { addDays, dateKey, parseDate } from '../lib/date'
+import { useI18n } from '../lib/i18n'
 import type { Habit, Heatmap } from '../lib/types'
 import {
   HabitIcon,
-  WEEKDAY_LABELS,
+  getWeekdayLabels,
   formatDateFull,
   formatDateWithWeekday,
   formatMonthTitle,
@@ -48,6 +49,8 @@ export function HabitDetail({
   onEdit,
   onSetCount,
 }: HabitDetailProps) {
+  const { locale, t } = useI18n()
+  const weekdayLabels = getWeekdayLabels(locale)
   const color = resolveMineralColor(habit.color)
   const goal = Math.max(1, habit.daily_goal)
   const isPaused = !!habit.archived
@@ -108,7 +111,7 @@ export function HabitDetail({
     [viewYear, viewMonth, today],
   )
 
-  const yearColumns = useMemo(() => buildYearMatrix(today), [today])
+  const yearColumns = useMemo(() => buildYearMatrix(today, locale), [today, locale])
 
   const isAtCurrentMonth = viewYear === todayYear && viewMonth === todayMonth
   const isAtEarliestMonth = viewYear < earliestYear || (viewYear === earliestYear && viewMonth <= earliestMonth)
@@ -180,7 +183,7 @@ export function HabitDetail({
             type="button"
             className="hd-nav-btn"
             onClick={onBack}
-            aria-label="Back"
+            aria-label={t.habitBackAria}
           >
             <ChevronLeft size={20} strokeWidth={1.6} />
           </button>
@@ -189,7 +192,7 @@ export function HabitDetail({
             type="button"
             className="hd-nav-btn"
             onClick={() => onEdit(habit)}
-            aria-label="Edit habit"
+            aria-label={t.habitEditAria}
           >
             <Ellipsis size={19} strokeWidth={1.6} />
           </button>
@@ -198,18 +201,17 @@ export function HabitDetail({
 
       <div className="hd-body">
         <p className="hd-subtitle">
-          {isPaused ? 'Paused · ' : ''}
-          {formatRepeatSummary(repeatDays)} · {goal}/day · Since {formatDateFull(stats.startedDateStr)}
+          {t.habitSubtitle(isPaused, formatRepeatSummary(repeatDays, locale), goal, formatDateFull(stats.startedDateStr, locale))}
         </p>
 
-        <section className="hd-seal-section" aria-label="Today's check-in">
+        <section className="hd-seal-section" aria-label={t.habitTodayCheckInAria}>
           {goal > 1 && (
             <button
               type="button"
               className="hd-stepper-btn"
               onClick={() => handleTodayDelta(-1)}
               disabled={isPaused || !todayReady || todayCount <= 0}
-              aria-label="Decrease today's count"
+              aria-label={t.habitDecreaseTodayAria}
             >
               <Minus size={18} strokeWidth={1.5} />
             </button>
@@ -220,7 +222,7 @@ export function HabitDetail({
             className={`hd-seal${isDoneToday ? ' is-done' : ''}${isPaused ? ' is-paused' : ''}`}
             onClick={handleSealTap}
             disabled={isPaused || !todayReady}
-            aria-label={goal === 1 ? (isDoneToday ? 'Undo today check-in' : 'Complete today check-in') : `Today ${todayCount} / ${goal}`}
+            aria-label={goal === 1 ? (isDoneToday ? t.habitUndoCheckInAria : t.habitCompleteCheckInAria) : t.habitTodayCountAria(todayCount, goal)}
             aria-pressed={goal === 1 ? isDoneToday : undefined}
           >
             <svg className="hd-seal-svg" viewBox="0 0 124 124" aria-hidden="true">
@@ -300,12 +302,12 @@ export function HabitDetail({
               </span>
               <span className="hd-seal-value">
                 {isPaused
-                  ? 'Paused'
+                  ? t.habitSealPaused
                   : goal === 1
-                    ? (isDoneToday ? 'Done' : 'Not yet')
+                    ? (isDoneToday ? t.habitSealDone : t.habitSealNotYet)
                     : `${todayCount} / ${goal}`}
               </span>
-              <span className="hd-seal-caption">Today</span>
+              <span className="hd-seal-caption">{t.habitSealCaptionToday}</span>
             </span>
           </button>
 
@@ -315,35 +317,35 @@ export function HabitDetail({
               className="hd-stepper-btn"
               onClick={() => handleTodayDelta(1)}
               disabled={isPaused || !todayReady}
-              aria-label="Increase today's count"
+              aria-label={t.habitIncreaseTodayAria}
             >
               <Plus size={18} strokeWidth={1.5} />
             </button>
           )}
         </section>
 
-        <section className="hd-metrics" aria-label="Statistics">
+        <section className="hd-metrics" aria-label={t.habitStatsAria}>
           <div className="hd-metric">
-            <strong>{stats.currentStreak}d</strong>
-            <span>Streak</span>
+            <strong>{t.habitMetricDays(stats.currentStreak)}</strong>
+            <span>{t.habitMetricStreak}</span>
           </div>
           <div className="hd-metric">
-            <strong>{stats.longestStreak}d</strong>
-            <span>Best</span>
+            <strong>{t.habitMetricDays(stats.longestStreak)}</strong>
+            <span>{t.habitMetricBest}</span>
           </div>
           <div className="hd-metric">
             <strong>{stats.last30Rate}%</strong>
-            <span>Last 30d</span>
+            <span>{t.habitMetricLast30}</span>
           </div>
           <div className="hd-metric">
             <strong>{stats.totalCheckins}</strong>
-            <span>Year total</span>
+            <span>{t.habitMetricYearTotal}</span>
           </div>
         </section>
 
-        <section className="hd-calendar-section" aria-label="History">
+        <section className="hd-calendar-section" aria-label={t.habitHistoryAria}>
           <div className="hd-cal-toolbar">
-            <div className="hd-view-tabs" role="tablist" aria-label="History view">
+            <div className="hd-view-tabs" role="tablist" aria-label={t.habitHistoryViewAria}>
               <button
                 type="button"
                 role="tab"
@@ -351,7 +353,7 @@ export function HabitDetail({
                 className={calendarMode === 'month' ? 'is-active' : ''}
                 onClick={() => setCalendarMode('month')}
               >
-                Month
+                {t.habitTabMonth}
               </button>
               <button
                 type="button"
@@ -360,7 +362,7 @@ export function HabitDetail({
                 className={calendarMode === 'year' ? 'is-active' : ''}
                 onClick={() => setCalendarMode('year')}
               >
-                Year
+                {t.habitTabYear}
               </button>
             </div>
 
@@ -371,30 +373,30 @@ export function HabitDetail({
                   className="hd-month-arrow"
                   onClick={() => stepMonth(-1)}
                   disabled={isAtEarliestMonth}
-                  aria-label="Previous month"
+                  aria-label={t.movePrevMonthAria}
                 >
                   <ChevronLeft size={16} strokeWidth={1.6} />
                 </button>
-                <span className="hd-month-label">{formatMonthTitle(viewYear, viewMonth)}</span>
+                <span className="hd-month-label">{formatMonthTitle(viewYear, viewMonth, locale)}</span>
                 <button
                   type="button"
                   className="hd-month-arrow"
                   onClick={() => stepMonth(1)}
                   disabled={isAtCurrentMonth}
-                  aria-label="Next month"
+                  aria-label={t.moveNextMonthAria}
                 >
                   <ChevronRight size={16} strokeWidth={1.6} />
                 </button>
               </div>
             ) : (
-              <span className="hd-year-caption">Past year</span>
+              <span className="hd-year-caption">{t.habitPastYear}</span>
             )}
           </div>
 
           {calendarMode === 'month' ? (
             <div className="hd-month-cal">
               <div className="hd-month-weekdays" aria-hidden="true">
-                {WEEKDAY_LABELS.map((wk, idx) => (
+                {weekdayLabels.map((wk, idx) => (
                   <span
                     key={idx}
                     className={repeatSet.has(idx + 1) ? undefined : 'is-rest-wk'}
@@ -515,16 +517,17 @@ export function HabitDetail({
                   {formatDateWithWeekday(
                     selectedDate,
                     selectedDate.slice(0, 4) !== today.slice(0, 4),
+                    locale,
                   )}
                 </strong>
                 <span>
                   {selectedDate === today
-                    ? 'Today'
+                    ? t.habitRetroToday
                     : !isFullHistoryLoaded
-                      ? 'Loading history…'
+                      ? t.habitRetroLoading
                       : selectedDate < fullHistoryStart!
-                        ? 'Outside editable range'
-                        : 'Adjust log'}
+                        ? t.habitRetroOutsideRange
+                        : t.habitRetroAdjustLog}
                 </span>
               </div>
               <div className="hd-retro-controls">
@@ -533,7 +536,7 @@ export function HabitDetail({
                   className="hd-round-btn"
                   disabled={!canEditSelectedDate || selectedCount <= 0}
                   onClick={() => handleSelectedDelta(-1)}
-                  aria-label="Decrease count for this day"
+                  aria-label={t.habitRetroDecreaseAria}
                 >
                   <Minus size={14} strokeWidth={1.6} />
                 </button>
@@ -545,7 +548,7 @@ export function HabitDetail({
                   className="hd-round-btn"
                   disabled={!canEditSelectedDate}
                   onClick={() => handleSelectedDelta(1)}
-                  aria-label="Increase count for this day"
+                  aria-label={t.habitRetroIncreaseAria}
                 >
                   <Plus size={14} strokeWidth={1.6} />
                 </button>
@@ -555,12 +558,12 @@ export function HabitDetail({
         </section>
 
         {stats.showWeeklyChart && (
-          <section className="hd-weekly-section" aria-label="12-week trend">
+          <section className="hd-weekly-section" aria-label={t.habitWeeklyTrendAria}>
             <div className="hd-weekly-head">
-              <h2>12 weeks</h2>
-              <span>Avg {avgWeekly}/wk</span>
+              <h2>{t.habitWeeklyTitle}</h2>
+              <span>{t.habitWeeklyAvg(avgWeekly)}</span>
             </div>
-            <div className="hd-weekly-bars" role="img" aria-label={`Average ${avgWeekly} days per week over the past 12 weeks`}>
+            <div className="hd-weekly-bars" role="img" aria-label={t.habitWeeklyAvgAria(avgWeekly)}>
               {stats.weeklyBars.map((bar, index) => (
                 <div
                   key={bar.weekStart}
@@ -576,7 +579,7 @@ export function HabitDetail({
                     )}
                   </div>
                   <span className="hd-weekly-tick">
-                    {index === 0 || index === 5 || index === 11 ? (bar.isCurrentWeek ? 'Now' : bar.label) : ''}
+                    {index === 0 || index === 5 || index === 11 ? (bar.isCurrentWeek ? t.habitWeeklyNow : bar.label) : ''}
                   </span>
                 </div>
               ))}

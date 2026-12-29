@@ -314,7 +314,7 @@
   width: 100%;
   margin-top: 2px;
   padding: 8px 0 12px;
-  font-family: var(--font-serif, Georgia, serif);
+  font-family: var(--font-sans);
   font-size: 20px;
   font-weight: 400;
   color: #f2ede4;
@@ -853,6 +853,19 @@ input.is-invalid-quiet {
   margin-top: 12px;
   font-size: 12px;
   color: #7d776e;
+}
+
+/* Chinese-mode tracking refinement: keep CJK drawer/form labels natural (English skeleton labels untouched) */
+:root[data-locale='zh-CN'] .detail-section,
+:root[data-locale='zh-CN'] .editorial-field,
+:root[data-locale='zh-CN'] .bottom-drawer .eyebrow,
+:root[data-locale='zh-CN'] .confirm-modal .eyebrow,
+:root[data-locale='zh-CN'] .update-modal .eyebrow,
+:root[data-locale='zh-CN'] .migrate-pool-btn,
+:root[data-locale='zh-CN'] .migrate-tag,
+:root[data-locale='zh-CN'] .migrate-month-select small,
+:root[data-locale='zh-CN'] .migrate-custom-label {
+  letter-spacing: 0.02em;
 }
 
 .settings-theme {

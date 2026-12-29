@@ -1,4 +1,5 @@
 import { addDays, dateKey, dateKeyInTimeZone, parseDate, weekDays } from '../lib/date'
+import type { Locale } from '../lib/i18n'
 import type { Habit, Heatmap } from '../lib/types'
 
 export function parseRepeatDays(raw: string): number[] {
@@ -411,12 +412,14 @@ export interface YearColumn {
 }
 
 const MONTH_ABBR_EN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const
+const MONTH_ABBR_ZH = ['1月', '2月', '3月', '4月', '5月', '6月', '7月', '8月', '9月', '10月', '11月', '12月'] as const
 
 /**
  * Builds a 53-week Monday-first matrix ending in the week of `todayStr`,
  * with non-overlapping single-line month markers aligned to columns.
  */
-export function buildYearMatrix(todayStr: string): YearColumn[] {
+export function buildYearMatrix(todayStr: string, locale: Locale = 'en'): YearColumn[] {
+  const monthLabels = locale === 'zh-CN' ? MONTH_ABBR_ZH : MONTH_ABBR_EN
   const todayDate = parseDate(todayStr)
   const currentWeekStart = weekDays(todayDate)[0]
   const totalWeeks = 53
@@ -441,12 +444,12 @@ export function buildYearMatrix(todayStr: string): YearColumn[] {
     if (firstDayInWeek) {
       const m = Number(firstDayInWeek.key.slice(5, 7))
       if (m !== lastMonthLabeled) {
-        monthLabel = MONTH_ABBR_EN[m - 1] ?? String(m)
+        monthLabel = monthLabels[m - 1] ?? String(m)
         lastMonthLabeled = m
       }
     } else if (columns.length === 0) {
       const m = start.getMonth() + 1
-      monthLabel = MONTH_ABBR_EN[m - 1] ?? String(m)
+      monthLabel = monthLabels[m - 1] ?? String(m)
       lastMonthLabeled = m
     }
     columns.push({

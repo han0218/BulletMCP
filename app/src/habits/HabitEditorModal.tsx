@@ -2,6 +2,7 @@ import { Minus, Plus } from 'lucide-react'
 import { useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { BottomDrawer, type BottomDrawerHandle } from '../BottomDrawer'
+import { useI18n } from '../lib/i18n'
 import type { Habit } from '../lib/types'
 import {
   DEFAULT_HABIT_COLOR,
@@ -9,7 +10,7 @@ import {
   HABIT_ICONS,
   HabitIcon,
   MINERAL_PALETTE,
-  WEEKDAY_LABELS,
+  getWeekdayLabels,
   formatRepeatSummary,
   resolveMineralColor,
 } from './constants'
@@ -37,6 +38,8 @@ export function HabitEditorModal({
   onClose,
   onSubmit,
 }: HabitEditorModalProps) {
+  const { locale, t } = useI18n()
+  const weekdayLabels = getWeekdayLabels(locale)
   const initialIcon = habit?.icon ?? DEFAULT_HABIT_ICON
   const initialIconIndex = HABIT_ICONS.findIndex(item => item.id === initialIcon)
   const [name, setName] = useState(habit?.name ?? '')
@@ -85,7 +88,7 @@ export function HabitEditorModal({
     try {
       await onSubmit(payload)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Save failed. Please try again.')
+      setError(err instanceof Error ? err.message : t.habitEditorSaveFailed)
     } finally {
       setBusy(false)
     }
@@ -148,13 +151,13 @@ export function HabitEditorModal({
             disabled={busy}
             onClick={handleCancelClick}
           >
-            Cancel
+            {t.cancelButton}
           </button>
-          <h2 id="hm-delete-title" className="hm-header-title">Delete habit</h2>
+          <h2 id="hm-delete-title" className="hm-header-title">{t.habitEditorDeleteTitle}</h2>
           <span className="hm-header-spacer" aria-hidden="true" />
         </div>
         <div className="hm-confirm-body">
-          <p>"{habit.name}" and all check-in logs will be permanently deleted.</p>
+          <p>{t.habitEditorDeleteBody(habit.name)}</p>
           {error && <p className="hm-error" role="alert">{error}</p>}
           <div className="hm-confirm-actions">
             <button
@@ -163,7 +166,7 @@ export function HabitEditorModal({
               disabled={busy}
               onClick={handleCancelClick}
             >
-              Keep
+              {t.habitEditorKeep}
             </button>
             <button
               type="button"
@@ -171,7 +174,7 @@ export function HabitEditorModal({
               disabled={busy}
               onClick={() => void runSubmit(null)}
             >
-              {busy ? 'Deleting…' : 'Delete'}
+              {busy ? t.habitEditorDeleting : t.habitEditorDelete}
             </button>
           </div>
         </div>
@@ -199,10 +202,10 @@ export function HabitEditorModal({
           disabled={busy}
           onClick={handleCancelClick}
         >
-          Cancel
+          {t.cancelButton}
         </button>
         <h2 id="hm-modal-title" className="hm-header-title">
-          {habit ? 'Edit habit' : 'New habit'}
+          {habit ? t.habitEditorEditTitle : t.habitEditorNewTitle}
         </h2>
         <button
           type="button"
@@ -211,7 +214,7 @@ export function HabitEditorModal({
           disabled={!canSave}
           onClick={handleSave}
         >
-          {busy ? 'Saving…' : 'Save'}
+          {busy ? t.savingButton : t.saveButton}
         </button>
       </div>
 
@@ -232,8 +235,8 @@ export function HabitEditorModal({
               className="hm-name-input"
               value={name}
               onChange={event => setName(event.target.value)}
-              placeholder="Habit name"
-              aria-label="Habit name"
+              placeholder={t.habitEditorNamePlaceholder}
+              aria-label={t.habitEditorNamePlaceholder}
               maxLength={200}
               required
             />
@@ -241,9 +244,9 @@ export function HabitEditorModal({
 
           <div className="hm-section">
             <div className="hm-section-head">
-              <span className="hm-label">Color</span>
+              <span className="hm-label">{t.habitEditorColor}</span>
             </div>
-            <div className="hm-swatches" role="radiogroup" aria-label="Color">
+            <div className="hm-swatches" role="radiogroup" aria-label={t.habitEditorColor}>
               {MINERAL_PALETTE.map(item => {
                 const active = color.toLowerCase() === item.hex.toLowerCase()
                 return (
@@ -252,7 +255,7 @@ export function HabitEditorModal({
                     type="button"
                     role="radio"
                     aria-checked={active}
-                    aria-label={item.name}
+                    aria-label={locale === 'zh-CN' ? item.zhName : item.name}
                     className={`hm-swatch${active ? ' is-active' : ''}`}
                     style={{ '--swatch-hex': item.hex } as React.CSSProperties}
                     onClick={() => setColor(item.hex)}
@@ -266,17 +269,17 @@ export function HabitEditorModal({
 
           <div className="hm-section">
             <div className="hm-section-head">
-              <span className="hm-label">Icon</span>
+              <span className="hm-label">{t.habitEditorIcon}</span>
               <button
                 type="button"
                 className="hm-expand-btn"
                 onClick={() => setIconsExpanded(prev => !prev)}
                 aria-expanded={iconsExpanded}
               >
-                {iconsExpanded ? 'Less ▴' : 'More ▾'}
+                {iconsExpanded ? t.habitEditorLess : t.habitEditorMore}
               </button>
             </div>
-            <div className="hm-icon-grid" role="radiogroup" aria-label="Icon">
+            <div className="hm-icon-grid" role="radiogroup" aria-label={t.habitEditorIcon}>
               {visibleIcons.map(item => {
                 const active = icon === item.id
                 return (
@@ -285,7 +288,7 @@ export function HabitEditorModal({
                     type="button"
                     role="radio"
                     aria-checked={active}
-                    aria-label={item.label}
+                    aria-label={locale === 'zh-CN' ? item.zhLabel : item.label}
                     className={`hm-icon-cell${active ? ' is-active' : ''}`}
                     onClick={() => setIcon(item.id)}
                   >
@@ -302,24 +305,24 @@ export function HabitEditorModal({
           </div>
 
           <div className="hm-divider-row">
-            <span className="hm-row-label">Daily goal</span>
+            <span className="hm-row-label">{t.habitEditorDailyGoal}</span>
             <div className="hm-goal-stepper">
               <button
                 type="button"
                 className="hm-round-btn"
                 disabled={goal <= 1}
                 onClick={() => setGoal(prev => Math.max(1, prev - 1))}
-                aria-label="Decrease daily goal"
+                aria-label={t.habitEditorDecreaseGoalAria}
               >
                 <Minus size={14} strokeWidth={1.6} />
               </button>
-              <span className="hm-goal-value">{goal}×</span>
+              <span className="hm-goal-value">{t.habitEditorGoalValue(goal)}</span>
               <button
                 type="button"
                 className="hm-round-btn"
                 disabled={goal >= 10000}
                 onClick={() => setGoal(prev => Math.min(10000, prev + 1))}
-                aria-label="Increase daily goal"
+                aria-label={t.habitEditorIncreaseGoalAria}
               >
                 <Plus size={14} strokeWidth={1.6} />
               </button>
@@ -328,11 +331,11 @@ export function HabitEditorModal({
 
           <div className="hm-repeat-section">
             <div className="hm-section-head">
-              <span className="hm-row-label">Repeat</span>
-              <span className="hm-repeat-summary">{formatRepeatSummary(days)}</span>
+              <span className="hm-row-label">{t.habitEditorRepeat}</span>
+              <span className="hm-repeat-summary">{formatRepeatSummary(days, locale)}</span>
             </div>
-            <div className="hm-weekdays" role="group" aria-label="Repeat days">
-              {WEEKDAY_LABELS.map((label, idx) => {
+            <div className="hm-weekdays" role="group" aria-label={t.habitEditorRepeatDaysAria}>
+              {weekdayLabels.map((label, idx) => {
                 const weekday = idx + 1
                 const active = days.includes(weekday)
                 return (
@@ -360,7 +363,7 @@ export function HabitEditorModal({
                 disabled={busy || !name.trim() || days.length === 0}
                 onClick={handleTogglePause}
               >
-                {habit.archived ? 'Resume habit' : 'Pause habit'}
+                {habit.archived ? t.habitEditorResume : t.habitEditorPause}
               </button>
               <button
                 type="button"
@@ -371,7 +374,7 @@ export function HabitEditorModal({
                   setConfirmingDelete(true)
                 }}
               >
-                Delete habit
+                {t.habitEditorDeleteTitle}
               </button>
             </div>
           )}

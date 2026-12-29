@@ -22,6 +22,7 @@ COPY --from=backend /build/server/package*.json ./
 COPY --from=backend /build/server/node_modules ./node_modules
 COPY --from=backend /build/server/dist ./dist
 COPY --from=frontend /build/app/dist ./public
+COPY server/assets ./assets
 COPY server/schema.sql ./schema.sql
 COPY server/scripts/backup.mjs ./scripts/backup.mjs
 RUN mkdir -p /data /data/releases /backups && chown node:node /data /data/releases /backups

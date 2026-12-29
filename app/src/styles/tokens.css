@@ -4,8 +4,8 @@
 
 /* Quiet Journal — Theme Tokens (Warm Obsidian default / Forest / Graphite) */
 :root {
-  --font-serif: 'Newsreader Variable', 'Newsreader', Georgia, serif;
-  --font-sans: 'Instrument Sans Variable', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-serif: 'Newsreader Variable', 'Newsreader', 'Noto Serif SC', Georgia, serif;
+  --font-sans: 'Instrument Sans Variable', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, sans-serif;
 
   /* Surface & Ink Palette (Warm Obsidian default) */
   --app-bg: #141311;
